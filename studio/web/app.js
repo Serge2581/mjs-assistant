@@ -125,6 +125,21 @@ async function loadWeights() {
   }
 }
 
+function sameWeightSet(a, b) {
+  if (!a || !b) return false;
+  const ka = Object.keys(a);
+  if (ka.length !== Object.keys(b).length) return false;
+  return ka.every((k) => Number(a[k]) === Number(b[k]));
+}
+
+function syncWeightsTheme() {
+  const page = $("#weightsPage");
+  if (!page) return;
+  [1, 2, 3].forEach((n) => page.classList.remove("preset-slot-" + n));
+  const hit = (S.weightsPresets || []).find((p) => sameWeightSet(p.weights, S.weights));
+  if (hit) page.classList.add("preset-slot-" + hit.slot);
+}
+
 function renderPresets() {
   const box = $("#weightsPresets");
   box.innerHTML = "";
@@ -135,7 +150,7 @@ function renderPresets() {
   const row = document.createElement("div");
   row.className = "presets-row";
   (S.weightsPresets || []).forEach((p) => {
-    const same = p.weights && JSON.stringify(p.weights) === JSON.stringify(S.weights);
+    const same = sameWeightSet(p.weights, S.weights);
     const card = document.createElement("div");
     card.className = "preset-card preset-slot-" + p.slot + (same ? " active" : "");
     card.innerHTML = `
@@ -159,6 +174,7 @@ function renderPresets() {
     row.appendChild(card);
   });
   box.appendChild(row);
+  syncWeightsTheme();
 }
 
 async function presetOp(action, slot, name) {
@@ -257,6 +273,7 @@ function renderWeights() {
       grid.appendChild(wrap);
     }
   });
+  syncWeightsTheme();
 }
 
 async function saveWeights(silent) {

@@ -663,8 +663,14 @@ body {
 .presets-bar { margin-bottom: 18px; }
 .presets-title { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 8px; }
 .presets-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+/* 权重页主题色：应用哪一套预设，下面整个权重区的强调色（数值/已改/属性增加标题/聚焦边框）一起跟着变 */
+#weightsPage { --pc: #9bc6ff; --pc-soft: rgba(90, 156, 248, .55); }
+.preset-slot-1 { --pc: #4fd1a5; --pc-soft: rgba(79, 209, 165, .55); }
+.preset-slot-2 { --pc: #f0b35a; --pc-soft: rgba(240, 179, 90, .55); }
+.preset-slot-3 { --pc: #b28cf5; --pc-soft: rgba(178, 140, 245, .55); }
 .preset-card {
   --pc: #5a9cf8;
+  --pc-soft: rgba(90, 156, 248, .55);
   padding: 12px 14px; border: 1px solid var(--line-soft); border-left: 3px solid var(--pc);
   border-radius: 11px;
   background: var(--panel);
@@ -672,9 +678,6 @@ body {
   transition: border-color .18s, box-shadow .18s;
 }
 /* 三套预设各用一个颜色区分：1 青绿 / 2 琥珀 / 3 紫 */
-.preset-card.preset-slot-1 { --pc: #4fd1a5; }
-.preset-card.preset-slot-2 { --pc: #f0b35a; }
-.preset-card.preset-slot-3 { --pc: #b28cf5; }
 .preset-badge {
   flex: 0 0 auto; width: 18px; height: 18px; border-radius: 50%;
   display: inline-flex; align-items: center; justify-content: center;
@@ -688,7 +691,7 @@ body {
   background: #10141b; border: 1px solid var(--line); border-radius: 6px;
   color: var(--text); font-size: 12px; font-family: inherit;
 }
-.preset-name:focus { outline: none; border-color: var(--blue); }
+.preset-name:focus { outline: none; border-color: var(--pc); }
 .preset-time { font-size: 10.5px; color: var(--dim); white-space: nowrap; }
 .preset-card.active .preset-time { color: var(--pc); }
 .preset-btns { display: flex; gap: 6px; }
@@ -711,7 +714,7 @@ body {
 }
 .w-attr-col { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .w-subhead {
-  font-size: 11.5px; font-weight: 600; color: #9bc6ff;
+  font-size: 11.5px; font-weight: 600; color: var(--pc);
   padding: 0 2px 2px;
 }
 .w-attr-col + .w-attr-col .w-subhead { color: #f0a08a; }
@@ -728,7 +731,7 @@ body {
   display: flex; align-items: center; gap: 6px;
   transition: border-color .18s;
 }
-.w-card.changed { border-color: rgba(90, 156, 248, .55); }
+.w-card.changed { border-color: var(--pc-soft); }
 .w-name {
   font-size: 11.5px; font-weight: 500; color: var(--text);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -736,12 +739,12 @@ body {
 .w-input {
   margin-left: auto; width: 64px; height: 24px; flex: none;
   background: #10141b; border: 1px solid var(--line); border-radius: 5px;
-  color: #9bc6ff; font-size: 12px; font-weight: 600;
+  color: var(--pc); font-size: 12px; font-weight: 600;
   padding: 0 6px; text-align: right; font-family: inherit;
 }
-.w-input:focus { outline: none; border-color: var(--blue); }
+.w-input:focus { outline: none; border-color: var(--pc); }
 .w-default { width: 46px; flex: none; text-align: right; font-size: 10px; color: var(--dim); white-space: nowrap; }
-.w-card.changed .w-default { color: #9bc6ff; }
+.w-card.changed .w-default { color: var(--pc); }
 @media (max-width: 860px) {
   .w-subgrid, .w-attr-cols { grid-template-columns: 1fr; }
   .presets-row { grid-template-columns: 1fr; }
