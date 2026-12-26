@@ -992,6 +992,10 @@ def _adb_target():
         configured = serial = ""
     adb = next((p for p in (configured, *_ADB_CANDIDATES) if os.path.isfile(p)), None)
     if not adb:
+        # 本线 v3.1.3 的候选链还会查 PATH 里的 adb；合并取对方版时漏了，补回
+        import shutil
+        adb = shutil.which("adb")
+    if not adb:
         return None, None
     # 2026-12-26 04:45：adb server 偶尔抽风，单次 `adb devices` 失败就整轮跳过，
     # 反复打日志又被值守判成「重复刷屏」整机重启。这里重试一次，降低误跳概率。
@@ -1827,6 +1831,9 @@ def _stash_sweep(context, adb, serial, cat1_list, tag="信物收纳", reserve=No
     _stash_probe["found_keep"] = 0
     pool = _parse_list(cat1_list, CAT1_DEFAULT)
     print(f"[{tag}] 名单内 {len(pool)} 人：{'、'.join(pool)}")
+    force = _stash_force_pending()
+    if force:
+        print(f"[{tag}] 常买件要移仓库：{'、'.join(sorted(force))}")
     used_cnt, cap, free = _stash_bag_state(context)
     if free is None:
         # 面板上「7/8」这种金色小字 OCR 经常整块读空（放大 3 倍也一样，14:36/14:40 各漏一次）。
@@ -1861,7 +1868,7 @@ def _stash_sweep(context, adb, serial, cat1_list, tag="信物收纳", reserve=No
     elif lvbu_held and free is not None:
         print(f"[{tag}] 持有吕布信物在背包 → 背包需保持留 {reserve} 个空格（当前空 {free} 格）")
     if free is None:
-        if not _stash_pending():
+        if not _stash_pending() and not force:
             print(f"[{tag}] 读不到背包格数，这次不挪")
             return 0
         need = 1 if (want_reserve or must_find) else 0
@@ -1869,7 +1876,7 @@ def _stash_sweep(context, adb, serial, cat1_list, tag="信物收纳", reserve=No
             print(f"[{tag}] 读不到背包格数（本层刚拿了新信物），保守挪 1 个给信物腾位置")
         else:
             print(f"[{tag}] 读不到背包格数，但本轮不腾空位 → 只确认信物在不在背包")
-    elif free >= reserve and not must_find:
+    elif free >= reserve and not must_find and not force:
         print(f"[{tag}] 背包 {used_cnt}/{cap}，还空 {free} 格（要留 {reserve} 格）→ 不用挪")
         if lvbu_held:
             _stash_place_lvbu_first(context, adb, serial, tag)
@@ -1943,8 +1950,10 @@ def _stash_sweep(context, adb, serial, cat1_list, tag="信物收纳", reserve=No
                     if _in_names(owner, pool):
                         _stash_probe["found_keep"] += 1
             # 非保护名单内信物在「非 allow_cat1_move 趟」跳过；need 补够后（无论 must_find 是否还有未确认项）一律停挪，只继续读名
-            cat1_keep = bool(owner and _in_names(owner, pool) and not allow_cat1_move)
-            if moved >= need or cat1_keep:
+            # 常买件（草鞋）：买来就是要丢仓库的，不受 need / 是否名单内限制，必须挪走
+            is_force = bool(_stash_force_match(name))
+            cat1_keep = bool(owner and _in_names(owner, pool) and not allow_cat1_move and not is_force)
+            if (moved >= need and not is_force) or cat1_keep:
                 continue
             if owner == "十常侍":
                 print(f"[{tag}] 「{name}」是十常侍的西园账簿（受保护信物），留背包")
@@ -1972,7 +1981,11 @@ def _stash_sweep(context, adb, serial, cat1_list, tag="信物收纳", reserve=No
                 moved_from.add((x, y))
                 _stash_name_cache.pop((x, y), None)   # 背包这格空了
                 _stash_box_cache[slot] = name         # 仓库新格直接记住
-                print(f"[{tag}] 「{name}」（{owner or '名单外'}）→ 仓库 {slot}（{moved}/{need}）")
+                print(f"[{tag}] 「{name}」{'（常买件' + ('，强制' if is_force else '') + '）' if is_force else ''}"
+                      f"（{owner or '名单外'}）→ 仓库 {slot}（{moved}/{need}）")
+                if is_force:
+                    _stash_force_done(name)
+                    force = _stash_force_pending()
                 time.sleep(1.8)
             else:
                 print(f"[{tag}] 「{name}」拖不动，跳过")
@@ -2023,9 +2036,10 @@ class StashXinwu(CustomAction):
         lvbu_due = _stash_lvbu_due_flag[0]
         _stash_lvbu_due_flag[0] = False
         pending = _stash_pending()
+        force = _stash_force_pending()
         lib_scan = _xinwu_lib_scan_due[0]
         _xinwu_lib_scan_due[0] = False
-        if not lib_scan and not pending and not periodic and not lvbu_due:
+        if not lib_scan and not pending and not periodic and not lvbu_due and not force:
             return True
         if not _on_map_page(context):
             if lib_scan:
@@ -2044,6 +2058,8 @@ class StashXinwu(CustomAction):
         if not adb:
             print("[Xinwu] 找不到 adb，这次跳过（信物仍留在背包）")
             _stash_clear()
+            with _xinwu_stash_lock:
+                _stash_force.clear()   # 连草鞋的强制挪仓也一并清掉，否则地图节点循环里会反复重试
             return True
 
         # 合并检查：这次开面板时麒麟条件也到期，就一起看。
@@ -2098,7 +2114,7 @@ class StashXinwu(CustomAction):
             # 只有「真的可能要挪东西」时才去翻仓库找空位页——不需要挪却翻 5 页，
             # 每页 1 秒，白花 5 秒（用户 2026-11-01：一次就够，别反复开关）。
             _used, _cap, _free = _stash_bag_state(context)
-            _need_move = _free is not None and _free < reserve
+            _need_move = (_free is not None and _free < reserve) or bool(force)
             if _free is None and (pending or periodic or lvbu_due):
                 _need_move = True          # 格数读不到又确实有事要做，保守翻一下
             if _need_move:
@@ -2124,6 +2140,11 @@ class StashXinwu(CustomAction):
                 moved_total += _int_or(_stash_sweep(context, adb, serial, cat1_list, reserve=reserve, pre_names=qilin_names), 0)
                 if back:
                     moved_total += _int_or(_stash_sweep(context, adb, serial, cat1_list, reserve=reserve), 0)
+            elif force:
+                # 只是想把手上的常买件（草鞋）丢仓库
+                # （合并 v3.2.3 时 StashXinwu 取了本线版，对方版这段强制挪仓被漏掉：草鞋买了从没挪过）
+                print(f"[Xinwu] 常买件要移仓库：{'、'.join(sorted(force))}")
+                moved_total += _int_or(_stash_sweep(context, adb, serial, cat1_list, reserve=reserve, pre_names=qilin_names), 0)
             # 持有吕布信物时记录关包前面板实测空位（在取回/腾空位之后、模板补扫之前读）：
             # 面板数字比地图小字可靠，≥3 可直接回填地图缓存防地图 OCR 误读导致立刻重开。
             if lvbu_due or _stash_lvbu_held():
@@ -2164,6 +2185,19 @@ class StashXinwu(CustomAction):
                 _stash_lvbu_topup_floor[0] = f if f is not None else -1
         if f is not None:
             _tidy_state["last_floor"] = f
+        # 买来的草鞋（常买件）若躺在「读不出名字」的格子里会一直挪不走 → probe 每轮都命中
+        # → 地图页每 7 秒开一次背包空转。连着两轮没清掉就本局先放弃常买件，不再空转。
+        left = _stash_force_pending()
+        if left:
+            _stash_stall[0] += 1
+            if _stash_stall[0] >= 2:
+                print(f"[Xinwu] 「{'、'.join(sorted(left))}」连着 {_stash_stall[0]} 轮没挪动"
+                      f"（格子读不出名字），本局先放弃，不再空转")
+                with _xinwu_stash_lock:
+                    _stash_force.clear()
+                _stash_stall[0] = 0
+        else:
+            _stash_stall[0] = 0
         _stash_clear()
         # 吕布保 3 格完成后的萧何速度重记：只在本轮确实从背包挪出信物（moved_total > 0）且持有萧何信物时触发。
         # 过程中若出现异常（收纳抛错/面板没关干净），自动截图留档给用户判断，不盲目阻塞流程。
@@ -2554,6 +2588,10 @@ class ProbeStashPending(CustomRecognition):
                           f"（间隔 {XINWU_LIB_SCAN_GAP} 层，本轮最长 {XINWU_LIB_SCAN_BUDGET:.0f} 秒）")
         lib_hit = [1, 1, 1, 1] if _xinwu_lib_scan_due[0] else None
         if _stash_pending():
+            _tidy_due_flag[0] = False
+            return [1, 1, 1, 1]
+        # 常买件（草鞋）买了还没挪仓库 → 也触发一次收纳（合并 v3.2.3 时这段被漏掉）
+        if _stash_force_pending():
             _tidy_due_flag[0] = False
             return [1, 1, 1, 1]
         # 2026-12-25 用户口径：持有吕布信物时检查背包剩余空格，空位不足 3 格就把背包信物挪去仓库保持 3 格。
@@ -10341,6 +10379,10 @@ class MapEventNode(CustomRecognition):
             if f is not None:
                 _record_floor_state(f)
         circles = _map_event_circles(img)
+        # 2026-12-25 用户口径：「小狗挡道」不参与，且该事件不固定在同一点位 →
+        # 不能靠拉黑点位，按图片识别（模板 + 橙色特征）直接把该节点从候选里剔掉。
+        # （合并 v3.2.3 时 MapEventNode 换成了对方版，漏了这次调用，_filter_kaka_circles 成了死代码）
+        circles, _kaka_n = _filter_kaka_circles(img, circles)
         # 2026-11-19（游戏更新后）：地图上**已通关**的节点也是圆形人像，并且带红色
         # 「已通关」印章。以前会把它们当武将节点反复去点，点开没弹窗 → 拉黑 → 换下一个，
         # 一圈点完就判「流程未走通」。已通关节点 OCR 是认得出的（实测 4 个全命中），
@@ -10722,9 +10764,31 @@ class HandleMapEvent(CustomAction):
         print("[Astro] 卜卦面板连点仍未关闭，交回 pipeline 兜底")
         return True
 
+    # v3.0.13（2026-12-14 10:22~18:37 实机）：从「进入普通战斗」失败重启后画面停在**竞技场**，
+    # 这里把「开始匹配」当成事件三选一选项一路乱点 8 小时，之后又飘到「个人中心」；
+    # 人像节点全点不开、全被拉黑 —— 而 `map_stall` 要求能读到「当前挑战：N层」，非地图页它完全看不见。
+    # 千里地图才有必要点人像：认到竞技场/个人中心就点右上回旋标退回上一层，交给 pipeline 重走入。
+    # （合并 v3.2.3 时 HandleMapEvent 整段换成对方版，这段防护被漏掉，现补回）
+    OFF_MAP_MARKS = (
+        ("竞技场", ("开始匹配", "创建队伍", "巅峰竞技场", "竞技商店")),
+        ("个人中心", ("个人中心", "收藏进度")),
+    )
+
+    def _off_map(self, text):
+        for page, keys in self.OFF_MAP_MARKS:
+            if any(k in text for k in keys):
+                return page
+        return ""
+
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
         items = _all_ocr(context)
         text = " ".join(t for t, _ in items)
+        page = self._off_map(text)
+        if page:
+            print(f"[MapEvent] 这是「{page}」页，不是千里单骑地图 → 点右上回旋标退回，不在这里点")
+            _me_click(context, *DP_QIANLI_BACK)
+            time.sleep(1.4)
+            return True
         if _has_popup(items):
             print("[Shop] 启动恢复：先关闭挡住界面的资源更新提示")
             items = _shop_clear_update_popup(context, items)
@@ -10836,10 +10900,41 @@ class HandleMapEvent(CustomAction):
         if not (has_join or has_skip) and not (
                 self._is_dish(text) or self._is_manu(text)
                 or self._is_camp(text)):
-            print("[MapEvent] 点开没有弹窗（点空了或这个节点不可选），这个位置拉黑，换下一个")
-            if _map_event_last[0]:
-                _me_ban(*_map_event_last)
-            return True
+            # v3.0.9（2026-12-13 13:00 实机）：地图刚加载/刚换图的一两秒内点节点是
+            # 点不动的（触摸还没被游戏接管），当场拉黑会把一层地图的节点 15 秒内全拉黑，
+            # 之后只剩「商店门限」空转 20 分钟。这里给一次 1.5 秒的复查。
+            # （合并 v3.2.3 时 HandleMapEvent 整段换成对方版，这段复查被漏掉，现补回）
+            time.sleep(1.5)
+            items = _all_ocr(context)
+            text2 = " ".join(t for t, _ in items)
+            if self._is_dish(text2):
+                print("[MapEvent] 等 1.5 秒后出现戏法面板 → 接着处理")
+                return self._pick_dish(context)
+            if self._is_manu(text2):
+                print("[MapEvent] 等 1.5 秒后出现墨家制造面板 → 接着处理")
+                return self._pick_manu(context, argv)
+            if self._is_camp(text2):
+                print("[MapEvent] 等 1.5 秒后出现安营驻寨面板 → 接着处理")
+                return self._pick_camp(context)
+            if self._is_astro(text2):
+                return self._pick_astro(context)
+            if self._is_kaka(text2):
+                return self._pick_kaka(context)
+            if any(b in text2 for b in self.JOIN_BTNS) or any(b in text2 for b in self.SKIP_BTNS):
+                print("[MapEvent] 等 1.5 秒弹窗才开 → 接着处理")
+                text = text2
+                has_join = any(b in text for b in self.JOIN_BTNS)
+                has_skip = any(b in text for b in self.SKIP_BTNS)
+            else:
+                print("[MapEvent] 点开没有弹窗（点空了或这个节点不可选），这个位置拉黑，换下一个")
+                if _map_event_last[0]:
+                    _me_ban(*_map_event_last)
+                return True
+
+        # 真的弹出了事件面板 = 地图上有实质进展 → 地图空转看门狗（MapStall）计时重来。
+        # （合并 v3.2.3 时 HandleMapEvent 整段换成对方版，这行 _map_poke("event") 被漏掉，
+        #   地图事件再顺利推进也从不重置 _map_progress → 15 分钟硬超时误判空转，现补回）
+        _map_poke("event")
 
         title = ""
         for t, _box in _all_ocr(context, EVENT_TITLE_ROI):
@@ -11334,6 +11429,23 @@ class EventChoice(CustomAction):
         tap_x = int(col_cxs[len(col_cxs) // 2]) if col_cxs else int((idx + 0.5) * width / 3)
         tap_x = max(int(idx * width / 3) + 20, min(int((idx + 1) * width / 3) - 20, tap_x))
         _me_click(context, tap_x, EVENT_TAP_Y)
+        time.sleep(_jitter(0.8))
+        if not is_guo and _event_three_visible(context):
+            # 点完必须复核面板有没有关：动画吞掉一次点击时改点次优，别原地死循环
+            # （合并 v3.2.3 时 EventChoice 整段换成对方权重版，这段复核被漏掉，现补回）
+            alt = sorted((i for i in scores if i != idx and i in names),
+                         key=lambda i: scores[i], reverse=True)
+            if alt:
+                pick = alt[0]
+                print(f"[Event] 三选一面板还在，改点次优 {mark[pick]}「{names.get(pick, '')}」")
+                col_cx2 = sorted(b[0] + b[2] / 2.0 for _t, b in items
+                                 if min(2, max(0, int((b[0] + b[2] // 2) * 3 // width))) == pick)
+                tap_x2 = int(col_cx2[len(col_cx2) // 2]) if col_cx2 else int((pick + 0.5) * width / 3)
+                tap_x2 = max(int(pick * width / 3) + 20, min(int((pick + 1) * width / 3) - 20, tap_x2))
+                _me_click(context, tap_x2, EVENT_TAP_Y)
+                time.sleep(_jitter(0.8))
+                if _event_three_visible(context):
+                    print("[Event] 两次都没点掉，交给 pipeline 兜底")
         if is_guo:
             # 治国之道选完卡还会翻出一个「确认」按钮，顺手点掉（pipeline「事件确认」节点作兜底）
             time.sleep(_jitter(0.9))
@@ -18213,6 +18325,10 @@ def _xinwu_load_auto_owner_into_table():
                         XINWU_OWNER[k] = v
     except Exception as e:
         print(f"[XinwuTpl] 读取自动补录归属表失败（忽略不影响运行）: {e}")
+
+
+# 进程启动/重载动作时自动合并运行期补录的「信物名 → 归属武将」表（合并 v3.1.3 时漏了这行调用）
+_xinwu_load_auto_owner_into_table()
 
 
 # v3.0.12：商店门限的「连续拒绝」计数（见 ShopMoneyGate.analyze）
