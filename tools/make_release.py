@@ -4,7 +4,7 @@
 用法：
     ./python/python.exe tools/make_release.py
 产物：
-    上级目录/发布/名将杀助手-v{version}.zip（OUT_DIR 可自动创建）
+    E:/Desktop/名将杀/发布/名将杀助手-v{version}.zip
 """
 import fnmatch
 import io
@@ -26,14 +26,14 @@ SKIP_DIRS = [
     ("tools", "tmp"),
     ("resource", "pipeline_bak_v2767"),
 ]
-SKIP_NAMES = {"__pycache__", ".git", ".idea", ".vscode", "overlay_pos.json"}
+SKIP_NAMES = {"__pycache__", ".git", ".idea", ".vscode", "overlay_pos.json", "night_run.py", "夜间自动.bat"}
 # overlay_pos.json 是「浮层上一次被拖到哪」的本机状态：打进包会让新用户一装好，
 # 浮层就出现在打包机那台显示器的坐标上（还会被当成"用户自己定的位"锁住不再自动摆位）。
 SKIP_GLOBS = ["*.bak", "*.bak*", "*.pyc", "*.pyo", "*.log", "*.tmp", "Thumbs.db", ".DS_Store",
               "*.stop", "only_step.txt", "*.bak[0-9]*"]
 
 # 只带这些顶层文件
-TOP_FILES = ["interface.json", "启动名将杀助手.bat", "使用说明.md", "更新日志.md", "README.md"]
+TOP_FILES = ["interface.json", "启动名将杀助手.bat", "使用说明.md", "更新日志.md", "README.md", "信物对照表_补充模板.csv"]
 
 
 def ver():
