@@ -137,9 +137,10 @@ function renderPresets() {
   (S.weightsPresets || []).forEach((p) => {
     const same = p.weights && JSON.stringify(p.weights) === JSON.stringify(S.weights);
     const card = document.createElement("div");
-    card.className = "preset-card" + (same ? " active" : "");
+    card.className = "preset-card preset-slot-" + p.slot + (same ? " active" : "");
     card.innerHTML = `
       <div class="preset-top">
+        <span class="preset-badge" title="预设 ${p.slot}">${p.slot}</span>
         <input class="preset-name" type="text" maxlength="20" value="${escapeHtml(p.name)}" />
         <span class="preset-time">${same ? "当前 · " : ""}${p.saved_at ? escapeHtml(p.saved_at) : "未保存"}</span>
       </div>

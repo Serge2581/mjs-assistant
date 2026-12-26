@@ -6089,13 +6089,30 @@ def _has_silver40(context):
     return 40 in [v for v in _badge_values(context) if v]
 
 
-def _read_money(context):
+_money_log_state = {"ts": 0.0, "text": ""}
+
+
+def _money_log(msg):
+    """太平百钱读取日志节流：值变了或隔 30 秒才打印，避免地图循环每帧刷屏把日志缓冲顶满。"""
+    now = time.time()
+    if msg == _money_log_state["text"] and now - _money_log_state["ts"] < 30.0:
+        return
+    _money_log_state["ts"] = now
+    _money_log_state["text"] = msg
+    print(msg)
+
+
+def _read_money(context, verbose=False):
     """读地图页右上角太平百钱（取最右侧那个纯数字，避免把左边钱袋数当成本币）"""
     items = _ocr_up(context, MONEY_ROI_MAP)
     if not items:
-        print("[Money] 放大 OCR 没结果")
+        if verbose:
+            print("[Money] 放大 OCR 没结果")
+        else:
+            _money_log("[Money] 放大 OCR 没结果")
         return None
-    print("[Money] 读到: " + " | ".join(f"{t}@{b[0]}" for t, b in items)[:200])
+    if verbose:
+        print("[Money] 读到: " + " | ".join(f"{t}@{b[0]}" for t, b in items)[:200])
     best = None
     for t, box in items:
         digits = re.sub(r"[^0-9]", "", t)
@@ -6104,7 +6121,10 @@ def _read_money(context):
         if best is None or box[0] >= best[0]:
             best = (box[0], int(digits))
     if best:
-        print(f"[Money] 太平百钱 = {best[1]}")
+        if verbose:
+            print(f"[Money] 太平百钱 = {best[1]}")
+        else:
+            _money_log(f"[Money] 太平百钱 = {best[1]}")
         return best[1]
     return None
 

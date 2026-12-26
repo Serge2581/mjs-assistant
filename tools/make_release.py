@@ -26,7 +26,7 @@ SKIP_DIRS = [
     ("tools", "tmp"),
     ("resource", "pipeline_bak_v2767"),
 ]
-SKIP_NAMES = {"__pycache__", ".git", ".idea", ".vscode", "overlay_pos.json", "night_run.py", "夜间自动.bat"}
+SKIP_NAMES = {"__pycache__", ".git", ".idea", ".vscode", "overlay_pos.json", "night_run.py", "夜间自动.bat", "weights_presets.json"}
 # overlay_pos.json 是「浮层上一次被拖到哪」的本机状态：打进包会让新用户一装好，
 # 浮层就出现在打包机那台显示器的坐标上（还会被当成"用户自己定的位"锁住不再自动摆位）。
 SKIP_GLOBS = ["*.bak", "*.bak*", "*.pyc", "*.pyo", "*.log", "*.tmp", "Thumbs.db", ".DS_Store",
