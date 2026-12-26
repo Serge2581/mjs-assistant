@@ -669,9 +669,6 @@ body {
 #weightsPage.preset-slot-1 { --pc: #4fd1a5; --pc-soft: rgba(79, 209, 165, .55); }
 #weightsPage.preset-slot-2 { --pc: #f0b35a; --pc-soft: rgba(240, 179, 90, .55); }
 #weightsPage.preset-slot-3 { --pc: #b28cf5; --pc-soft: rgba(178, 140, 245, .55); }
-.preset-slot-1 { --pc: #4fd1a5; --pc-soft: rgba(79, 209, 165, .55); }
-.preset-slot-2 { --pc: #f0b35a; --pc-soft: rgba(240, 179, 90, .55); }
-.preset-slot-3 { --pc: #b28cf5; --pc-soft: rgba(178, 140, 245, .55); }
 .preset-card {
   --pc: #5a9cf8;
   --pc-soft: rgba(90, 156, 248, .55);
@@ -681,7 +678,10 @@ body {
   display: flex; flex-direction: column; gap: 10px;
   transition: border-color .18s, box-shadow .18s;
 }
-/* 三套预设各用一个颜色区分：1 青绿 / 2 琥珀 / 3 紫 */
+/* 三套预设各用一个颜色区分：1 青绿 / 2 琥珀 / 3 紫（必须写在 .preset-card 之后，否则会被它的默认 --pc 覆盖） */
+.preset-card.preset-slot-1 { --pc: #4fd1a5; --pc-soft: rgba(79, 209, 165, .55); }
+.preset-card.preset-slot-2 { --pc: #f0b35a; --pc-soft: rgba(240, 179, 90, .55); }
+.preset-card.preset-slot-3 { --pc: #b28cf5; --pc-soft: rgba(178, 140, 245, .55); }
 .preset-badge {
   flex: 0 0 auto; width: 18px; height: 18px; border-radius: 50%;
   display: inline-flex; align-items: center; justify-content: center;
