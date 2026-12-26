@@ -39,7 +39,7 @@
 
 ```
 agent/          自动化主逻辑（日常、千里单骑、战斗、活动等）
-resource/       流程 JSON、图片模板、OCR 模型、题库与数据表
+resource/       流程 JSON、图片模板、题库与数据表（不含 OCR 模型，模型在发布包里）
 studio/         本地控制台（Web 界面 + 任务调度）
 interface.json  任务与选项配置
 tools/          启动/看门狗/打包脚本
