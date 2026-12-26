@@ -2956,7 +2956,7 @@ class StashXinwu(CustomAction):
         _stash_clear()
         # 吕布保 3 格完成后的萧何速度重记：只在本轮确实从背包挪出信物（moved_total > 0）且持有萧何信物时触发。
         # 过程中若出现异常（收纳抛错/面板没关干净），自动截图留档给用户判断，不盲目阻塞流程。
-        if lvbu_keep3 and xiaohe_held_before and not _stopping():
+        if lvbu_keep3 and xiaohe_held_before and not _stopping() and _speed_feature_enabled():
             if stash_err is not None:
                 _xiaohe_anomaly_shot(context, "stash_exception", f"吕布保3格收纳异常（挪出{moved_total}个）：{stash_err}")
             if not panel_closed_clean:
@@ -5402,6 +5402,8 @@ def _record_hero_attrs(items, source="panel", extra_items=None, context=None, al
       allow_name_click=False 时（属性变化面板可直接读全 8 项）不点名字，只读不写脏数据。
     - 当前层数 == 1（新一局开局）时重新干净记录：强制覆盖 latest、追加 history 并立即生效到速度筛选。
     """
+    if not _speed_feature_enabled():
+        return None
     attrs = _parse_hero_attrs(items)
     if attrs is None:
         return None
@@ -5564,6 +5566,8 @@ def _cached_hero_attrs():
 
 def _sample_hero_attrs(context, img):
     """地图主页循环顺带检测：屏幕上若开着「武将信息」属性面板就记录（2 秒节流，复用当前帧）。"""
+    if not _speed_feature_enabled():
+        return
     now = time.time()
     if now - _hero_attr_state.get("last_try", 0.0) < 2.0:
         return
@@ -5587,6 +5591,11 @@ class ProbeAttrResample(CustomRecognition):
 
     def analyze(self, context: Context, argv):
         if _stopping():
+            return None
+        if not _speed_switch_sync(_param_dict(argv)):
+            # 识别速度关闭：不再挂起/重记武将属性
+            _attr_resample_after_reset["pending"] = False
+            _xiaohe_resample["pending"] = False
             return None
         now = time.time()
         st = _attr_resample_after_reset
@@ -5612,6 +5621,8 @@ class SampleHeroAttrAfterReset(CustomAction):
         do_reset = bool(st.get("pending"))
         do_xh = bool(xh.get("pending"))
         if not (do_reset or do_xh):
+            return True
+        if not _speed_feature_enabled():
             return True
         now = time.time()
         try:
@@ -5733,6 +5744,13 @@ class RecordAttrChange(CustomAction):
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
         try:
+            if not _speed_switch_sync(_param_dict(argv)):
+                # 识别速度关闭：只做原节点的普通点击关闭面板，不切页签、不 OCR 属性
+                rx, ry, rw, rh = self.CLICK_RECT
+                cx, cy = random.randint(rx, rx + rw), random.randint(ry, ry + rh)
+                context.tasker.controller.post_click(cx, cy).wait()
+                time.sleep(_jitter(0.6))
+                return True
             items = _all_ocr(context) or []
             joined = " ".join(t for t, _b in items)
             if "武将技能" not in joined and HERO_ATTR_PANEL_MARK not in joined:
@@ -8880,6 +8898,31 @@ SPEED_SKIP_RETRY_WINDOW = 90.0           # 防死循环窗口（秒）
 SPEED_SKIP_MAX_IN_WINDOW = 4             # 90 秒内最多连跳 4 次高速面板，第 5 次兜底开打
 _speed_skip_hist = {"floor": None, "times": [], "last_at": 0.0}
 _recorded_speed_cache = {"ts": 0.0, "val": None}
+# 2026-12-26 用户要求：识别速度（敌方速度避战 + 武将属性/速度记录）增加开关。
+# interface.json 的「速度避战」开关通过 pipeline_override 把 enable_speed=Yes/No 写进相关节点的
+# custom_recognition_param / custom_action_param；没有传/未被替换（引擎裸跑）时不改动，保持默认开启。
+_speed_feature = {"enabled": True}
+
+
+def _speed_switch_sync(param):
+    """同步「识别速度避战」开关，返回当前是否开启。param 里没有有效值时保持现状。"""
+    if isinstance(param, dict):
+        raw = param.get("enable_speed")
+        if raw is not None:
+            s = str(raw).strip()
+            if s and "{" not in s:
+                new_val = s.lower() in ("yes", "true", "1", "on", "开启", "开")
+                if new_val != _speed_feature["enabled"]:
+                    _speed_feature["enabled"] = new_val
+                    if new_val:
+                        print("[SpeedSwitch] 识别速度避战已开启：战前按敌方速度筛选、记录武将属性")
+                    else:
+                        print("[SpeedSwitch] 识别速度避战已关闭：不识别敌方速度、不跳过任何战斗，武将属性/速度也不再记录")
+    return bool(_speed_feature["enabled"])
+
+
+def _speed_feature_enabled():
+    return bool(_speed_feature.get("enabled", True))
 
 
 def _recorded_hero_speed():
@@ -8977,6 +9020,8 @@ def _speed_evaluate(context, page):
     通过条件（返回 False）：非战前面板 / 读不到记录速度 / 本面板没解析到速度 / max(敌方速度) <= 记录速度（≤10 也能打）/ 防死循环第5次放行。
     返回 (是否应跳过, 信息字典)。只读计数与判断，点击计数由 AvoidSpeed.analyze 节流写入。
     """
+    if not _speed_feature_enabled():
+        return False, {"why": "识别速度避战已关闭（不按敌方速度拦截，直接开打）"}
     now = time.time()
     start_box = next((b for t, b in page or [] if "开始对局" in str(t)), None)
     skip_box = next((b for t, b in page or [] if "再想一想" in str(t)), None)
@@ -9029,6 +9074,8 @@ class AvoidSpeed(CustomRecognition):
 
     def analyze(self, context, argv):
         try:
+            if not _speed_switch_sync(_param_dict(argv)):
+                return None
             page = _all_ocr(context)
             ok, info = _speed_evaluate(context, page)
             if not ok:
@@ -9063,6 +9110,7 @@ class StartBattleGuard(CustomRecognition):
 
     def analyze(self, context, argv):
         try:
+            speed_on = _speed_switch_sync(_param_dict(argv))
             page = _all_ocr(context, CAOCAO_START_ROI)
             start_box = next((b for t, b in page if "开始对局" in str(t)), None)
             if not start_box:
@@ -9075,9 +9123,10 @@ class StartBattleGuard(CustomRecognition):
             ok_yj, _ = _yuji_evaluate(context, full_page)
             if ok_yj:
                 return None
-            ok_sp, _sp_info = _speed_evaluate(context, full_page)
-            if ok_sp:
-                return None
+            if speed_on:
+                ok_sp, _sp_info = _speed_evaluate(context, full_page)
+                if ok_sp:
+                    return None
             return (int(start_box[0]), int(start_box[1]), int(start_box[2]), int(start_box[3]))
         except Exception as e:
             print(f"[AvoidCC] 开始对局守卫异常（按放行处理）：{e}")

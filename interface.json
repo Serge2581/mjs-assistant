@@ -1,14 +1,14 @@
 {
   "interface_version": 2,
   "name": "名将杀助手",
-  "title": "名将杀助手 v3.1.1",
+  "title": "名将杀助手 v3.1.2",
   "label": "名将杀助手",
   "description": "名将杀自动化助手：千里走单骑全流程，自动选将、赠礼、买行囊、战斗托管与领奖。",
   "contact": "",
   "license": "MIT",
   "welcome": "",
   "github": "https://github.com/2451123316/Maa_mjs_ace",
-  "version": "v3.1.1",
+  "version": "v3.1.2",
   "controller": [
     {
       "name": "安卓端",
@@ -1960,6 +1960,98 @@
           }
         }
       ]
+    },
+    "速度避战": {
+      "type": "switch",
+      "label": "识别速度避战",
+      "description": "开启：战前识别敌方速度，比记录的武将速度快就点「再想一想」跳过，并记录武将属性/速度。关闭（默认）：完全不识别速度，所有战斗直接开打，也不再记录武将属性/速度。",
+      "default_case": "No",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "开启（按速度避战）",
+          "pipeline_override": {
+            "避开高速敌将": {
+              "recognition": {
+                "param": {
+                  "custom_recognition_param": {
+                    "enable_speed": "Yes"
+                  }
+                }
+              }
+            },
+            "开始对局": {
+              "recognition": {
+                "param": {
+                  "custom_recognition_param": {
+                    "enable_speed": "Yes"
+                  }
+                }
+              }
+            },
+            "记录武将属性": {
+              "recognition": {
+                "param": {
+                  "custom_recognition_param": {
+                    "enable_speed": "Yes"
+                  }
+                }
+              }
+            },
+            "属性变化": {
+              "action": {
+                "param": {
+                  "custom_action_param": {
+                    "enable_speed": "Yes"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "关闭（不识别速度）",
+          "pipeline_override": {
+            "避开高速敌将": {
+              "recognition": {
+                "param": {
+                  "custom_recognition_param": {
+                    "enable_speed": "No"
+                  }
+                }
+              }
+            },
+            "开始对局": {
+              "recognition": {
+                "param": {
+                  "custom_recognition_param": {
+                    "enable_speed": "No"
+                  }
+                }
+              }
+            },
+            "记录武将属性": {
+              "recognition": {
+                "param": {
+                  "custom_recognition_param": {
+                    "enable_speed": "No"
+                  }
+                }
+              }
+            },
+            "属性变化": {
+              "action": {
+                "param": {
+                  "custom_action_param": {
+                    "enable_speed": "No"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
     }
   },
   "agent": {
@@ -1995,6 +2087,7 @@
       "option": [
         "选将",
         "赠礼配置",
+        "速度避战",
         "地图优先选",
         "赠礼黑名单",
         "自动抢红包",
