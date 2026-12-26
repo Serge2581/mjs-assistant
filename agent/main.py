@@ -7255,6 +7255,39 @@ class QuizEntry(CustomAction):
 
 
 # 商店门限：太平百钱 < 60 且有别的节点可选时，不选商店
+SHOP_BADGE_OK = 0.80      # 人像圆底部金色「商店」徽章的门限（实测真商店 0.94~0.95，普通武将圆 0.47）
+
+
+def _shop_badge_score(img, box):
+    """看「巴清/吕不韦」命中的框下方有没有金色商店徽章，返回得分（0~1）。
+    地图上的商店节点 = 圆形人像 + 圆底部的金色「商店」徽章（见顶栏图例「商店」图标）；
+    普通武将/事件节点也是同样的圆形人像，但底下没有这个徽章。"""
+    if img is None or not box:
+        return 0.0
+    tpl = _tpl("商店.png")
+    if tpl is None:
+        return 0.0
+    cx, cy = box[0] + box[2] / 2.0, box[1] + box[3] / 2.0
+    x0, x1 = max(0, int(cx - 40)), int(cx + 40)
+    y0, y1 = max(0, int(cy + 6)), int(cy + 62)
+    sub = img[y0:y1, x0:x1]
+    if sub.size == 0 or sub.shape[0] < tpl.shape[0] or sub.shape[1] < tpl.shape[1]:
+        return 0.0
+    try:
+        s = float(cv2.matchTemplate(sub, tpl, cv2.TM_CCOEFF_NORMED).max())
+        return s if s == s else 0.0
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def _shop_face_is_fake(img, box, circles=None):
+    """巴清/吕不韦 的脸模板只有 35x27 / 41x33，普通武将的人像圆也会高分命中（实测 0.986~0.994）。
+    真商店节点 = 巴清/吕不韦 的人像 + 圆底部金色「商店」徽章（见顶栏图例「商店」图标）；
+    命中的框下方没有这个徽章（普通武将/事件圆只有 0.47 左右）就是误命中，返回 True。
+    注意：不能只看霍夫圆重叠——徽章本身也参与边缘，缺徽章的圆有时根本检不出来。"""
+    return _shop_badge_score(img, box) < SHOP_BADGE_OK
+
+
 @AgentServer.custom_recognition("shop_money_gate")
 class ShopMoneyGate(CustomRecognition):
     OTHER_NODES = ("战斗.png", "十常侍.png", "朏朏.png", "福袋.png", "火堆.png", "狗卡.png")
@@ -7289,15 +7322,16 @@ class ShopMoneyGate(CustomRecognition):
         # v3.0.9（2026-12-13 13:00 实机）：地图上的人像节点会被「巴清.png」认成商店
         # （实测 0.994，脸都是工笔画的），于是门限一直判「有商店、钱不够 → 不选」，
         # 而人像节点已经被点空了 → 整条流水线在这里原地空转 20 分钟。
-        # 只要命中的框和霍夫圆找到的人像节点重叠，就当武将在处理，不当商店。
-        try:
-            sx, sy = box[0] + box[2] / 2.0, box[1] + box[3] / 2.0
-            for _cx, _cy, _r, _std in _map_event_circles(img):
-                if abs(sx - _cx) <= 45 and abs(sy - _cy) <= 45:
-                    print(f"[ShopGate] {tpl_name} {score} 和人像节点 ({_cx},{_cy}) 重叠 → 当武将事件，不认商店")
-                    return None
-        except Exception:  # noqa: BLE001  圆检测偶尔会抛，门限不能因此失效
-            pass
+        # v3.3.1 修正：真商店节点本身也是人像（巴清/吕不韦的脸 + 圆底部金色商店徽章），
+        # 以前「只要和霍夫圆重叠就不认商店」把真商店也全拒了（日志里从 12-20 起一次店都没进过），
+        # 配上权重池「福袋让位给吕不韦 80 分」还会双方互相让位、谁也不点直接卡死。
+        # 现在按「命中框下方有没有金色商店徽章」判别（真商店 0.94~0.95，普通武将圆 0.47）：
+        # 有徽章=真商店照常走权重池；没徽章=普通武将人像误命中，仍当武将事件不认商店。
+        _badge = _shop_badge_score(img, box)
+        if _badge < SHOP_BADGE_OK:
+            print(f"[ShopGate] {tpl_name} {score} 命中框下方没有商店徽章（{_badge:.2f}）→ 当武将事件，不认商店")
+            return None
+        _node_wlog(f"[ShopGate] {tpl_name} {score} 下方有商店徽章（{_badge:.2f}）→ 确认真商店", 30)
 
         money = _read_money(context)
         _last_money = money
@@ -7447,7 +7481,21 @@ def _pick_special_location(context, img, w, money=None, circles=None, use_cache=
 
     base_cands = []
     poor_shop_cands = []
-    has_shop_box = any(_match(img, s_tpl, NODE_ICON_ROI[s_tpl], 0.8) for s_tpl in ("巴清.png", "吕不韦.png"))
+    # 圆候选人先算出来：巴清/吕不韦 的脸模板只有 35x27 / 41x33，普通武将人像圆也会高分命中，
+    # 必须「框和圆重叠 → 看圆底部有没有金色商店徽章」才能区分真商店和误命中（与 ShopMoneyGate 同一口径）。
+    if circles is None:
+        try:
+            circles = _map_event_circles(img) or []
+        except Exception:  # noqa: BLE001
+            circles = []
+        circles = [c for c in circles if not _node_banned(c[0], c[1])]
+
+    has_shop_box = False
+    for _st in ("巴清.png", "吕不韦.png"):
+        if any(not _shop_face_is_fake(img, _sb, circles)
+               for _sb, _ in _match_all(img, _st, NODE_ICON_ROI[_st], 0.8)):
+            has_shop_box = True
+            break
     if has_shop_box and money is None:
         try:
             money = _read_money(context)
@@ -7459,6 +7507,9 @@ def _pick_special_location(context, img, w, money=None, circles=None, use_cache=
         sc = int(w.get(NODE_ICON_WKEY[tpl_name], 0))
         for box, _m_sc in _match_all(img, tpl_name, roi, 0.8):
             if _box_cool_remaining(tpl_name, box, now) > 0:
+                continue
+            # 误命中普通人像圆的「假商店」直接不进池，免得它抢到最高分让位后又点不开（直接卡死）
+            if tpl_name in ("巴清.png", "吕不韦.png") and _shop_face_is_fake(img, box, circles):
                 continue
             item = _mk("icon", tpl_name, box, sc, f"{tpl_name}({sc}分)")
             if tpl_name in ("巴清.png", "吕不韦.png") and not (money is None or money >= 60):
@@ -7477,17 +7528,9 @@ def _pick_special_location(context, img, w, money=None, circles=None, use_cache=
         base_cands.append(_mk("feifei", "朏朏.png", fbox, fei_sc,
                               f"朏朏({'初次' if fei_is_first else '之后'},{fei_sc}分)"))
         fx, fy = fbox[0] + fbox[2] / 2.0, fbox[1] + fbox[3] / 2.0
+        circles = [c for c in circles if not (abs(c[0] - fx) <= 55 and abs(c[1] - fy) <= 55)]
     else:
         fx = fy = None
-
-    if circles is None:
-        try:
-            circles = _map_event_circles(img) or []
-        except Exception:  # noqa: BLE001
-            circles = []
-        circles = [c for c in circles if not _node_banned(c[0], c[1])]
-    if fx is not None:
-        circles = [c for c in circles if not (abs(c[0] - fx) <= 55 and abs(c[1] - fy) <= 55)]
 
     max_ev = max(int(w.get(k, 0)) for k, _l, _kw in NODE_EVENT_CATS)
     for c in circles:
