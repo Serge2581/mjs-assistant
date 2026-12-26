@@ -17,6 +17,9 @@ const S = {
   weightsMeta: [],
   weightsDefault: {},
   weightsPresets: [],
+  activePresetSlot: (() => {
+    try { return Number(localStorage.getItem("mjsWeightsSlot")) || 0; } catch (e) { return 0; }
+  })(),
 };
 
 const DEV = new URLSearchParams(location.search).has("dev");
@@ -132,12 +135,30 @@ function sameWeightSet(a, b) {
   return ka.every((k) => Number(a[k]) === Number(b[k]));
 }
 
+function markActivePresetSlot(slot) {
+  S.activePresetSlot = Number(slot) || 0;
+  try {
+    if (S.activePresetSlot) localStorage.setItem("mjsWeightsSlot", String(S.activePresetSlot));
+    else localStorage.removeItem("mjsWeightsSlot");
+  } catch (e) { /* 隐私模式等忽略 */ }
+}
+
+function activeWeightsSlot() {
+  const presets = S.weightsPresets || [];
+  const pinned = presets.find((p) => p.slot === S.activePresetSlot);
+  if (pinned && sameWeightSet(pinned.weights, S.weights)) return pinned.slot;
+  // 记住的那套对不上了（手动改过 / 被清空）：清掉记忆，再按内容找
+  if (S.activePresetSlot) markActivePresetSlot(0);
+  const hit = presets.find((p) => sameWeightSet(p.weights, S.weights));
+  return hit ? hit.slot : 0;
+}
+
 function syncWeightsTheme() {
   const page = $("#weightsPage");
   if (!page) return;
   [1, 2, 3].forEach((n) => page.classList.remove("preset-slot-" + n));
-  const hit = (S.weightsPresets || []).find((p) => sameWeightSet(p.weights, S.weights));
-  if (hit) page.classList.add("preset-slot-" + hit.slot);
+  const slot = activeWeightsSlot();
+  if (slot) page.classList.add("preset-slot-" + slot);
 }
 
 function renderPresets() {
@@ -149,8 +170,10 @@ function renderPresets() {
   box.appendChild(title);
   const row = document.createElement("div");
   row.className = "presets-row";
+  const curSlot = activeWeightsSlot();
   (S.weightsPresets || []).forEach((p) => {
-    const same = sameWeightSet(p.weights, S.weights);
+    // 两套内容一样时（比如把当前权重又存了一份），只高亮最近「应用 / 存当前」的那一套
+    const same = p.slot === curSlot;
     const card = document.createElement("div");
     card.className = "preset-card preset-slot-" + p.slot + (same ? " active" : "");
     card.innerHTML = `
@@ -194,6 +217,8 @@ async function presetOp(action, slot, name) {
     }
     S.weightsPresets = r.presets || S.weightsPresets;
     if (action === "apply") S.weights = r.weights || S.weights;
+    if (action === "apply" || action === "save") markActivePresetSlot(slot);
+    if (action === "delete" && S.activePresetSlot === slot) markActivePresetSlot(0);
     renderPresets();
     if (action === "apply") renderWeights();
     const msg = { save: "已保存到预设", apply: "已应用预设，立即生效", delete: "已清空预设", rename: "已重命名预设" }[action];
