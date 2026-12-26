@@ -8996,6 +8996,14 @@ def _speed_evaluate(context, page):
         return False, info
     max_sp = max(speeds)
     info["max_speed"] = max_sp
+    # 2026-12-26 实机（221层「药到病除」卡死）：战前面板的敌方速度是「战役属性」口径（高层的 +300~400），
+    # 而 hero_attr_record 里记录的武将速度是基础属性（22/11 这种），两者不是同一把尺子；
+    # 继续按数值比较会把高层所有战斗都判成「敌方更快」→ 3 个战斗点全拉黑 → 只能反复点事件最后卡死。
+    # 口径明显不一致（敌方 ≥100 而记录 <100）时不拦，照常开打。
+    if max_sp >= 100 and threshold < 100:
+        info["why"] = (f"敌方速度 {speeds} 最高 {max_sp} 是战役属性口径(≥100)，记录速度 {threshold:g} 是基础属性，"
+                       f"口径不一致 → 本次不拦、正常开打")
+        return False, info
     if max_sp <= threshold:
         info["why"] = f"敌方速度 {speeds} 最高 {max_sp} <= 记录速度 {threshold:g} → 达标"
         return False, info
