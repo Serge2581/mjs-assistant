@@ -37,7 +37,8 @@
 
 1. 从 Releases 下载完整 zip 解压作为运行目录；
 2. 把本仓库 `git clone` 到别处，改完把 `agent/`、`studio/`、`resource/`、`interface.json` 等覆盖进运行目录调试；
-3. **不要提交** `studio/profile.json`、`studio/logs/`、`tools/tmp/`、`*.bak*`、打包产物。
+3. **不要提交** `studio/profile.json`、`studio/logs/`、`tools/tmp/`、`*.bak*`、打包产物；
+4. **抓图 / 收集的资料不要进仓库**：跑数据时自动存的截图、统计表会越攒越大，仓库会被撑到几百 MB。`.gitignore` 已屏蔽常见图片与压缩包，需要跟踪的图片用 `git add -f` 单独处理；资料建议放仓库外的本地目录，或另开分支/仓库。
 
 改动 Python 后先做语法检查：
 

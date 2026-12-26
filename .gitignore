@@ -13,6 +13,18 @@ resource/overlay_pos.json
 *.stop
 only_step.txt
 
+# 抓图/资料收集（会自动越攒越大，不进仓库；确实需要跟踪的图片请用 git add -f）
+*.png
+!resource/image/empty.png
+*.jpg
+*.jpeg
+*.bmp
+*.webp
+*.gif
+*.zip
+*.7z
+*.rar
+
 # 备份、临时文件与缓存
 *.bak
 *.bak*
