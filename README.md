@@ -13,7 +13,7 @@
 
 ## 下载与安装
 
-1. 前往本仓库的 **[Releases](../../releases)** 页面，下载最新版本的 `名将杀助手-vX.Y.Z.zip`。
+1. 前往本仓库的 **[Releases](../../releases)** 页面，下载最新版本附件（形如 `mingjiangsha-helper-vX.Y.Z.zip`；GitHub 附件名不含中文，内容就是 `名将杀助手-vX.Y.Z.zip`）。
 2. 解压到任意固定目录（路径不要含特殊符号），首次使用前请阅读 [`使用说明.md`](使用说明.md)。
 3. 需要安装并登录 MuMu 模拟器，且已进入游戏。
 
@@ -32,10 +32,17 @@ agent/          自动化主逻辑（日常、千里单骑、战斗、活动等�
 resource/       流程 JSON、图片模板、OCR 模型、题库与数据表
 studio/         本地控制台（Web 界面 + 任务调度）
 interface.json  任务与选项配置
-tools/          启动/看门狗/夜间调度/打包脚本
+tools/          启动/看门狗/打包脚本
 使用说明.md     用户手册
 更新日志.md     版本更新记录
+CONTRIBUTING.md 参与贡献指南
 ```
+
+## 反馈与共创
+
+- **遇到卡点 / 有想法**：直接到 [Issues](../../issues) 提，带上版本号、日志片段（`studio/logs/`）和界面截图，注意给账号、好友昵称打码。
+- **改了代码想合并**：Fork 本仓库，改完提 Pull Request；或者把你的 GitHub 用户名发给我，我拉你进 Collaborators，直接就能推分支。
+- 详细约定见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
 
 ## 开发与协作
 
