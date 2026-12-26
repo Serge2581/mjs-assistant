@@ -9,6 +9,7 @@
 from datetime import datetime
 import base64
 import difflib
+import glob
 import hashlib
 import json
 import math
@@ -30,6 +31,13 @@ from maa.pipeline import JRecognitionType, JOCR
 import cv2
 
 from maa.tasker import Tasker
+
+# 2026-12-26：事件选项评分权重改由 studio/weights.json 提供，
+# load_weights() 按文件修改时间自动重载，用户在二级页面改完立即生效（无需重启/停任务）。
+_STUDIO_DIR = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "studio"))
+if _STUDIO_DIR not in sys.path:
+    sys.path.insert(0, _STUDIO_DIR)
+from weights import load_weights as _load_weights  # noqa: E402
 
 
 # ---------------------------------------------------------------- 停止信号
@@ -135,7 +143,7 @@ CHIYUAN_TIER: dict[str, tuple[float, str]] = {
     "关羽": (5, "黑·完全凑数，没有意义"),
     "吴国太": (5, "黑·完全凑数，没有意义"),
     "左慈": (5, "黑·完全凑数，没有意义"),
-    "钟离眛": (5, "黑·完全凑数，没有意义"),
+    "钟离眜": (5, "黑·完全凑数，没有意义"),
     "典韦": (9, "绿·强度高，但必须最后拿"),
 }
 
@@ -160,6 +168,12 @@ def _chiyuan_tier(name: str) -> float:
 
 # 2026-11-10 用户口径（原话「驰援档改驰援优先」）：驰援 0~2 档的武将（马超 / 鲁肃 / 刘邦 /
 # 范增 / 龙且）在**单人物赠礼页**上也先拿「驰援」，再考虑信物。档位 ≥3 的仍按默认信物优先。
+CHIYUAN_FIRST_MAX_TIER = 2
+
+
+def _chiyuan_first(name: str) -> bool:
+    """这个武将是不是「驰援优先」那批（0~2 档）？"""
+    return _chiyuan_tier(name) <= CHIYUAN_FIRST_MAX_TIER
 
 
 def _chiyuan_note(name: str) -> str:
@@ -211,6 +225,13 @@ def _read_config() -> dict | None:
 # 脚本反而去拿了孙尚香的驰援：因为 XINWU_OWNER 里洛神泪写的是「甄姬」，对不上号。
 HERO_ALIAS = {
     "甄姬": "甄宓",
+    # 2026-12-24 19:09：「钟离眜」(U+771C) 在游戏/OCR 里常读成「钟离昧」(U+6627)
+    # 或「钟离眛」(U+771B)，偶发「钟商昧」；名单写的是「钟离眜」，导致
+    # _general_hits 严格子串匹配全部落空，赠礼走 fallback 选了刘邦而没拿到信物。
+    "钟离昧": "钟离眜",
+    "钟离眛": "钟离眜",
+    "钟商昧": "钟离眜",
+    "钟离沫": "钟离眜",
 }
 
 
@@ -230,23 +251,17 @@ def _parse_list(raw: str, default: list[str]) -> list[str]:
     "{cat1_list}"，解析出来是个假武将名，导致「名单里的张角/马超」被判成
     「不在名单」而被挪进仓库。含花括号的项一律丢掉。
     """
-    # 2026-12-24 修复：支持中英文逗号、顿号、分号、换行分隔（以前只 split(",")，
-    # 「章邯，钟离昧，司马懿」会粘成一个假人名，选人匹配不到、页内也拿不到自定义 10/20 分）。
     if not raw or not isinstance(raw, str):
-        raw = ",".join(str(x) for x in (default or []))
-    parts = re.split(r"[,，、;；\n\r]+", raw)
-    items = [_norm_hero(x) for x in parts if x.strip() and "{" not in x]
+        return list(default)
+    items = [_norm_hero(x) for x in raw.split(",") if x.strip() and "{" not in x]
     return items if items else [_norm_hero(x) for x in default]
 
 
 # 获取动态赠礼列表
 def _get_active_list(category: str, list_str: str = "") -> list[str]:
     """
-    获取「最高优先(cat1 信物)」/「次优先(cat2 驰援)」的活跃名单。
+    获取排除了已领取武将后的活跃列表（用于 OCR expected）。
     优先级：list_str（来自 UI） > gift_config.json > 代码默认列表
-    2026-12-25 用户口径：已选过的武将信物/驰援不会再出现，
-    所以已拿到信物的武将不再进 cat1 活跃名单、已拿到驰援的武将不再进 cat2 活跃名单，
-    不再按最高优先/次优先去选他们。
     """
     if list_str:
         # 优先级 1：用户通过 UI 输入的列表（最优先）
@@ -266,12 +281,9 @@ def _get_active_list(category: str, list_str: str = "") -> list[str]:
             # 优先级 3：代码内置默认列表
             full = CAT1_DEFAULT if category == "cat1" else CAT2_DEFAULT
 
-    # 2026-12-25 用户口径：已选过的武将信物/驰援不会再出现，
-    # 已拿到信物 → 从「最高优先(cat1)」剔除；已拿到驰援 → 从「次优先(cat2)」剔除。
-    # 2026-11-01 口径仍保留：四类全拿齐的武将不再选他。
-    reward = "信物" if category == "cat1" else "驰援"
-    return [n for n in full
-            if not _gift_done(n) and reward not in _taken_of(n)]
+    # 2026-11-01 用户口径：一个武将的 信物/驰援/资助/武将牌 **四类都拿过**才不再选他。
+    # （旧逻辑是「拿过一次就排除」，导致同一个人的驰援/资助/武将牌永远拿不到。）
+    return [n for n in full if not _gift_done(n)]
 
 
 # 识别选择赠礼
@@ -294,7 +306,7 @@ def _general_hits(context, category: str, list_str: str = "", rank_by_tier: bool
     items = _all_ocr(context, GIFT_SLOT_ROI)
     hits = []
     for text, box in items:
-        clean = _norm_hero(_clean_hero(text))
+        clean = _clean_hero(text)
         if len(clean) < 2:
             continue
         best = None
@@ -349,31 +361,6 @@ def _any_general(context, rank_by_tier=False):
     return cands[0]
 
 
-def _unrecorded_xinwu_hits(context):
-    """底部武将栏里「信物属于未录入归属武将（25 分档）」的武将卡 [(规范名, 框)]，按选人顺位排。
-
-    让不在 cat1/cat2 名单里的未录入归属武将也能参与外层选人比顺位（否则只有名单武将
-    全不在场走 fallback 时才有机会被他补库优先选中）。黑名单(90)/已拿过(80)/高优先(10) 都不算。
-    """
-    items = _all_ocr(context, GIFT_SLOT_ROI)
-    hits, seen = [], set()
-    for text, box in items:
-        raw = (text or "").strip()
-        clean = _hero_alias(_clean_hero(raw).replace(" ", ""))
-        if not clean or "赠礼" not in raw or clean in seen:
-            continue
-        if not re.fullmatch(r"[\u4e00-\u9fa5]{2,6}", clean):
-            continue
-        if _gift_done(clean):
-            continue
-        if _reward_prio(clean, "信物") != PRIO_XINWU_UNRECORDED:
-            continue
-        seen.add(clean)
-        hits.append((clean, box))
-    hits.sort(key=lambda x: (_hero_prio(x[0]), x[1][0]))
-    return hits
-
-
 # 验证消失
 def _click_general_until_gone(context, category, list_str, rank_by_tier=False):
     """按列表顺序点第一个命中的武将，点完确认他真的消失了再退出。
@@ -418,7 +405,7 @@ def _click_until_gone(context, roi, expected, click_delay=0.5, max_tries=15):
         return None
     first_text = None
     found_once = False
-    for _attempt in range(max_tries):
+    for _ in range(max_tries):
         items = _all_ocr(context, roi)
         hit = None
         for text, box in items:
@@ -427,11 +414,6 @@ def _click_until_gone(context, roi, expected, click_delay=0.5, max_tries=15):
                     if hit is None or idx < hit[0]:
                         hit = (idx, text, box)
                     break
-        # 首次点击前：最优先词还没 OCR 到、只认到次优先词时，先给右栏约 1 秒加载时间（最多前 4 轮），
-        # 防「顺序是驰援>资助，但驰援字样晚半拍出现，结果先点走了资助」（2026-12-24 萧何实例）。
-        if hit is not None and not found_once and hit[0] > 0 and _attempt < 4:
-            time.sleep(_jitter(0.25))
-            continue
         if hit is None:
             if found_once:
                 break
@@ -511,14 +493,14 @@ class SaveRewardScreenshot(CustomAction):
             filename = f"{timestamp}_领取奖励.png"
             filepath = os.path.join(reward_dir, filename)
 
-            # 保存图片（Windows 下 cv2.imwrite 写中文路径会静默失败，改用 imencode + tofile）
-            try:
-                ok_enc, buf = cv2.imencode(".png", image)
-                if ok_enc:
-                    buf.tofile(filepath)
-            except Exception as e:
-                print(f"[RewardScreenshot] 保存截图失败: {e}")
-            print(f"[RewardScreenshot] 截图已保存: {filepath}")
+            # 保存图片（cv2.imwrite 对中文路径会静默失败，改用 imencode + open 写字节）
+            ok, buf = cv2.imencode(".png", image)
+            if ok:
+                with open(filepath, "wb") as f:
+                    f.write(buf.tobytes())
+                print(f"[RewardScreenshot] 截图已保存: {filepath}")
+            else:
+                print("[RewardScreenshot] 编码失败，未保存")
             return True
 
         return False
@@ -529,16 +511,14 @@ class SaveRewardScreenshot(CustomAction):
 GIFT_REWARD_WORDS = ("并肩作战", "武将牌", "信物", "驰援", "资助")
 
 # ==================== 唯一的优先级标准（2026-11-10 19:5x 用户口径）====================
-# 主链（数字小的先拿）：
-#   高优先信物 > 高优先驰援 > 未录入归属信物 > 驰援 > 资助 > 信物 > 武将牌 > 并肩作战 > 黑名单
+# 八级链，数字小的先拿：
+#   自定义信物 > 自定义驰援 > 驰援 > 资助 > 信物 > 武将牌 > 并肩作战 > 黑名单
 #
-# 「高优先信物」（原「自定义信物」，10）= 信物名单(cat1_list)里的武将 + 他的信物
-# 「高优先驰援」（原「自定义驰援」，20）= 驰援名单(cat2_list)里的武将 + 他的驰援
-# 「未录入归属信物」（25，2026-12-25 用户口径）= 归属武将名下在模板库里一张图标都没有的信物，
-#   排在普通驰援(30)和录入了但没拿过的普通信物(50)之前；仍受黑名单(90)/已拿过(80)拦截。
+# 「自定义信物」= 信物名单(cat1_list)里的武将 + 他的信物
+# 「自定义驰援」= 驰援名单(cat2_list)里的武将 + 他的驰援
 #
-# **动态降级**（用户明确要求）：某个武将的高优先信物已经拿到手 → 他不再是
-#   「高优先信物」档，他的信物回落到普通「信物」档（50），于是
+# **动态降级**（用户明确要求）：某个武将的自定义信物已经拿到手 → 他不再是
+#   「自定义信物」档，他的信物回落到普通「信物」档（50），于是
 #     · 他页内不再优先点信物；
 #     · 选人顺位也自动往后掉（选人顺位 = 他身上「还能拿的最好一档」）。
 #   两个名单都在、但两边都拿过的，就只剩 资助/武将牌/并肩作战 可拿，自然排在最后。
@@ -546,17 +526,11 @@ GIFT_REWARD_WORDS = ("并肩作战", "武将牌", "信物", "驰援", "资助")
 # 历史坑（别再回退）：以前按「在 cat1 还是 cat2」分三套顺序 + 范增特例 +
 #   单人物页另一套，一共 6 套互相打架，才会出现「鲁肃该拿驰援却去点信物」。
 #   现在**只有这一个函数**：`_reward_prio()` 算出每一档的分，别处一律排序，不许再写死顺序。
-# 2026-12-24 用户口径：龙且与范增的「驰援」高于所有武将信物（含高优先信物 10 / 普通信物 50）。
-# 分设为 8：仅次于李斯本局首次资助(5)，高于高优先信物(10)；仍受黑名单(90)和已拿过(80)约束。
-CHIYUAN_TOP_XINWU = ("龙且", "范增")
-PRIO_TOP_CHIYUAN = 8     # 龙且/范增驰援（高于一切信物）
-
-PRIO_CAT1_XINWU = 10     # 高优先信物（原自定义信物）
-PRIO_CAT2_CHIYUAN = 20   # 高优先驰援（原自定义驰援）
-PRIO_XINWU_UNRECORDED = 25  # 未录入归属信物（归属武将名下无模板图标，在普通驰援之前）
+PRIO_CAT1_XINWU = 10     # 自定义信物
+PRIO_CAT2_CHIYUAN = 20   # 自定义驰援
 PRIO_CHIYUAN = 30        # 驰援（名单外）
 PRIO_ZIZHU = 40          # 资助
-PRIO_XINWU = 50          # 信物（名单外已录入归属 / 高优先信物已到手）
+PRIO_XINWU = 50          # 信物（名单外 / 自定义信物已到手）
 PRIO_HERO_CARD = 60      # 武将牌
 PRIO_BINGJIAN = 70       # 并肩作战
 PRIO_TAKEN = 80          # 这一类他身上已经拿过了
@@ -574,6 +548,9 @@ REWARD_PRIO = {
 REWARD_ORDER = ["驰援", "资助", "信物", "武将牌", "并肩作战"]
 
 # 兼容旧名字（老调用点/兜底分支还在用，内容就是上面这一条）
+GIFT_ORDER_MAIN = list(REWARD_ORDER)
+GIFT_ORDER_XINWU = list(REWARD_ORDER)
+GIFT_ORDER_CHIYUAN = list(REWARD_ORDER)
 GIFT_ORDER_DEFAULT = list(REWARD_ORDER)
 
 # 四类奖励都拿到过，就不再选这个武将了（2026-11-01 用户口径）。
@@ -678,6 +655,7 @@ def _in_named_list(name, raw, default=None) -> bool:
     return any(clean == n or clean in n or n in clean for n in pool if n)
 
 
+
 def _zizhu_taken() -> bool:
     """本局是否已经拿到过任何人的「资助」（李斯的资助只在这之前拿，之后就不碰）。"""
     with _gift_taken_lock:
@@ -716,46 +694,11 @@ def _taken_of(name) -> set:
         return set(_gift_taken.get(clean, ()))
 
 
-_xinwu_rec_owners_cache = {"ts": 0.0, "owners": frozenset()}
-
-
-def _xinwu_recorded_owners():
-    """已入库模板图标覆盖到的归属武将集合（按模板文件名查 XINWU_OWNER 归属，2 秒缓存）。
-
-    同一武将多个名字键（如萧何《九章律》/九章律）只要有一张对应图标入库就算「已录入」。
-    """
-    now = time.time()
-    if now - _xinwu_rec_owners_cache["ts"] < 2.0:
-        return _xinwu_rec_owners_cache["owners"]
-    try:
-        stems = [f[:-4] for f in os.listdir(XINWU_TPL_DIR) if f.endswith(".png")]
-    except Exception:
-        stems = []
-    bare_map = {}
-    for k, v in XINWU_OWNER.items():
-        bare_map.setdefault(k.strip("《》"), v)
-    owners = set()
-    for t in stems:
-        hero = XINWU_OWNER.get(t) or bare_map.get(t.strip("《》")) or _shop_xinwu_owner(t)
-        if hero:
-            owners.add(_norm_hero(_hero_alias(hero)))
-    frozen = frozenset(owners)
-    _xinwu_rec_owners_cache.update({"ts": now, "owners": frozen})
-    return frozen
-
-
-def _xinwu_owner_unrecorded(name) -> bool:
-    """以归属武将为标识：该归属武将名下没有任何已入库的模板图标 → True。"""
-    h = _norm_hero(_hero_alias(name))
-    return bool(h) and h not in _xinwu_recorded_owners()
-
-
 def _reward_prio(name, reward, cat1_list=None, cat2_list=None, blocked=None, tidy_on=None) -> int:
     """**唯一的打分函数**：某个武将的某一类奖励，现在该排第几（数字小的先拿）。
 
-    主链：李斯首资 5 > 龙且/范增驰援 8 > 高优先信物 10 > 高优先驰援 20
-          > 未录入归属信物 25 > 驰援 30 > 资助 40 > 信物 50
-          > 武将牌 60 > 并肩作战 70 > 已拿过 80 > 黑名单 90。
+    八级链：自定义信物 10 > 自定义驰援 20 > 驰援 30 > 资助 40 > 信物 50
+            > 武将牌 60 > 并肩作战 70 > 已拿过 80 > 黑名单 90。
     """
     ctx = _gift_ctx_get()
     cat1 = ctx["cat1"] if cat1_list is None else cat1_list
@@ -772,7 +715,7 @@ def _reward_prio(name, reward, cat1_list=None, cat2_list=None, blocked=None, tid
         return PRIO_TAKEN          # 他身上这一类已经拿过 → 一律垫在能拿的后面
 
     # 李斯特例（2026-11-06 19:20 用户口径）：本局还没拿过任何「资助」时，
-    # 他的资助是**全盘第一个**（比高优先信物还靠前）；已经拿过别人的资助就不再碰。
+    # 他的资助是**全盘第一个**（比自定义信物还靠前）；已经拿过别人的资助就不再碰。
     if reward == "资助" and clean in GIFT_ZIZHU_FIRST:
         return 5 if not _zizhu_taken() else PRIO_TAKEN
 
@@ -780,19 +723,14 @@ def _reward_prio(name, reward, cat1_list=None, cat2_list=None, blocked=None, tid
         return PRIO_BLOCKED
 
     if reward == "信物":
-        # 高优先信物：信物名单里的武将 + 他的信物。
+        # 自定义信物：信物名单里的武将 + 他的信物。
         # **动态降级**就发生在这里：信物已经到手 → 前面 `reward in got` 返回 80 之外的
         # 情况只有「信物没拿过」，所以这里判到的就是「还没拿他的信物」→ 保持 10。
         if _in_named_list(clean, cat1, CAT1_DEFAULT):
             return PRIO_CAT1_XINWU
-        # 未录入归属信物：该归属武将名下还没有任何模板图标入库 → 25（普通驰援30之前）。
-        if _xinwu_owner_unrecorded(clean):
-            return PRIO_XINWU_UNRECORDED
         return PRIO_XINWU
 
     if reward == "驰援":
-        if clean in CHIYUAN_TOP_XINWU:
-            return PRIO_TOP_CHIYUAN
         if _in_named_list(clean, cat2, CAT2_DEFAULT):
             return PRIO_CAT2_CHIYUAN
         # 视频判定负面档的驰援（周勃 / 黑字那批）：为它放弃资助不划算 → 压到资助后面。
@@ -807,7 +745,7 @@ def _reward_prio(name, reward, cat1_list=None, cat2_list=None, blocked=None, tid
 def _hero_prio(name) -> int:
     """选谁：这个武将**现在**最值得拿的那一档的分（越小越先点）。
 
-    这样「高优先信物已到手」的武将自动掉档（他的信物变 50，最好的可能只剩驰援 30），
+    这样「自定义信物已到手」的武将自动掉档（他的信物变 50，最好的可能只剩驰援 30），
     不用另外写一条「降级」规则——用户要的动态调低就是它的自然结果。
     """
     clean = _hero_alias(name)
@@ -866,40 +804,8 @@ STASH_BAG_RESERVE = 3                  # 背包要留的空行囊数
 # 2026-11-01 14:44 用户口径：**只有这几个武将的信物到手**才腾出 3 个空行囊。
 # 背包一共就 8 格，平时让它尽量装满，别为了"留空位"把名单外的信物一件件搬仓库。
 STASH_RESERVE_TRIGGERS = ("吕布",)
-# 2026-12-24 用户新增口径（空位最终定为 3 个）：「如果持有吕布信物，背包留下 3 个空格子」。
-# 只要本局持有吕布信物在背包，背包目标空位持续保持 3 格（旧逻辑只在刚拿到吕布那轮留 3 格，后续又被塞满）：
-#   · 地图主页左下角直接读「背包 N/M」，空位 ≥3 不开面板（零打扰）；
-#   · 空位 <3 时触发信物收纳开面板，把非 cat1 信物挪去仓库补回 3 格；
-#   · 吕布信物本身与十常侍西园账簿一样受保护，永不挪仓库。
-STASH_LVBU_HERO = "吕布"
-STASH_HOLD_LVBU_RESERVE = 3
-_stash_lvbu_in_bag = [False]      # 本局背包里已知持有吕布信物（由到手记录 + 背包扫格确认/修正）
-_stash_lvbu_due_flag = [False]    # probe 因「持有吕布且地图读得空位<3」置位，通知 stash_xinwu 执行整理
-_stash_lvbu_topup_floor = [None]  # 本层已做过一次吕布补空位的层数（防「名单内满包腾不出」导致每层反复开关背包）
-_stash_lvbu_at_first = [False]    # 已确认吕布信物就在背包第一格 (817,163)（未确认时每层最多开包归位一次）
-_stash_map_free_cache = {"ts": 0.0, "free": None}
 _xinwu_stash: list[str] = []
 _xinwu_stash_lock = threading.Lock()
-_xinwu_obtained: list[str] = []   # 本局拿到过的信物所属武将名（赠礼+商店统一在 _mark_xinwu_stash 记，只加不减，新局清空）
-
-
-def _xinwu_names_of_hero(hero: str) -> list[str]:
-    """按归属武将反查代表信物名（用于直接查看「拿到过/持有哪些信物」）。"""
-    h = _norm_hero(hero)
-    names = [k for k, v in XINWU_OWNER.items() if _norm_hero(v) == h]
-    if h == "十常侍" and not names:
-        names = ["西园账簿"]
-    return names
-
-
-def _xinwu_holdings_snapshot() -> list[dict]:
-    """直接读账本返回本局拿到过的信物列表（不落盘、不开背包、零识别开销）。"""
-    with _xinwu_stash_lock:
-        heroes = list(_xinwu_obtained)
-    out = []
-    for h in heroes:
-        out.append({"hero": h, "xinwu": _xinwu_names_of_hero(h)})
-    return out
 
 
 def _mark_xinwu_stash(name, cat1_list):
@@ -914,28 +820,12 @@ def _mark_xinwu_stash(name, cat1_list):
     clean = _clean_hero(name).replace(" ", "")
     if not clean:
         return False
-    with _xinwu_stash_lock:
-        if clean not in _xinwu_obtained:
-            _xinwu_obtained.append(clean)
-    # 2026-12-25 用户口径：持有吕布信物时按背包实际剩余空格保持 3 个空格。
-    # 拿到任何信物（含名单外、未录入归属信物档、西园账簿）都会占背包格：
-    # 作废地图「背包 N/M」缓存，并解除本层「腾不出 3 格」暂停记账，回地图重新查空位。
-    _stash_map_free_cache.update({"ts": 0.0, "free": None})
-    if _stash_lvbu_held():
-        _stash_lvbu_topup_floor[0] = None
     if clean in ("十常侍",):
         # 西园账簿是十常侍掉的最好信物，拿到就留着用，绝不能挪仓库，也不用查
         print("[Xinwu] 十常侍的信物（西园账簿）最好，留在背包")
         return False
-    is_lvbu_xinwu = (_norm_hero(clean) == STASH_LVBU_HERO)
-    if is_lvbu_xinwu:
-        _stash_lvbu_mark_held(True)
-        _stash_lvbu_topup_floor[0] = None
-        _stash_lvbu_at_first[0] = False
-    if _norm_hero(clean) == STASH_XIAOHE_HERO:
-        _stash_xiaohe_mark_held(True)
     pool = _parse_list(cat1_list, CAT1_DEFAULT)
-    inside = is_lvbu_xinwu or any(clean == n or clean in n or n in clean for n in pool if n)
+    inside = any(clean == n or clean in n or n in clean for n in pool if n)
     if not inside:
         # 2026-11-01 14:44 用户口径：**只按名单内的信物**触发整理，名单外的一律不管
         # （背包就 8 格，名单外的进来就让它堆着，等吕布的信物到了再一起清）。
@@ -963,6 +853,7 @@ STASH_CLOSE_PT = (480, 500)            # 点面板外的地图区域关闭抽屉
 # 面板里「背包 21/26」「仓库 14/99」的数字（面板一开，地图页左下角那两行字就被盖住了，
 # 只能读抽屉右上角这两个；11px 小字，_ocr_up 放大 3 倍才认得出）。
 STASH_BAG_USAGE_ROI = (876, 82, 78, 38)
+STASH_BOX_USAGE_ROI = (1152, 82, 78, 38)
 # 面板是一整块网格（列距 = 行距 = 89）：左 2 列是背包、右 3 列是仓库。
 # 2026-10-31 用饱和度连通域实测：列 817/906/1001/1090/1180。
 # **2026-11-01 14:30 实拍修正：背包只有 4 行（2×4=8 格，UI 写着「背包 7/8」），
@@ -992,6 +883,23 @@ def _bag_rows(cap=None):
         need = min(need, len(STASH_BOX_ROWS))
         return tuple(STASH_BAG_ROWS[0] + 89 * i for i in range(need))
     return STASH_BAG_ROWS
+
+
+def _bag_slots(cap=None):
+    """背包真实可用的格位（行优先），不超过界面读到的容量。
+
+    扩容后的尾行是半行：容量 11 时第 6 行只开放左格，右格是底部装饰，
+    `_cell_filled` 可能把装饰花纹误当物品。按容量截断后不会再长按/统计
+    超出容量的假格子；容量未知时仍用旧的基础 4 行。
+    """
+    slots = [(x, y) for y in _bag_rows(cap) for x in STASH_BAG_COLS]
+    try:
+        n = int(cap) if cap is not None else 0
+    except (TypeError, ValueError):
+        n = 0
+    if n > 0:
+        slots = slots[:n]
+    return slots
 # 仓库是**可滚动列表**（容量 99，一页只显示 18 格）。整页看着满了不代表仓库满了，
 # 必须往下滑再看（2026-10-31 用户口径：「仓库往下滑是有空位的」）。
 # 实测：面板里没选中任何格子时，在仓库列上下滑 = 滚动列表（不会拖动物品）。
@@ -1006,15 +914,12 @@ STASH_RARITY = ("传说", "史诗", "稀有", "精良", "普通", "非凡")  # �
 # 11px 小字在原图上认不出，必须裁这块放大 2 倍再 OCR。
 STASH_DETAIL_SCAN = (380, 60, 900, 600)
 STASH_HOLD_MS = 900
+# 详情条在长按过程中就已弹出；_stash_hold 的 adb swipe 本身会阻塞满 900ms。
+# 返回后先等 0.3 秒再读一次，认到完整名字就立即继续；没认出来则仍等到原来的
+# 1.1 秒再复核一次，保持旧版最终观察时机与最多 tries 轮重试不变。
+STASH_DETAIL_FIRST_WAIT = 0.30
+STASH_DETAIL_FALLBACK_WAIT = 1.10
 STASH_SIZE_CACHE: dict = {}
-# 信物图标模板库（图标 -> 信物名，配合 XINWU_OWNER 查归属，加速整理背包少长按）
-# 模板取 1280x720 逻辑分辨率下格子中心 48x48（half=24）内框：
-# 实测避开 ±35 外框与金框光晕后，选中/未选中自配 >=0.90、跨物品互配 <=0.25。
-XINWU_TPL_DIR = os.path.normpath(os.path.join(CONFIG_DIR, "..", "resource", "xinwu_tpl"))
-XINWU_TPL_HALF = 24
-XINWU_TPL_MIN_SCORE = 0.80
-XINWU_TPL_MIN_MARGIN = 0.08
-_xinwu_tpl_cache: dict = {"sig": None, "items": {}}
 
 # Maa 在这台 MuMu 上走 mumu 专属注入，只能点不能拖（post_touch_* 完全无效），
 # 背包跨区拖拽只能用 adb 的 motionevent 序列。
@@ -1022,60 +927,59 @@ _ADB_CANDIDATES = (
     r"D:/Program Files/Netease/MuMu/nx_main/adb.exe",
     r"D:/Program Files/Netease/MuMu/emulator/nemu/vmonitor/bin/adb.exe",
     r"C:/Program Files/Netease/MuMu/nx_main/adb.exe",
-    r"H:/Program Files/Netease/MuMu/nx_main/adb.exe",
 )
-
-
-def _adb_config_from_profile():
-    """从 studio/profile.json 读实际配置的 adb_path / serial（MuMu 装在其它盘时也能找到）。"""
-    try:
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        pp = os.path.join(root, "studio", "profile.json")
-        if os.path.exists(pp):
-            with open(pp, encoding="utf-8") as f:
-                dev = (json.load(f).get("device") or {})
-            return str(dev.get("adb_path") or "").strip(), str(dev.get("serial") or "").strip()
-    except Exception:
-        pass
-    return "", ""
-
-
-def _adb_candidate_paths():
-    import shutil
-    prof_adb, _ = _adb_config_from_profile()
-    paths = ([prof_adb] if prof_adb else []) + list(_ADB_CANDIDATES)
-    w = shutil.which("adb")
-    if w:
-        paths.append(w)
-    seen, out = set(), []
-    for p in paths:
-        if p and p not in seen:
-            seen.add(p)
-            out.append(p)
-    return out
+_ADB_RECONNECT_LOG = [0.0]   # 自动重连提示节流，避免值守误判重复刷屏
 
 
 def _adb_target():
     """返回 (adb 路径, 设备序列号)，找不到就 (None, None)。"""
-    adb = next((p for p in _adb_candidate_paths() if os.path.exists(p)), None)
+    profile = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "studio", "profile.json")
+    try:
+        with open(profile, encoding="utf-8-sig") as f:
+            device = json.load(f).get("device") or {}
+        configured = str(device.get("adb_path") or "").strip()
+        serial = str(device.get("serial") or "").strip()
+    except (OSError, ValueError, AttributeError):
+        configured = serial = ""
+    adb = next((p for p in (configured, *_ADB_CANDIDATES) if os.path.isfile(p)), None)
     if not adb:
         return None, None
-    try:
-        out = subprocess.run([adb, "devices"], capture_output=True, text=True, timeout=15).stdout
-    except Exception as e:
-        print(f"[Stash] 调 adb 失败: {e}")
-        return None, None
-    serials = []
-    for line in out.splitlines()[1:]:
-        parts = line.split()
-        if len(parts) >= 2 and parts[1] == "device":
-            serials.append(parts[0])
-    if not serials:
-        return None, None
-    _p, want_serial = _adb_config_from_profile()
-    if want_serial and want_serial in serials:
-        return adb, want_serial
-    return adb, serials[0]
+    # 2026-12-26 04:45：adb server 偶尔抽风，单次 `adb devices` 失败就整轮跳过，
+    # 反复打日志又被值守判成「重复刷屏」整机重启。这里重试一次，降低误跳概率。
+    # 2026-12-26 07:56：adb server 重启后 MuMu 的 127.0.0.1:16384 会从 devices 列表
+    # 掉线，只查不连会导致整局「找不到 adb」（PickHero 只认第1页、Xinwu 跳过信物）。
+    # 配置 serial 不在线时主动 adb connect 重连，连上再复查一次。
+    def _adb_online():
+        try:
+            out = subprocess.run([adb, "devices"], capture_output=True, text=True, timeout=15).stdout
+        except Exception as e:
+            print(f"[Stash] 调 adb 失败: {e}")
+            return None
+        for line in out.splitlines()[1:]:
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == "device" and (not serial or parts[0] == serial):
+                return parts[0]
+        return None
+
+    for attempt in range(2):
+        hit = _adb_online()
+        if hit:
+            return adb, hit
+        if attempt == 0:
+            if serial:
+                try:
+                    r = subprocess.run([adb, "connect", serial], capture_output=True, text=True, timeout=10)
+                    if "connected" in (r.stdout or "").lower():
+                        now = time.time()
+                        if now - _ADB_RECONNECT_LOG[0] >= 60:
+                            _ADB_RECONNECT_LOG[0] = now
+                            print(f"[Stash] adb 设备 {serial} 掉线，已自动重连")
+                except Exception:
+                    pass
+                time.sleep(0.8)
+            else:
+                time.sleep(1.0)
+    return None, None
 
 
 _ADB_CACHE = {}
@@ -1120,23 +1024,75 @@ def _adb_dev_size(adb, serial):
 
 def _adb_shell(adb, serial, cmd):
     try:
-        subprocess.run([adb, "-s", serial, "shell", cmd],
-                       capture_output=True, text=True, timeout=45)
+        done = subprocess.run([adb, "-s", serial, "shell", cmd],
+                              capture_output=True, text=True, timeout=45)
+        if done.returncode != 0:
+            detail = (done.stderr or done.stdout or "").strip().replace("\n", " ")[:180]
+            print(f"[Stash] adb 命令失败（退出码 {done.returncode}）: {detail or cmd[:120]}")
+            return False
         return True
     except Exception as e:
         print(f"[Stash] adb 命令失败: {e}")
         return False
 
 
-def _stash_hold(adb, serial, x, y):
-    """原地长按：出详情 + 选中（金色高亮框）。返回是否发出成功。"""
+def _stash_hold(adb, serial, x, y, duration_ms=None, dx=0, dy=0):
+    """原地长按：出详情 + 选中（金色高亮框）。返回 adb 是否成功退出。
+
+    duration_ms / dx / dy 供难读格子做更长的第二次按压和轻微落点偏移；
+    不传时与旧版完全一致（900ms、原坐标）。
+    """
     w, h = _adb_dev_size(adb, serial)
-    dx, dy = int(x * w / 1280), int(y * h / 720)
-    return _adb_shell(adb, serial, f"input swipe {dx} {dy} {dx} {dy} {STASH_HOLD_MS}")
+    px = max(0, min(w - 1, int((x + dx) * w / 1280)))
+    py = max(0, min(h - 1, int((y + dy) * h / 720)))
+    ms = int(duration_ms or STASH_HOLD_MS)
+    return _adb_shell(adb, serial, f"input swipe {px} {py} {px} {py} {ms}")
 
 
-def _stash_drag(adb, serial, x1, y1, x2, y2, hold_ms=250, steps=10, step_ms=110):
-    """把已高亮的格子 (x1,y1) 拖到 (x2,y2)。"""
+def _stash_drag_visible(context, before, x1, y1, x2, y2, timeout=1.8):
+    """拖完以后看画面：源格已从「有东西」变成空格才算真的挪走。
+
+    只认像素占用变化，不依赖游戏内部状态；before 拿不到时不冒充已验证，
+    由调用方走旧的命令返回值逻辑。
+    """
+    if before is None:
+        return None
+    deadline = time.monotonic() + timeout
+    while True:
+        after = _grab(context)
+        if after is not None:
+            try:
+                source_empty = not _cell_filled(after, x1, y1)
+                target_filled = _cell_filled(after, x2, y2)
+                if source_empty and target_filled:
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.2)
+
+
+def _stash_dblclick(adb, serial, x, y):
+    """双击格子：2026-12-26 10:30 用户实机确认，双击后信物才进入可拖动状态。
+
+    单击/长按只弹详情高亮，未双击时直接 DOWN+MOVE 会被游戏当成滑动，
+    拖动概率失败（走名字缓存的格子尤其明显：上次选中的还是别的格子）。
+    """
+    w, h = _adb_dev_size(adb, serial)
+    px = max(0, min(w - 1, int(x * w / 1280)))
+    py = max(0, min(h - 1, int(y * h / 720)))
+    return _adb_shell(adb, serial, f"input tap {px} {py}; sleep 0.12; input tap {px} {py}")
+
+
+def _stash_drag(adb, serial, x1, y1, x2, y2, hold_ms=250, steps=10, step_ms=110,
+                *, context=None, tag="Stash"):
+    """把格子 (x1,y1) 拖到 (x2,y2)，拖动前先双击源格确保进入可拖动状态。
+
+    传 context 时做真实落位复核：双击+旧 motionevent 手势若没让源格变空，
+    依次改用「长按选中 + motionevent」和「双击 + 原生 draganddrop」重试，
+    每次都看画面确认。不传 context 时保持旧的单命令行为（兼容脚本/旧调用）。
+    """
     w, h = _adb_dev_size(adb, serial)
     sx, sy = int(x1 * w / 1280), int(y1 * h / 720)
     ex, ey = int(x2 * w / 1280), int(y2 * h / 720)
@@ -1146,7 +1102,41 @@ def _stash_drag(adb, serial, x1, y1, x2, y2, hold_ms=250, steps=10, step_ms=110)
         my = sy + (ey - sy) * i // steps
         cmd += f"; input motionevent MOVE {mx} {my}; sleep {step_ms / 1000:.2f}"
     cmd += f"; sleep 0.15; input motionevent UP {ex} {ey}"
-    return _adb_shell(adb, serial, cmd)
+    # 先双击源格，让信物进入可拖动状态（而不是沿用上一格的高亮）
+    if not _stash_dblclick(adb, serial, x1, y1):
+        return False
+    time.sleep(0.25)
+    before = _grab(context) if context is not None else None
+    sent = _adb_shell(adb, serial, cmd)
+    if context is None:
+        return sent
+    landed = _stash_drag_visible(context, before, x1, y1, x2, y2) if sent else False
+    if landed:
+        return True
+    if before is None:
+        return sent
+    if landed is False:
+        current = _grab(context)
+        if current is not None and not _cell_filled(current, x1, y1):
+            return True
+    # 第一次没动：补一次长按选中再拖（兼容「长按详情条后拖走」的老手感）
+    print(f"[{tag}] 双击后拖动未确认，补长按选中再试 ({x1},{y1})→({x2},{y2})")
+    _stash_hold(adb, serial, x1, y1)
+    time.sleep(0.15)
+    if _adb_shell(adb, serial, cmd) and _stash_drag_visible(context, before, x1, y1, x2, y2):
+        print(f"[{tag}] 长按后拖动已确认")
+        return True
+    # 再不行：换系统原生 draganddrop，重试前重新双击源格
+    print(f"[{tag}] 改用原生 draganddrop 重试 ({x1},{y1})→({x2},{y2})")
+    _stash_dblclick(adb, serial, x1, y1)
+    time.sleep(0.25)
+    _adb_shell(adb, serial, f"input draganddrop {sx} {sy} {ex} {ey} 1200")
+    landed = _stash_drag_visible(context, before, x1, y1, x2, y2)
+    if landed:
+        print(f"[{tag}] 原生 draganddrop 拖动已确认")
+        return True
+    print(f"[{tag}] 拖动发送后源格仍占用，判定本次没挪动 ({x1},{y1})→({x2},{y2})")
+    return False
 
 
 def _grab(context):
@@ -1212,604 +1202,8 @@ def _stash_close(context):
     return not _stash_panel_open(context)
 
 
-def _xinwu_tpl_items():
-    """按需加载 resource/xinwu_tpl/*.png；目录里增删文件或改动时间变化会自动重载。"""
-    try:
-        files = sorted(f for f in os.listdir(XINWU_TPL_DIR) if f.endswith(".png"))
-    except Exception:
-        return {}
-    sig = []
-    for f in files:
-        p = os.path.join(XINWU_TPL_DIR, f)
-        try:
-            sig.append((f, os.path.getmtime(p), os.path.getsize(p)))
-        except OSError:
-            continue
-    sig = tuple(sig)
-    if _xinwu_tpl_cache["sig"] != sig:
-        items = {}
-        for f, _mt, _sz in sig:
-            p = os.path.join(XINWU_TPL_DIR, f)
-            try:
-                im = cv2.imdecode(np.fromfile(p, dtype=np.uint8), cv2.IMREAD_COLOR)
-                if im is not None and im.shape[:2] == (XINWU_TPL_HALF * 2, XINWU_TPL_HALF * 2):
-                    items[f[:-4]] = im
-            except Exception:
-                continue
-        _xinwu_tpl_cache["items"] = items
-        _xinwu_tpl_cache["sig"] = sig
-    return _xinwu_tpl_cache["items"]
-
-
-def _xinwu_patch_usable(im, x, y):
-    """该格裁片能不能用来认图/存模板：非空格(std>20)，且没被长按弹出的黑底详情框盖住。
-    实测：真图标 48x48 黑底(max<50)占比 0.001~0.086，被详情框盖住的格子占比 >0.7。"""
-    if im is None:
-        return False
-    h = XINWU_TPL_HALF
-    ih, iw = im.shape[:2]
-    if x - h - 7 < 0 or y - h - 7 < 0 or x + h + 7 > iw or y + h + 7 > ih:
-        return False
-    p = im[y - h:y + h, x - h:x + h]
-    if p.size == 0 or float(p.std()) <= 20:
-        return False
-    return float((p.max(axis=2) < 50).mean()) < 0.25
-
-
-def _xinwu_match_slot(im, x, y):
-    """模板匹配格子图标，返回 (标准信物名, 分数)；不够确定或被遮挡返回 ('', 最高分)。"""
-    if im is None:
-        return "", 0.0
-    if im.shape[:2] != (720, 1280):
-        im = cv2.resize(im, (1280, 720), interpolation=cv2.INTER_AREA)
-    if not _xinwu_patch_usable(im, x, y):
-        return "", 0.0
-    tpls = _xinwu_tpl_items()
-    if not tpls:
-        return "", 0.0
-    h = XINWU_TPL_HALF
-    win = im[y - h - 6:y + h + 6, x - h - 6:x + h + 6]
-    best_name, best_s = "", 0.0
-    scores = []
-    for name, tpl in tpls.items():
-        r = cv2.matchTemplate(win, tpl, cv2.TM_CCOEFF_NORMED)
-        # 只允许峰值中心偏离格子中心 <=3px（r 尺寸 13x13，中心在 [6,6]），避开详情条边缘峰
-        s = float(r[3:10, 3:10].max())
-        scores.append((s, name))
-        if s > best_s:
-            best_s, best_name = s, name
-    scores.sort(reverse=True)
-    runner = next((s for s, n in scores if n != best_name), 0.0)
-    if best_s >= XINWU_TPL_MIN_SCORE and (best_s >= 0.93 or best_s - runner >= XINWU_TPL_MIN_MARGIN):
-        return best_name, best_s
-    return "", best_s
-
-
-def _xinwu_canon_name(raw):
-    """归一长按 OCR 读到的信物名：优先对回 XINWU_OWNER 标准键；表里没有的按严格格式收原名入库。"""
-    t = (raw or "").replace(" ", "").strip()
-    if not t:
-        return ""
-    if t in XINWU_OWNER:
-        return t
-    if "西园" in t and "西园帐薄" in XINWU_OWNER:
-        return "西园帐薄"
-    bare = t.strip("《》")
-    for k in XINWU_OWNER:
-        if k.strip("《》") == bare:
-            return k
-    # 2026-12-25：XINWU_OWNER 偶有漏收（如曾漏掉的囊中锥），严格满足详情框读名格式也允许存模板，
-    # 避免同一格每 10 层反复白长按；归属仍由 _shop_xinwu_owner 决定，查不到归属就不会被误挪。
-    if (2 <= len(t) <= 8 and t not in STASH_RARITY
-            and not any(w in t for w in STASH_RARITY)
-            and re.fullmatch(r"[一-龥《》]+", t)):
-        return t
-    return ""
-
-
-def _xinwu_save_template(im0, x, y, raw_name, context=None):
-    """长按读名成功后，用干净内框自动补一个模板（名单内归一标准键，名单外严格格式收原名）。"""
-    canon = _xinwu_canon_name(raw_name)
-    if not canon:
-        return False
-    src = im0
-    if src is not None and src.shape[:2] != (720, 1280):
-        src = cv2.resize(src, (1280, 720), interpolation=cv2.INTER_AREA)
-    if not _xinwu_patch_usable(src, x, y):
-        # 长按前这格被上一个详情框挡住了；长按后本格自身不会被自己的详情框挡住，重抓一张补裁
-        src = _grab(context) if context is not None else None
-        if src is not None and src.shape[:2] != (720, 1280):
-            src = cv2.resize(src, (1280, 720), interpolation=cv2.INTER_AREA)
-    if not _xinwu_patch_usable(src, x, y):
-        return False
-    try:
-        os.makedirs(XINWU_TPL_DIR, exist_ok=True)
-        p = os.path.join(XINWU_TPL_DIR, f"{canon}.png")
-        if os.path.exists(p):
-            return False
-        h = XINWU_TPL_HALF
-        crop = src[y - h:y + h, x - h:x + h]
-        cv2.imencode(".png", crop)[1].tofile(p)
-        _xinwu_tpl_cache["sig"] = None   # 触发下次重载
-        if canon not in XINWU_OWNER:
-            print(f"[XinwuTpl] 名单外新信物入库：{canon}（不在 XINWU_OWNER，归属待补），"
-                  f"当前库 {len(_xinwu_tpl_items())} 件")
-        else:
-            print(f"[XinwuTpl] 新模板入库：{canon}（归属 {_shop_xinwu_owner(canon) or '?'}），"
-                  f"当前库 {len(_xinwu_tpl_items())} 件")
-        return True
-    except Exception as e:
-        print(f"[XinwuTpl] 保存模板失败 {canon}: {e}")
-        return False
-
-
-# 名单外漏收信物待补归属登记（2026-12-25 用户定稿）：
-#   自动发现 XINWU_OWNER 和补充 CSV 里都没有的信物时，除存模板外还要自动登记到 CSV 顶部，
-#   留空「归属武将」等用户补充；sidecar JSON 作为权威队列，防止 CSV 被 Excel 占用或覆盖丢记录。
-XINWU_PENDING_JSON = os.path.normpath(os.path.join(
-    CONFIG_DIR, "..", "resource", "xinwu_pending_owner.json"))
-XINWU_PENDING_CSV = os.path.normpath(os.path.join(
-    CONFIG_DIR, "..", "信物对照表_补充模板.csv"))
-_xinwu_pending_mem: set = set()          # 本次进程已知登记过的名字，避免每格扫模板都读写硬盘
-_xinwu_pending_mem_ready = [False]
-_xinwu_pending_lock_warn = [0.0]
-
-
-def _xinwu_is_table_name(t):
-    """t（含书名号变体/西园别名）是否已在 XINWU_OWNER 中。"""
-    s = (t or "").replace(" ", "").strip()
-    if not s:
-        return False
-    if "西园" in s:
-        return True
-    bare = s.strip("《》")
-    return any(s == k or bare == k.strip("《》") for k in XINWU_OWNER)
-
-
-def _xinwu_owner_for_name(t):
-    bare = (t or "").strip("《》")
-    for k, v in XINWU_OWNER.items():
-        if t == k or bare == k.strip("《》"):
-            return v
-    return ""
-
-
-def _xinwu_auto_name_ok(nm):
-    """自动补录前的信物名干净度校验：防止把「信物」「史诗品质」等 OCR 噪声写进归属表。"""
-    s = (nm or "").replace(" ", "").strip()
-    bare = s.strip("《》")
-    if not (1 <= len(bare) <= 7):
-        return False
-    if any(w in s for w in ("信物", "品质", "稀有", "史诗", "传说", "精良", "普通", "非凡",
-                            "长按", "详情", "关闭", "赠礼", "操作")):
-        return False
-    return all(("一" <= ch <= "龥") or ch in "·《》" for ch in s)
-
-
-def _xinwu_register_owner(xw_name, hero_name, source="自动识别补录"):
-    """直接把「信物名 → 归属武将」补进 XINWU_OWNER（立即生效）、sidecar JSON（重启持久）和补充 CSV。
-
-    返回 True=本次新录入或补齐，False=参数无效或已有不同归属未改动。
-    """
-    nm = (xw_name or "").replace(" ", "").strip()
-    hero = (hero_name or "").strip()
-    if not nm or not hero or not _xinwu_auto_name_ok(nm):
-        return False
-    exist = _xinwu_owner_for_name(nm)
-    if exist and _norm_hero(exist) != _norm_hero(hero):
-        print(f"[XinwuTpl] 「{nm}」已有归属「{exist}」，与本次「{hero}」不同，不自动覆盖（保留原归属）")
-        return False
-    XINWU_OWNER[nm] = hero
-
-    # 1) sidecar JSON 持久化（重载/重启自动合并）
-    data = {}
-    try:
-        if os.path.exists(XINWU_AUTO_OWNER_JSON):
-            d = json.load(open(XINWU_AUTO_OWNER_JSON, encoding="utf-8"))
-            if isinstance(d, dict):
-                data = d
-        data[nm] = hero
-        os.makedirs(os.path.dirname(XINWU_AUTO_OWNER_JSON), exist_ok=True)
-        tmpj = XINWU_AUTO_OWNER_JSON + ".tmp_agent"
-        with open(tmpj, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmpj, XINWU_AUTO_OWNER_JSON)
-    except Exception as e:
-        print(f"[XinwuTpl] 写自动归属 JSON 失败 {nm}（内存已生效）: {e}")
-
-    # 2) 从待补队列移除
-    try:
-        if os.path.exists(XINWU_PENDING_JSON):
-            pend = json.load(open(XINWU_PENDING_JSON, encoding="utf-8"))
-            if isinstance(pend, list):
-                left = [it for it in pend if not (isinstance(it, dict) and (it.get("name") or "").strip() in (nm, nm.strip("《》")))]
-                if len(left) != len(pend):
-                    tmpp = XINWU_PENDING_JSON + ".tmp_agent"
-                    with open(tmpp, "w", encoding="utf-8") as f:
-                        json.dump(left, f, ensure_ascii=False, indent=2)
-                    os.replace(tmpp, XINWU_PENDING_JSON)
-    except Exception as e:
-        print(f"[XinwuTpl] 清理待补队列失败 {nm}: {e}")
-
-    # 3) 同步 CSV：已有行填上归属并标已录入；没有则追加到表尾「现有记录」区并更新计数
-    import csv
-    try:
-        rows = []
-        if os.path.exists(XINWU_PENDING_CSV):
-            with open(XINWU_PENDING_CSV, encoding="utf-8-sig", newline="") as f:
-                rows = list(csv.reader(f))
-        hit = False
-        for r in rows[1:]:
-            if len(r) >= 2 and (r[1] or "").strip() in (nm, nm.strip("《》")):
-                while len(r) < 4:
-                    r.append("")
-                r[0] = "已录入"
-                r[2] = hero
-                tag = r[3] if "【" in r[3] else ""
-                r[3] = (tag + " " if tag else "") + f"已自动录入 XINWU_OWNER（归属 {hero}，{source}）"
-                hit = True
-        if not hit:
-            rows.append(["", nm, hero, f"{source}自动补录"])
-        # 更新表尾计数标签
-        in_bottom = False
-        bottom_cnt = 0
-        for r in rows:
-            if r and r[0].startswith("---- 以下为现有"):
-                in_bottom = True
-                continue
-            if in_bottom and len(r) > 1 and (r[1] or "").strip():
-                bottom_cnt += 1
-        for r in rows:
-            if r and r[0].startswith("---- 以下为现有"):
-                r[0] = f"---- 以下为现有 {bottom_cnt} 条记录（不改可整段忽略） ----"
-                break
-        tmpc = XINWU_PENDING_CSV + ".tmp_agent"
-        with open(tmpc, "w", encoding="utf-8-sig", newline="") as f:
-            csv.writer(f).writerows(rows)
-        os.replace(tmpc, XINWU_PENDING_CSV)
-    except Exception as e:
-        print(f"[XinwuTpl] 自动补录写 CSV 失败 {nm}（内存与 JSON 已生效，CSV 暂被占用时下次补写）: {e}")
-
-    # 让赠礼页 CSV 缓存立即失效重读，避免刚录完又被当成「不在 CSV 归属武将列」
-    if "_GIFT_CSV_OWNERS_CACHE" in globals():
-        _GIFT_CSV_OWNERS_CACHE["mtime"] = None
-
-    print(f"[XinwuTpl] ★ 已自动补录归属：「{nm}」→「{hero}」（{source}），"
-          f"本局立即生效（背包长按/商店认名、表格查重；后续背包图标模板入库后自动退出 25 分档），并已落盘持久保存")
-    return True
-
-
-def _xinwu_sync_pending_csv(pending):
-    """把 sidecar 待补名单同步进补充 CSV 顶部填写区；已进 XINWU_OWNER 的自动行标「已录入」。返回剩余待补列表。"""
-    import csv
-    tag_mark = "【自动补库发现】"
-    rows = []
-    if os.path.exists(XINWU_PENDING_CSV):
-        with open(XINWU_PENDING_CSV, "r", encoding="utf-8-sig", newline="") as f:
-            rows = list(csv.reader(f))
-    if not rows:
-        rows = [["操作(新增/修改/删除/留空不改)", "信物名(游戏内标准名)",
-                 "归属武将(游戏内名)", "备注(可选,我录入时会忽略)"]]
-
-    remain = [it for it in pending if not _xinwu_is_table_name(it.get("name", ""))]
-    remain_names = {it["name"] for it in remain}
-
-    # 1) 自动添加的行若现已进表，标已录入并从待补队列移除
-    changed_rows = False
-    for r in rows[1:]:
-        if len(r) < 4 or tag_mark not in r[3]:
-            continue
-        nm = r[1].strip() if len(r) > 1 else ""
-        if nm and _xinwu_is_table_name(nm):
-            r[0] = "已录入"
-            if not r[2].strip():
-                r[2] = _xinwu_owner_for_name(nm)
-            r[3] = tag_mark + " 已录入 XINWU_OWNER（归属 " + r[2] + "）"
-            changed_rows = True
-
-    # 2) 找出 CSV 里已有的信物名（避免重复插入），收集待插入行
-    existing_names = {(r[1] or "").strip() for r in rows[1:] if len(r) > 1 and (r[1] or "").strip()}
-    new_rows = []
-    for it in remain:
-        nm = it["name"]
-        if nm in existing_names:
-            continue
-        rar = ("稀有度：" + it["rarity"] + "；") if it.get("rarity") else ""
-        new_rows.append(["新增", nm, "",
-                         tag_mark + rar + f"首次于 {it.get('ts', '')} 自动补库发现，待补归属武将"])
-    if new_rows:
-        # 单独放在「自动发现的漏收信物」小标题区块下，不与顶部手填新增行混在一起
-        sec_title = "---- 自动发现的漏收信物（在「归属武将」列填好后发给助手录入） ----"
-        sec_idx = None
-        for idx, r in enumerate(rows):
-            if r and r[0].startswith("---- 自动发现的漏收信物"):
-                sec_idx = idx
-                break
-        if sec_idx is None:
-            ins_idx = len(rows)
-            for idx, r in enumerate(rows):
-                first = r[0] if r else ""
-                if idx >= 1 and first.startswith("---- 以下为现有"):
-                    ins_idx = idx
-                    break
-            rows[ins_idx:ins_idx] = [[sec_title, "", "", ""]]
-            sec_idx = ins_idx
-        rows[sec_idx + 1:sec_idx + 1] = new_rows
-        changed_rows = True
-
-    if not changed_rows:
-        return remain
-    tmp = XINWU_PENDING_CSV + ".tmp_agent"
-    try:
-        with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
-            csv.writer(f).writerows(rows)
-        os.replace(tmp, XINWU_PENDING_CSV)
-        return remain
-    except OSError as e:
-        try:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-        except OSError:
-            pass
-        now = time.time()
-        if now - _xinwu_pending_lock_warn[0] > 60:
-            _xinwu_pending_lock_warn[0] = now
-            print(f"[XinwuTpl] 补充 CSV 暂不可写（可能被 Excel 打开占用），已先记入 "
-                  f"xinwu_pending_owner.json，稍后自动补写 CSV：{e}")
-        return remain
-
-
-def _xinwu_maybe_record_off_table(raw_name, rarity="", source="", context=None, img=None):
-    """若名字不在 XINWU_OWNER（漏收新信物），持久化到待补队列并同步 CSV。
-
-    2026-12-25 用户口径调整：本函数只负责「表外信物名登记」，不再在背包里截图；
-    截图改到「选人页选中不在 CSV 归属武将列里的武将 → 点进赠礼详情页」时触发。
-    context/img 参数保留以兼容原调用点。
-    """
-    t = (raw_name or "").replace(" ", "").strip()
-    if not t or _xinwu_is_table_name(t):
-        return
-    if not _xinwu_pending_mem_ready[0]:
-        try:
-            if os.path.exists(XINWU_PENDING_JSON):
-                data = json.load(open(XINWU_PENDING_JSON, encoding="utf-8"))
-                if isinstance(data, list):
-                    for it in data:
-                        if isinstance(it, dict) and it.get("name"):
-                            _xinwu_pending_mem.add(it["name"])
-        except Exception:
-            pass
-        _xinwu_pending_mem_ready[0] = True
-
-    pending = []
-    try:
-        if os.path.exists(XINWU_PENDING_JSON):
-            data = json.load(open(XINWU_PENDING_JSON, encoding="utf-8"))
-            if isinstance(data, list):
-                pending = [it for it in data if isinstance(it, dict) and it.get("name")]
-    except Exception:
-        pending = []
-
-    now_txt = time.strftime("%Y-%m-%d %H:%M:%S")
-    entry = next((it for it in pending if it.get("name") == t), None)
-    is_new = entry is None
-    if is_new:
-        entry = {"name": t, "rarity": rarity or "", "ts": now_txt}
-        if source:
-            entry["source"] = source
-        pending.append(entry)
-        _xinwu_pending_mem.add(t)
-    else:
-        if rarity and not entry.get("rarity"):
-            entry["rarity"] = rarity
-
-    remain = _xinwu_sync_pending_csv(pending)
-    # 已进表的从 sidecar 队列里清掉，保持队列干净
-    try:
-        os.makedirs(os.path.dirname(XINWU_PENDING_JSON), exist_ok=True)
-        tmpj = XINWU_PENDING_JSON + ".tmp_agent"
-        with open(tmpj, "w", encoding="utf-8") as f:
-            json.dump(remain, f, ensure_ascii=False, indent=2)
-        os.replace(tmpj, XINWU_PENDING_JSON)
-    except Exception as e:
-        print(f"[XinwuTpl] 写待补名单 JSON 失败 {t}: {e}")
-
-    if is_new:
-        print(f"[XinwuTpl] 名单外新信物「{t}」（{rarity or '品质未知'}）尚未录入对照表，"
-              f"已登记到 CSV 待你补归属武将")
-
-
-# 赠礼详情页自动补录：选中武将名不在补充 CSV「归属武将」列时，只读 OCR「获得XXX」直接补录归属（不截图留档）
-_GIFT_CSV_OWNERS_CACHE = {"mtime": None, "names": set(), "xinwu": set()}
-_GIFT_HERO_SHOT_TS = {}          # 归一武将名 -> 上次尝试自动补录时间戳（60 秒节流，新一局清空）
-
-
-def _gift_csv_tables():
-    """读取补充 CSV 的「归属武将」列和「信物名」列（按 mtime 缓存，返回两个集合）。"""
-    try:
-        mt = os.path.getmtime(XINWU_PENDING_CSV)
-    except OSError:
-        mt = None
-    if _GIFT_CSV_OWNERS_CACHE["mtime"] == mt and _GIFT_CSV_OWNERS_CACHE["names"]:
-        return _GIFT_CSV_OWNERS_CACHE["names"], _GIFT_CSV_OWNERS_CACHE.get("xinwu", set())
-    names, xinwu_names = set(), set()
-    if mt is not None:
-        import csv
-        try:
-            with open(XINWU_PENDING_CSV, encoding="utf-8-sig", newline="") as f:
-                rows = list(csv.reader(f))
-            owner_col, xw_col = 2, 1
-            for r in rows[:3]:
-                for i, c in enumerate(r):
-                    if "归属武将" in (c or ""):
-                        owner_col = i
-                    if "信物名" in (c or ""):
-                        xw_col = i
-            for r in rows:
-                if len(r) > owner_col:
-                    raw = (r[owner_col] or "").strip()
-                    if raw and not raw.startswith("----") and "归属武将" not in raw:
-                        names.add(raw)
-                        names.add(_norm_hero(raw))
-                        names.add(_norm_hero(_hero_alias(raw)))
-                if len(r) > xw_col:
-                    xraw = (r[xw_col] or "").strip()
-                    if xraw and not xraw.startswith("----") and "信物名" not in xraw:
-                        xinwu_names.add(xraw)
-                        xinwu_names.add(xraw.strip("《》"))
-        except Exception as e:
-            print(f"[GiftShot] 读取补充 CSV 异常（本次沿用空集合）: {e}")
-    _GIFT_CSV_OWNERS_CACHE.update({"mtime": mt, "names": names, "xinwu": xinwu_names})
-    return names, xinwu_names
-
-
-def _gift_csv_owner_names():
-    """补充 CSV「归属武将(游戏内名)」列归一化名集合。"""
-    return _gift_csv_tables()[0]
-
-
-def _gift_find_xinwu_row(context):
-    """在详情页奖励栏里找「信物」那一行，返回 (文字, box=(x,y,w,h))；找不到返回 None。"""
-    for t, b in _all_ocr(context, GIFT_REWARD_ROI):
-        if "信物" in (t or ""):
-            return t, b
-    return None
-
-
-def _gift_parse_gain_name(items, label_box):
-    """纯函数：从「信物」标签附近的 OCR 结果里解析「获得XXX」中的信物名（去「获得」前缀）。"""
-    bx, by, bw, bh = [float(v) for v in label_box]
-    cands = []
-    for t, b in items or []:
-        s = (t or "").replace(" ", "").strip()
-        if not s or "获得" not in s:
-            continue
-        x, y, w, h = [float(v) for v in b]
-        cy = y + h / 2.0
-        # 必须在「信物」标签下方紧贴的第一行（标签 y≈183、获得行 y≈215），且左缘与标签对齐
-        if cy < by + bh * 0.45 or y > by + bh + 42:
-            continue
-        if x < bx - 30 or x > bx + 80:
-            continue
-        nm = s.split("获得", 1)[1]
-        if not nm:
-            # 「获得」和信物名被 OCR 拆成两个框：找同一行右侧紧邻的短中文串拼接
-            best = None
-            for t2, b2 in items or []:
-                s2 = (t2 or "").replace(" ", "").strip()
-                if not s2 or "获得" in s2:
-                    continue
-                x2, y2, w2, h2 = [float(v) for v in b2]
-                gap = x2 - (x + w)
-                if abs((y2 + h2 / 2.0) - cy) <= 12 and -4 <= gap <= 20 and x2 <= bx + 170:
-                    if best is None or gap < best[0]:
-                        best = (gap, s2)
-            if best:
-                nm = best[1]
-        nm = nm.strip("《》\"'“”‘’「」『』[]【】（）()，。、；;：:！!？?|丨-—_ \t")
-        if not nm or "枚" in nm or re.match(r"^\d", nm):
-            continue
-        cands.append((y, nm, s))
-    if not cands:
-        return "", ""
-    cands.sort(key=lambda it: it[0])
-    return cands[0][1], cands[0][2]
-
-
-def _gift_read_gain_xinwu_name(context, xinwu_hit):
-    """只读 OCR「信物」下方的「获得XXX」文本，返回 (信物名, 原始获得文本)。
-
-    绝不点击/长按「信物」行——赠礼页短按或原地 swipe 都可能被游戏当成领取奖励而直接退出页面。
-    先试 _ocr_up 放大识别，读不到再用 _all_ocr 原图兜底；两者都带有限高 ROI，不会串到下一行「并肩作战/驰援」。
-    """
-    _t, _b = xinwu_hit
-    bx, by, bw, bh = [int(v) for v in _b]
-    rx, ry = max(0, bx - 12), max(0, by - 4)
-    rw, rh = 175, bh + 42
-    roi = (rx, ry, rw, rh)
-    items = []
-    try:
-        items = _ocr_up(context, roi, zoom_h=280)
-    except Exception as e:
-        print(f"[GiftShot] 「信物」下方放大 OCR 异常（稍后尝试原图兜底）: {e}")
-    nm, raw = _gift_parse_gain_name(items, _b)
-    if nm:
-        return nm, raw
-    try:
-        items2 = _all_ocr(context, roi)
-    except Exception:
-        items2 = []
-    nm, raw = _gift_parse_gain_name(items2, _b)
-    if nm:
-        return nm, raw
-    merged = []
-    for t, _ in list(items or []) + list(items2 or []):
-        if t not in merged:
-            merged.append(t)
-    print(f"[GiftShot] 未从「信物」下方 OCR 出「获得XXX」文本，区域 {roi} 读到的文字: {' | '.join(merged)[:200]}")
-    return "", ""
-
-
-def _gift_maybe_shot_unlisted_hero(context, hero_name):
-    """选中武将不在补充 CSV「归属武将」列 → 点进赠礼详情页后直接只读 OCR「信物」下方的「获得XXX」，自动补录归属。
-
-    时机：调用点都在点击「XX赠礼」卡片之后、_try_rewards/_click_until_gone 点具体奖励之前。
-    全程只做只读 OCR，不截图留档、不写截图索引，不点击、不长按、不领取；补录完成后流程照常由 _try_rewards 正常领取奖励。
-    返回 True 表示归属已补录（或本就归该武将），False 表示未处理或未写入。
-    """
-    try:
-        raw_clean = _clean_hero(hero_name).replace(" ", "")
-        norm = _norm_hero(_hero_alias(hero_name))
-        if not raw_clean:
-            return False
-        csv_names, csv_xinwu = _gift_csv_tables()
-        if norm in csv_names or raw_clean in csv_names or _norm_hero(raw_clean) in csv_names:
-            return False
-        now = time.time()
-        if now - _GIFT_HERO_SHOT_TS.get(norm, 0.0) < 60.0:
-            return False
-
-        # 1) 确认已点进赠礼详情页，并找到「信物」奖励行（没有信物行就没有信物名可查）
-        xinwu_hit = None
-        for _ in range(4):
-            try:
-                xinwu_hit = _gift_find_xinwu_row(context)
-            except Exception:
-                xinwu_hit = None
-            if xinwu_hit:
-                break
-            time.sleep(0.4)
-        if not xinwu_hit:
-            print(f"[GiftAuto] 选中武将「{norm}」不在 CSV 归属武将列，但详情页未读到「信物」行，本次不处理")
-            return False
-
-        # 2) 直接 OCR「信物」下方的「获得XXX」（纯只读，无点击无长按）
-        nm, gain_text = _gift_read_gain_xinwu_name(context, xinwu_hit)
-        _GIFT_HERO_SHOT_TS[norm] = now
-
-        # 3) 拿到干净信物名 → 直接自动补录「信物名 → 该武将」进对照表并立即生效（无需再问用户，不截图）
-        nm_clean = (nm or "").strip()
-        auto_ok = False
-        if nm_clean and _xinwu_auto_name_ok(nm_clean):
-            exist_owner = _xinwu_owner_for_name(nm_clean)
-            if exist_owner and _norm_hero(exist_owner) == _norm_hero(norm):
-                auto_ok = True
-            else:
-                auto_ok = _xinwu_register_owner(nm_clean, norm, source=f"赠礼页获得行OCR自动识别（武将 {norm}）")
-        elif nm_clean:
-            print(f"[GiftAuto] OCR 读出的「{nm_clean}」未通过信物名干净度校验，不自动写入对照表")
-
-        print(f"[GiftAuto] 选中武将「{norm}」原不在 CSV 归属武将列 → 直接 OCR「信物」下方「{gain_text or '未识别'}」"
-              f"→ 信物名「{nm_clean or '未拆出'}」，自动补录结果={'成功/已有' if auto_ok else '未写入'}"
-              f"（归属「{_xinwu_owner_for_name(nm_clean) or '无'}」）")
-        return bool(auto_ok)
-    except Exception as e:
-        print(f"[GiftAuto] 赠礼详情页只读识别异常: {type(e).__name__}: {e}")
-        return False
-
-
 def _stash_read_name(context, adb, serial, x, y, tries=2):
-    """读格子信物名：先图标模板秒认（不长按），认不出再长按 OCR 并自动补库。
+    """长按格子读信物名。
 
     详情条一定带品质词（传说/史诗/稀有/精良/普通/非凡）。找到品质词后，
     取「和它同一行、位于它左边、最靠近它」的短中文串当名字。
@@ -1821,46 +1215,50 @@ def _stash_read_name(context, adb, serial, x, y, tries=2):
     跑同一张图 8/8 全对，所以不是坐标错、也不是长按没生效）。改成像别处一样
     裁剪 + 放大 2 倍再识别，实测「鸠杯/谶文/调兵符」都能读出来。
     """
-    img0 = _grab(context)
-    tname, _tscore = _xinwu_match_slot(img0, x, y)
-    if tname:
-        _xinwu_maybe_record_off_table(tname, source="模板命中", context=context, img=img0)
-        return tname
-    for _ in range(tries):
-        if not _stash_hold(adb, serial, x, y):
+    for attempt in range(tries):
+        # 第一次沿用原版 900ms/原坐标；同一格失败后的第二次改为更长按压并把
+        # 落点上移 6 画布像素（仍远在图标内部），避免底部/边缘格完全相同的
+        # 按压反复被动画或热区吞掉。只影响原本就要重试的格子，成功路径不变。
+        if attempt == 0:
+            held = _stash_hold(adb, serial, x, y)
+        else:
+            held = _stash_hold(adb, serial, x, y, duration_ms=STASH_HOLD_MS + 300, dx=0, dy=-6)
+        if not held:
             continue
-        time.sleep(1.1)
-        items = _ocr_up(context, STASH_DETAIL_SCAN, zoom_h=1200)
-        q = next((b for t, b in items if t in STASH_RARITY), None)
-        if not q:
-            # OCR 偶尔把品质词和相邻字连成一串（"传说·"），退一步用包含判断
-            q = next((b for t, b in items
-                      if len(t) <= 6 and any(w in t for w in STASH_RARITY)), None)
-        if not q:
-            if _stash_debug_cnt[0] < 3:
-                _stash_debug_cnt[0] += 1
-                print(f"[Stash] 长按({x},{y}) 后 OCR 到 {len(items)} 条: "
-                      + " | ".join(t for t, _ in items)[:240])
-            continue                       # 没弹详情，再长按一次
-        qx, qy = q[0], q[1]
-        cand = []
-        for t, b in items:
-            bx, by = b[0], b[1]
-            if bx <= 350 or bx >= qx or abs(by - qy) > 25:
-                continue                   # 左边 350 以內是左侧武将卡
-            if not (2 <= len(t) <= 8):
-                continue
-            if not re.fullmatch(r"[\u4e00-\u9fa5《》]+", t):
-                continue
-            cand.append((bx, t))
-        if cand:
-            cand.sort()
-            nm = cand[-1][1]
-            _xinwu_save_template(img0, x, y, nm, context=context)
-            r_txt = next((t for t, b in items if b == q), "")
-            # 传 context 现场抓帧：长按详情条（名字+品质）此时还挂在屏幕上，截到的正是读出名字的当时画面
-            _xinwu_maybe_record_off_table(nm, rarity=r_txt, source=f"格子({x},{y})", context=context)
-            return nm
+        started = time.monotonic()
+        time.sleep(STASH_DETAIL_FIRST_WAIT)
+        while True:
+            items = _ocr_up(context, STASH_DETAIL_SCAN, zoom_h=1200)
+            q = next((b for t, b in items if t in STASH_RARITY), None)
+            if not q:
+                # OCR 偶尔把品质词和相邻字连成一串（"传说·"），退一步用包含判断
+                q = next((b for t, b in items
+                          if len(t) <= 6 and any(w in t for w in STASH_RARITY)), None)
+            if q:
+                qx, qy = q[0], q[1]
+                cand = []
+                for t, b in items:
+                    bx, by = b[0], b[1]
+                    if bx <= 350 or bx >= qx or abs(by - qy) > 25:
+                        continue           # 左边 350 以內是左侧武将卡
+                    if not (2 <= len(t) <= 8):
+                        continue
+                    if not re.fullmatch(r"[\u4e00-\u9fa5《》]+", t):
+                        continue
+                    cand.append((bx, t))
+                if cand:
+                    cand.sort()
+                    return cand[-1][1]
+            # 本次还没读到完整名字：若仍在旧版固定等待窗口内，等到原来的 1.1 秒
+            # 再复核一次；窗口已过则和旧版一样交给下一轮长按（最多 tries 次）。
+            remaining = STASH_DETAIL_FALLBACK_WAIT - (time.monotonic() - started)
+            if remaining <= 0.05:
+                if not q and _stash_debug_cnt[0] < 3:
+                    _stash_debug_cnt[0] += 1
+                    print(f"[Stash] 长按({x},{y}) 后 OCR 到 {len(items)} 条: "
+                          + " | ".join(t for t, _ in items)[:240])
+                break
+            time.sleep(remaining)
     return ""
 
 
@@ -1887,118 +1285,15 @@ def _stash_scroll_box(adb, serial, to_top=False):
     return ok
 
 
-# 信物图标模板补库（第一阶段，2026-12-25 用户定稿）：
-#   每前进 10 层在地图页触发一轮，只扫「背包+仓库里模板库还不认识的信物」；
-#   已入库格子靠实时图案模板匹配毫秒级跳过（不点、不长按、不弹详情框，也不怕格子挪过位置）；
-#   不设入库件数上限，只设 30 秒总时间兜底：到点立即停止长按，关面板回地图页让任务继续前进。
-XINWU_LIB_SCAN_GAP = 10
-XINWU_LIB_SCAN_BUDGET = 30.0
-_xinwu_lib_scan_due = [False]           # probe 置位，StashXinwu.run 消费
-_xinwu_lib_scan_floor = [None]          # 上次触发补扫时的层数
+def _stash_cancel_select(context):
+    """清掉格子的金色选中框。
 
-
-def _xinwu_lib_scan_need_template(img, x, y) -> bool:
-    """这一格是否需要长按补库：有物品 + 未被详情框黑底遮挡 + 模板库暂未认出。"""
-    if not _cell_filled(img, x, y):
-        return False
-    if not _xinwu_patch_usable(img, x, y):
-        return False
-    tname, _s = _xinwu_match_slot(img, x, y)
-    return not tname
-
-
-def _xinwu_scan_unknown_templates(context, adb, serial, budget=XINWU_LIB_SCAN_BUDGET):
-    """只扫未入库信物图标的补库流程（自带 30 秒硬预算；背包格 + 仓库当前页逐屏向下翻）。"""
-    t0 = time.time()
-    deadline = t0 + float(budget)
-    try:
-        before_names = set(_xinwu_tpl_items().keys())
-    except Exception:
-        before_names = set()
-    reason = "扫完全部可见仓库页"
-
-    def _over_time():
-        return time.time() >= deadline
-
-    try:
-        # 1) 背包格（位置固定，不用滚动；模板认识的格子直接跳过）
-        for y in _bag_rows():
-            for x in STASH_BAG_COLS:
-                if _over_time():
-                    reason = "达到时间上限"
-                    return
-                img = _grab(context)
-                if img is None or not _xinwu_lib_scan_need_template(img, x, y):
-                    continue
-                # tries=1：只长按一轮，读不出留给下个 10 层，绝不在一格上反复重试拖时间
-                _stash_read_name(context, adb, serial, x, y, tries=1)
-
-        # 2) 仓库：先滚回顶部，从第 1 屏起逐屏扫；当前屏未满 18 格说明后面没有，直接结束
-        for _ in range(2):
-            if _over_time():
-                reason = "达到时间上限"
-                return
-            _stash_scroll_box(adb, serial, to_top=True)
-            time.sleep(0.5)
-
-        box_cells = [(x, y) for y in STASH_BOX_ROWS for x in STASH_BOX_COLS]
-        for page in range(STASH_BOX_PAGES + 1):
-            if _over_time():
-                reason = "达到时间上限"
-                break
-            img = _grab(context)
-            if img is None:
-                reason = "抓图失败收工"
-                break
-            filled_cnt = sum(1 for x, y in box_cells if _cell_filled(img, x, y))
-            if filled_cnt == 0:
-                reason = f"仓库第 {page + 1} 屏为空，无更多信物"
-                break
-            miss_seq = 0
-            bail_pages = False
-            for x, y in box_cells:
-                if _over_time():
-                    reason = "达到时间上限"
-                    bail_pages = True
-                    break
-                im2 = _grab(context)
-                if im2 is None or not _xinwu_lib_scan_need_template(im2, x, y):
-                    continue
-                nm = _stash_read_name(context, adb, serial, x, y, tries=1)
-                if nm:
-                    miss_seq = 0
-                else:
-                    miss_seq += 1
-                    # 沿用历史教训：翻页后列表常弹不出详情条，连续读不出就别白等 3 秒/格
-                    if miss_seq >= 4:
-                        print(f"[XinwuLib] 仓库第 {page + 1} 屏连续 {miss_seq} 格读不出名字，本轮提前收工")
-                        reason = "连续多格读不出名字收工"
-                        bail_pages = True
-                        break
-            if bail_pages or filled_cnt < len(box_cells):
-                if not bail_pages:
-                    reason = f"仓库第 {page + 1} 屏未满，已到底"
-                break
-            # 当前屏满 18 格且预算还够 → 往下翻一屏；翻不动（有选中框残留等）就直接收工，不反复重开面板
-            before_sw = _grab(context)
-            _stash_scroll_box(adb, serial)
-            time.sleep(0.8)
-            after_sw = _grab(context)
-            if (before_sw is not None and after_sw is not None
-                    and not _stash_img_moved(before_sw, after_sw)):
-                print("[XinwuLib] 仓库列表翻页未滚动，本轮先收工（下个 10 层再补）")
-                reason = "仓库翻页未滚动收工"
-                break
-    finally:
-        try:
-            now_names = set(_xinwu_tpl_items().keys())
-        except Exception:
-            now_names = set(before_names)
-        added = sorted(now_names - before_names)
-        cost = time.time() - t0
-        print(f"[XinwuLib] 本轮补库结束（{reason}）：耗时 {cost:.1f}s（预算 {budget:.0f}s），"
-              f"新入库 {len(added)} 件{f'：' + '、'.join(added) if added else ''}；"
-              f"模板库现有 {len(now_names)} 件")
+    **返回键不会只清选中，它会把整个面板关掉**（2026-11-01 16:46 实测：按完之后
+    下一帧就抓到「仓库这一页是空的」，整轮取回白跑）。所以这里只能关掉面板重开——
+    这是唯一可靠的无选中态手段，代价是列表回到顶部。
+    """
+    _stash_close(context)
+    _stash_open(context)
 
 
 def _stash_img_moved(a, b):
@@ -2010,6 +1305,34 @@ def _stash_img_moved(a, b):
         return float(d.mean()) > 2.0
     except Exception:
         return True
+
+
+def _stash_roll_to_end(context, adb, serial, tag="信物收纳"):
+    """把仓库列表滚到末尾，并**确认真的滚了**。
+
+    2026-11-01 15:30 龙且的「将印」没被取回：sweep 阶段刚长按过格子，格子带着金色
+    选中框，此时 swipe 被游戏当成「拖动物品」，列表一格都没往下走，"滚到末尾"实际上
+    还停在第一页 —— 读的全是旧信物，当然找不到新掉落的将印。
+    第一次滚动一定会动（面板刚打开时列表在顶部），所以只对第一次做校验：
+    滚不动 = 有选中框，先取消再滑；还不行就关掉面板重开（干净状态）。
+    """
+    before = _grab(context)
+    _stash_scroll_box(adb, serial)
+    time.sleep(0.8)
+    after = _grab(context)
+    if before is not None and after is not None and not _stash_img_moved(before, after):
+        print(f"[{tag}] 仓库列表没滚动（格子还带着选中框，滑动被当成拖动物品）→ 取消选中")
+        _stash_cancel_select(context)
+        _stash_scroll_box(adb, serial)
+        time.sleep(0.8)
+        after = _grab(context)
+        if after is not None and before is not None and not _stash_img_moved(before, after):
+            print(f"[{tag}] 还是滚不动 → 关面板重开，用干净状态再滑")
+            _stash_close(context)
+            _stash_open(context)
+    for _ in range(STASH_BOX_PAGES - 1):
+        _stash_scroll_box(adb, serial)
+        time.sleep(0.8)
 
 
 def _stash_page_empties(context, used=()):
@@ -2200,92 +1523,49 @@ def _stash_clear():
         _xinwu_stash.clear()
 
 
-def _stash_lvbu_mark_held(val: bool) -> None:
+# 买来就要立刻挪仓库的东西（2026-10-31 用户口径：草鞋便宜，看到就买，买完移仓库）。
+# 它不算「要留在背包的信物」，只是买个便宜货，占背包没意义。
+_stash_force: set = set()
+_stash_adb_warn_at: float = 0.0   # 「找不到 adb」提示节流（30s 一条），防止刷屏触发值守重启
+
+
+def _stash_force_pending():
     with _xinwu_stash_lock:
-        _stash_lvbu_in_bag[0] = bool(val)
+        return set(_stash_force)
 
 
-def _stash_lvbu_held() -> bool:
-    """当前是否应视为「持有吕布信物在背包」（内存确认标记 + 本层待确认队列里的吕布）。"""
+def _stash_force_add(name):
+    clean = (name or "").replace(" ", "").strip()
+    if not clean:
+        return
     with _xinwu_stash_lock:
-        if _stash_lvbu_in_bag[0]:
-            return True
-        return any(_norm_hero(n) == STASH_LVBU_HERO for n in _xinwu_stash)
+        _stash_force.add(clean)
 
 
-STASH_XIAOHE_HERO = "萧何"
-_stash_xiaohe_in_bag = [False]          # 本局背包内已知持有萧何信物（到手记录 + 背包扫格确认/修正）
-_xiaohe_resample = {"pending": False, "tries": 0, "last_try": 0.0, "reason": "", "old_speed": None}
-
-
-def _stash_xiaohe_mark_held(val: bool) -> None:
+def _stash_force_match(name):
+    """这个信物名是不是排队的常买件（OCR 认错一个字也算：草鞋→草靴）。"""
+    plain = (name or "").replace(" ", "").strip()
+    if not plain:
+        return ""
     with _xinwu_stash_lock:
-        _stash_xiaohe_in_bag[0] = bool(val)
+        for f in _stash_force:
+            if not f:
+                continue
+            if f in plain or plain in f or _name_like(plain, f) >= 0.5:
+                return f
+    return ""
 
 
-def _stash_xiaohe_held() -> bool:
-    """当前背包是否视为持有萧何信物（背包内确认标记 + 本层待确认队列里的萧何）。"""
-    with _xinwu_stash_lock:
-        if _stash_xiaohe_in_bag[0]:
-            return True
-        return any(_norm_hero(n) == STASH_XIAOHE_HERO for n in _xinwu_stash)
+def _stash_force_done(name):
+    hit = _stash_force_match(name)
+    if hit:
+        with _xinwu_stash_lock:
+            _stash_force.discard(hit)
 
 
-def _xiaohe_anomaly_shot(context, tag: str, reason: str) -> None:
-    """萧何信物保 3 格触发重记出现异常时自动截图留档（等用户判断怎么改逻辑），不中断流程。"""
-    try:
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        out_dir = os.path.join(root, "工作区", "异常截图")
-        os.makedirs(out_dir, exist_ok=True)
-        img = _grab(context)
-        if img is None:
-            print(f"[XiaoHe] ⚠ 异常（{reason}）但截图获取失败")
-            return
-        safe_tag = re.sub(r"[^\w一-龥-]", "_", str(tag or "anomaly"))[:40]
-        fname = time.strftime(f"xiaohe_{safe_tag}_%Y%m%d_%H%M%S") + f"_{int(time.time() * 1000) % 1000:03d}.jpg"
-        path = os.path.join(out_dir, fname)
-        cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])[1].tofile(path)
-        print(f"[XiaoHe] 📷 异常截图已保存：{path}（{reason}）—— 先留档等你判断如何修改逻辑")
-    except Exception as e:
-        print(f"[XiaoHe] 异常截图保存失败: {type(e).__name__}: {e}")
-
-
-def _map_bag_free_slots(context):
-    """在地图主页左下角读「背包 N/M」（上面一行是背包、下面一行是仓库），返回空位数 M-N；读不到返回 None。"""
-    now = time.time()
-    if now - _stash_map_free_cache["ts"] < 6.0:
-        return _stash_map_free_cache["free"]
-    free = None
-    try:
-        items = _ocr_up(context, STASH_MAP_ROI, zoom_h=120)
-        # 优先带「背包」前缀的一条
-        for t, _b in items:
-            compact = str(t or "").replace(" ", "")
-            if "背包" in compact:
-                m = re.search(r"背包[^\d]{0,4}(\d{1,3})\s*[/|｜]\s*(\d{1,3})", compact)
-                if m:
-                    free = int(m.group(2)) - int(m.group(1))
-                    break
-        # 兜底：OCR 把「背包」和「5/8」拆开时，取 ROI 内靠上（y 最小）的那组 N/M
-        if free is None:
-            ratios = []
-            for t, b in items:
-                m = re.search(r"(\d{1,3})\s*[/|｜]\s*(\d{1,3})", str(t or "").replace(" ", ""))
-                if m and b is not None:
-                    ratios.append((b[1] + b[3] / 2.0, int(m.group(1)), int(m.group(2))))
-            if ratios:
-                ratios.sort(key=lambda p: p[0])
-                _cy, u, c = ratios[0]
-                free = c - u
-    except Exception as e:
-        print(f"[Xinwu] 读地图背包格数异常：{e}")
-        free = None
-    _stash_map_free_cache["ts"] = now
-    _stash_map_free_cache["free"] = free
-    return free
-
-
+# 开局时要扫一次仓库，把名单信物拖回背包（否则本局不生效）。用 list 包一层免 global。
 _stash_fail = [0]        # 面板连续打不开的次数，>=3 就本局放弃收纳
+_stash_stall = [0]       # 常买件连着几轮没挪动（见 StashXinwu.run 的停滞看门狗）
 _stash_debug_cnt = [0]   # 读名失败时打印 OCR 原文的次数（只打前 3 次，别刷屏）
 # 信物名字缓存（2026-10-31 用户要求：每个信物都长按看一遍太慢）。
 # 格子位置是固定的，游戏自己不会挪动背包里的东西——认过一格就把名字记住，
@@ -2315,17 +1595,22 @@ def _stash_read_cached(context, adb, serial, x, y, cache):
     else:
         _stash_miss[(x, y)] = miss + 1
     return nm
-def _stash_free_bag_slot(context, used=()):
+# 2026-11-01 用户口径：**开局不再扫仓库**（太费时间，一开面板就要 20 多秒长按读格）。
+# 只有在真的拿到/买到指定信物、或者背包空位不够时才开面板。这个标志保留但不置位，
+# 万一以后要恢复「开局检查」把它设回 True 就行。
+_stash_verify_flag = [False]
+
+
+def _stash_free_bag_slot(context, used=(), cap=None):
     """背包里第一个空格，返回 (x, y) 或 None。"""
     img = _grab(context)
     if img is None:
         return None
-    for y in STASH_BAG_ROWS:
-        for x in STASH_BAG_COLS:
-            if (x, y) in used:
-                continue
-            if not _cell_filled(img, x, y):
-                return (x, y)
+    for x, y in _bag_slots(cap):
+        if (x, y) in used:
+            continue
+        if not _cell_filled(img, x, y):
+            return (x, y)
     return None
 
 
@@ -2440,16 +1725,16 @@ def _stash_retrieve(context, adb, serial, cat1_list, tag="信物收纳", to_end=
                 continue
             miss_seq = 0
             owner = _shop_xinwu_owner(name)
+            # 常买件（草鞋）是买来就丢仓库的，别再拖回背包——否则就是在两个库里来回搬
+            if any(w and w in name for w in SHOP_ALWAYS_BUY):
+                continue
             if not owner or not _in_names(owner, pool):
                 continue
-            slot = _stash_free_bag_slot(context, used)
+            slot = _stash_free_bag_slot(context, used, cap=cap)
             if not slot:
                 print(f"[{tag}] 背包没有空格了，名单信物「{name}」取不回来")
                 return back
-            # 模板秒认/缓存命中不再留下长按选中态，统一先点一下源格确保金框高亮再拖
-            context.tasker.controller.post_click(x, y).wait()
-            time.sleep(_jitter(0.4))
-            if _stash_drag(adb, serial, x, y, slot[0], slot[1]):
+            if _stash_drag(adb, serial, x, y, slot[0], slot[1], context=context, tag=tag):
                 used.add(slot)
                 back += 1
                 _stash_box_cache.pop((x, y), None)   # 仓库这格空了
@@ -2483,130 +1768,12 @@ def _stash_retrieve(context, adb, serial, cat1_list, tag="信物收纳", to_end=
 _stash_probe = {"scanned": False, "found": 0, "found_keep": 0}
 
 
-def _stash_place_lvbu_first(context, adb, serial, tag="信物收纳"):
-    """把背包里的吕布信物归位到第一格 (STASH_BAG_COLS[0], STASH_BAG_ROWS[0]) = (817,163)。
-
-    安全设计：
-      · 先读第一格名字，已是吕布信物直接返回，不重复搬；
-      · 第一格为空：直接选中吕布格拖入第一格，并用实时格子占用校验落位；
-      · 第一格被其它信物占用：借一个背包空格做中转（吕布→空格、原第一格物品→吕布原位、吕布→第一格），
-        每步都用 _cell_filled 校验成功才走下一步，中途失败不会丢信物；
-      · 背包一个空格都没有时跳过（不硬对调），本层不再反复尝试。
-    """
-    slot1 = (STASH_BAG_COLS[0], STASH_BAG_ROWS[0])
-    try:
-        img = _grab(context)
-        if img is None:
-            return False
-        _u0, cap0, _f0 = _stash_bag_state(context)
-        bag_cells = [(x, y) for y in _bag_rows(cap0 or STASH_BAG_CAP) for x in STASH_BAG_COLS]
-        # 先清掉已变空格子的旧名字缓存，避免缓存位置漂移误判
-        for pos in bag_cells:
-            if not _cell_filled(img, pos[0], pos[1]):
-                _stash_name_cache.pop(pos, None)
-
-        if _cell_filled(img, slot1[0], slot1[1]):
-            name1 = _stash_read_cached(context, adb, serial, slot1[0], slot1[1], _stash_name_cache)
-            if name1 and _shop_xinwu_owner(name1) == STASH_LVBU_HERO:
-                _stash_lvbu_at_first[0] = True
-                print(f"[{tag}] 吕布信物「{name1}」已在背包第一格 {slot1} ✓")
-                return True
-
-        # 找吕布信物当前所在格：优先用仍有效的缓存位置，没有再逐格读
-        lv_pos, lv_name = None, ""
-        for pos in bag_cells:
-            if pos == slot1 or not _cell_filled(img, pos[0], pos[1]):
-                continue
-            cached = _stash_name_cache.get(pos, "")
-            if cached and _shop_xinwu_owner(cached) == STASH_LVBU_HERO:
-                lv_pos, lv_name = pos, cached
-                break
-        if lv_pos is None:
-            for pos in bag_cells:
-                if pos == slot1 or not _cell_filled(img, pos[0], pos[1]):
-                    continue
-                nm = _stash_read_cached(context, adb, serial, pos[0], pos[1], _stash_name_cache)
-                if nm and _shop_xinwu_owner(nm) == STASH_LVBU_HERO:
-                    lv_pos, lv_name = pos, nm
-                    break
-        if not lv_pos:
-            print(f"[{tag}] 当前可见背包格里没找到吕布信物（可能在仓库或超出可见屏），本轮暂不移动")
-            return False
-        if lv_pos == slot1:
-            _stash_lvbu_at_first[0] = True
-            return True
-
-        def _move(src, dst):
-            # 先点一下源格确保金色高亮选中态（长按读名后选中态可能在别的格子上）
-            context.tasker.controller.post_click(src[0], src[1]).wait()
-            time.sleep(_jitter(0.4))
-            ok = _stash_drag(adb, serial, src[0], src[1], dst[0], dst[1])
-            time.sleep(_jitter(1.3))
-            im = _grab(context)
-            if im is None:
-                return False
-            dst_filled = _cell_filled(im, dst[0], dst[1])
-            src_filled = _cell_filled(im, src[0], src[1])
-            return bool(ok and dst_filled and not src_filled)
-
-        im_now = _grab(context)
-        first_filled = bool(im_now is not None and _cell_filled(im_now, slot1[0], slot1[1]))
-        ok_all = False
-        if not first_filled:
-            print(f"[{tag}] 吕布信物「{lv_name}」从 {lv_pos} → 第一格 {slot1}（第一格为空，直接拖入）")
-            ok_all = _move(lv_pos, slot1)
-            if ok_all:
-                _stash_name_cache.pop(lv_pos, None)
-                _stash_name_cache[slot1] = lv_name
-        else:
-            tmp = _stash_free_bag_slot(context, used=(slot1, lv_pos))
-            if not tmp:
-                print(f"[{tag}] 背包没有空余缓冲格可做换位中转，本轮吕布信物暂不置入第一格")
-                return False
-            other_name = _stash_name_cache.get(slot1, "")
-            print(f"[{tag}] 第一格已有「{other_name or '其它信物'}」→ 经空格 {tmp} 三步换位把吕布信物「{lv_name}」放入第一格")
-            ok1 = _move(lv_pos, tmp)
-            if ok1:
-                _stash_name_cache[tmp] = _stash_name_cache.pop(lv_pos, lv_name)
-                ok2 = _move(slot1, lv_pos)
-                if ok2:
-                    if other_name:
-                        _stash_name_cache[lv_pos] = other_name
-                    _stash_name_cache.pop(slot1, None)
-                    ok3 = _move(tmp, slot1)
-                    ok_all = ok3
-                    if ok_all:
-                        _stash_name_cache.pop(tmp, None)
-                        _stash_name_cache[slot1] = lv_name
-                        if other_name:
-                            _stash_name_cache[lv_pos] = other_name
-                else:
-                    # 第二步没动成：lv_pos 仍是空的，把吕布退回原位保底
-                    _move(tmp, lv_pos)
-                    print(f"[{tag}] 换位第二步未完成，已尝试把吕布信物退回 {lv_pos}")
-            else:
-                print(f"[{tag}] 换位第一步（吕布进缓冲格）未成功，原地放弃")
-
-        # 最终确认：直接长按重读第一格名字（绕缓存）验证真是吕布信物
-        if ok_all:
-            chk = _stash_read_name(context, adb, serial, slot1[0], slot1[1], tries=1)
-            if chk and _shop_xinwu_owner(chk) == STASH_LVBU_HERO:
-                _stash_name_cache[slot1] = chk
-                _stash_lvbu_at_first[0] = True
-                print(f"[{tag}] 已确认吕布信物「{chk}」置入背包第一格 {slot1} ✓")
-                return True
-            print(f"[{tag}] 移动后重读第一格为「{chk or '未读出'}」，未确认是吕布信物，下轮再核")
-        return False
-    except Exception as e:
-        print(f"[{tag}] 吕布信物置入第一格异常：{e}")
-        return False
-
-
 def _stash_sweep(context, adb, serial, cat1_list, tag="信物收纳", reserve=None, pre_names=None):
     """背包空位不足 reserve 个时，把名单外的信物挪进仓库，返回挪走个数（面板须已打开）。
 
-    reserve：本轮目标保留的空行囊数。调用方持有吕布信物时传 3；未持有吕布信物时
-    非满包非名单内信物场景 want_reserve=False → reserve=0，只确认名单内信物在不在背包。
+    2026-10-31 用户口径：背包永远留 3 个空行囊，编辑名单的信物优先放背包；
+    **只有空位不足 3 个，才从背包挪信物去仓库**补到 3 个。
+    所以空位够时这里一次长按都不做，只读一个数字就返回。
     pre_names：调用方已经长按读好的一遍名字 {(x,y): 名字}（整理背包+麒麟扫荡
     合并检查时传进来），有的话直接用，不再重复长按。
     """
@@ -2616,6 +1783,9 @@ def _stash_sweep(context, adb, serial, cat1_list, tag="信物收纳", reserve=No
     _stash_probe["found_keep"] = 0
     pool = _parse_list(cat1_list, CAT1_DEFAULT)
     print(f"[{tag}] 名单内 {len(pool)} 人：{'、'.join(pool)}")
+    force = _stash_force_pending()
+    if force:
+        print(f"[{tag}] 常买件要移仓库：{'、'.join(sorted(force))}")
     used_cnt, cap, free = _stash_bag_state(context)
     if free is None:
         # 面板上「7/8」这种金色小字 OCR 经常整块读空（放大 3 倍也一样，14:36/14:40 各漏一次）。
@@ -2623,7 +1793,7 @@ def _stash_sweep(context, adb, serial, cat1_list, tag="信物收纳", reserve=No
         # 比读那三个小字可靠得多；数不出来才退回「保守挪 1 个」。
         _img0 = _grab(context)
         if _img0 is not None:
-            _cells0 = [(x, y) for y in _bag_rows(cap) for x in STASH_BAG_COLS
+            _cells0 = [(x, y) for x, y in _bag_slots(cap)
                        if _cell_filled(_img0, x, y)]
             if _cells0:
                 cap = cap or STASH_BAG_CAP
@@ -2632,25 +1802,18 @@ def _stash_sweep(context, adb, serial, cat1_list, tag="信物收纳", reserve=No
                 print(f"[{tag}] 数字读不到 → 按格子占用推算 {used_cnt}/{cap}（空 {free} 格）")
     # pending 里属于名单内的武将 = 信物要留在背包的，空位够也得读一遍确认它在不在。
     must_find = [n for n in _stash_pending() if _in_names(n, pool)]
-    # 2026-12-24：只要持有吕布信物在背包，目标空位持续保持 STASH_HOLD_LVBU_RESERVE（3 格）；
-    # 其余仍沿用旧口径（只有触发名单/满背包才腾）。
-    lvbu_held = _stash_lvbu_held() or any(_norm_hero(n) == STASH_LVBU_HERO for n in must_find)
-    if lvbu_held:
-        _stash_lvbu_mark_held(True)
-    want_reserve = lvbu_held \
+    # 只有「吕布」的信物（或背包已经被塞满、不腾就放不进去）才真的腾空位；
+    # 其余名单内信物到手只做「确认在不在背包」，不搬东西（用户 14:44 口径）。
+    want_reserve = bool(force) \
         or any(_in_names(n, STASH_RESERVE_TRIGGERS) for n in must_find) \
         or (free is not None and free <= 0 and bool(must_find))
-    if lvbu_held:
-        reserve = STASH_HOLD_LVBU_RESERVE
     if not want_reserve:
         reserve = 0
         if must_find:
             print(f"[{tag}] 「{'、'.join(must_find)}」不在腾空位名单里"
                   f"（只有 {'/'.join(STASH_RESERVE_TRIGGERS)} 才腾 {STASH_BAG_RESERVE} 格）→ 只确认在不在背包")
-    elif lvbu_held and free is not None:
-        print(f"[{tag}] 持有吕布信物在背包 → 背包需保持留 {reserve} 个空格（当前空 {free} 格）")
     if free is None:
-        if not _stash_pending():
+        if not _stash_pending() and not force:
             print(f"[{tag}] 读不到背包格数，这次不挪")
             return 0
         need = 1 if (want_reserve or must_find) else 0
@@ -2658,10 +1821,8 @@ def _stash_sweep(context, adb, serial, cat1_list, tag="信物收纳", reserve=No
             print(f"[{tag}] 读不到背包格数（本层刚拿了新信物），保守挪 1 个给信物腾位置")
         else:
             print(f"[{tag}] 读不到背包格数，但本轮不腾空位 → 只确认信物在不在背包")
-    elif free >= reserve and not must_find:
+    elif free >= reserve and not force and not must_find:
         print(f"[{tag}] 背包 {used_cnt}/{cap}，还空 {free} 格（要留 {reserve} 格）→ 不用挪")
-        if lvbu_held:
-            _stash_place_lvbu_first(context, adb, serial, tag)
         return 0
     else:
         need = max(0, reserve - free)
@@ -2681,110 +1842,70 @@ def _stash_sweep(context, adb, serial, cat1_list, tag="信物收纳", reserve=No
         img = _grab(context)
         if img is None:
             return 0
-        cells = [(x, y) for y in _bag_rows(cap) for x in STASH_BAG_COLS
+        cells = [(x, y) for x, y in _bag_slots(cap)
                  if _cell_filled(img, x, y)]
         _stash_probe["scanned"] = True
         print(f"[{tag}] 背包可见 {len(cells)} 格有东西，逐个看名字找能挪的")
     if pre_names is not None:
         _stash_probe["scanned"] = True
-    # 2026-12-24 用户明确：受保护的信物只有两个（吕布信物、西园账簿），其它哪怕名单内也能挪。
-    # 腾 3 空格分两趟（第二趟直接命中第一趟已读的名字缓存，不重复长按）：
-    #   第 1 趟 allow_cat1=False：只挪名单外/未知名/常买件；
-    #   第 2 趟 allow_cat1=True （仅第 1 趟挪完仍不够 need 且 lvbu_held）：再挪名单内非保护信物。
-    # 受保护的两件（吕布信物、西园账簿）在两趟里都直接跳过，永不挪走。
+    # 挪够 need 个就 break 会让后面没读到的格子被当成「不存在」，于是误判
+    # 「信物不在背包」→ 白滚 5 页仓库（14:21:58 实机就是这样白等 30 秒）。
     if must_find:
         print(f"[{tag}] 还要确认「{'、'.join(must_find)}」的信物在背包里 → 读完所有格子")
     miss = 0
-    lvbu_found_in_scan = False
-    xiaohe_pos = None          # 萧何信物最后读到的背包格坐标（若本轮又被挪去仓库则需排除）
-    scan_completed = False   # 只有真跑完一整趟扫描才置 True（防止 need=0 直接 break 被误判成「完整扫过没找到」）
-    moved_from = set()       # 本次已拖出背包的格子坐标（防 pre_names 静态快照二次处理）
-    counted_pos = set()      # 已计入 found/found_keep 的格子坐标（防两趟重复计数）
-    missed_pos = set()       # 已报过读空的格子坐标
-    phases = (False, True) if (lvbu_held and need > 0) else (False,)
-    for phase_idx, allow_cat1_move in enumerate(phases):
-        phase_broke = False
-        if phase_idx > 0 and moved >= need and not force:
-            break            # 第一趟已补够空位且已扫完全部格子，不再跑第二趟
-        for x, y in cells:
-            if (x, y) in moved_from:
-                continue
-            # 注意：这里不能因为 moved >= need 就 break。must_find 非空时还要把剩余格子名字读完
-            # 确认名单内信物/吕布信物在不在包（下方只停「挪」，不停「读名」）。
-            name = (pre_names.get((x, y), "") if pre_names is not None else "") \
-                or _stash_read_cached(context, adb, serial, x, y, _stash_name_cache)
-            if not name:
-                if (x, y) not in missed_pos:
-                    missed_pos.add((x, y))
-                    miss += 1
-                    if miss <= 3:
-                        print(f"[{tag}] 格子({x},{y}) 长按后读不出名字")
-                continue
-            owner = _shop_xinwu_owner(name)
-            if owner == STASH_LVBU_HERO:
-                lvbu_found_in_scan = True
-            if owner == STASH_XIAOHE_HERO:
-                xiaohe_pos = (x, y)
-            if (x, y) not in counted_pos:
-                counted_pos.add((x, y))
-                if owner and owner in _stash_pending():
-                    _stash_probe["found"] += 1
-                    if _in_names(owner, pool):
-                        _stash_probe["found_keep"] += 1
-            # 非保护名单内信物在「非 allow_cat1_move 趟」跳过；need 补够后（无论 must_find 是否还有未确认项）一律停挪，只继续读名
-            cat1_keep = bool(owner and _in_names(owner, pool) and not allow_cat1_move)
-            if moved >= need or cat1_keep:
-                continue
-            if owner == "十常侍":
-                print(f"[{tag}] 「{name}」是十常侍的西园账簿（受保护信物），留背包")
-                continue
-            if owner == STASH_LVBU_HERO:
-                print(f"[{tag}] 「{name}」是吕布信物（受保护信物）→ 留背包")
-                continue
-            # 走到这里还需再确认非保护（上面 cat1_keep 只在 not allow_cat1_move 时拦，
-            # allow_cat1_move 趟要拦的吕布/十常侍已在上面 continue 了）
-            if owner and _in_names(owner, pool):
-                print(f"[{tag}] 「{name}」是 {owner} 的信物（非受保护信物——仅吕布信物/西园账簿受保护）→ 挪仓库腾 3 格")
-            elif not owner:
-                print(f"[{tag}] 「{name}」不在信物对照表 → 按名单外，可挪仓库")
-            slot = _stash_free_slot(context, used_slot)
-            if not slot:
-                print(f"[{tag}] 这一页仓库格子都占满了，停手")
-                phase_broke = True
-                break
-            # 模板秒认/缓存命中不再留下长按选中态，统一先点一下源格确保金框高亮再拖
-            context.tasker.controller.post_click(x, y).wait()
-            time.sleep(_jitter(0.4))
-            if _stash_drag(adb, serial, x, y, slot[0], slot[1]):
-                used_slot.add(slot)
-                moved += 1
-                moved_from.add((x, y))
-                _stash_name_cache.pop((x, y), None)   # 背包这格空了
-                _stash_box_cache[slot] = name         # 仓库新格直接记住
-                print(f"[{tag}] 「{name}」（{owner or '名单外'}）→ 仓库 {slot}（{moved}/{need}）")
-                time.sleep(1.8)
-            else:
-                print(f"[{tag}] 「{name}」拖不动，跳过")
-        if phase_broke:
-            scan_completed = False
+    for x, y in cells:
+        if moved >= need and not force and not must_find:
             break
-        scan_completed = True
-    # 同步吕布信物是否在背包：扫到→置 True；完整读完所有格且无读空却没见吕布→修正为 False（可能被事件失去）
-    if lvbu_found_in_scan:
-        _stash_lvbu_mark_held(True)
-    elif (scan_completed and miss == 0 and cells and cap
-          and cap <= len(_bag_rows(cap)) * len(STASH_BAG_COLS)):
-        _stash_lvbu_mark_held(False)
-        print(f"[{tag}] 本次完整扫背包未见吕布信物 → 更新为未持有吕布信物（不再强制留空位）")
-    # 同步萧何信物是否在背包：最后读到的格子未被挪走才算仍持有；完整读完且无读空却没见→修正为 False
-    if (xiaohe_pos is not None and xiaohe_pos not in moved_from):
-        _stash_xiaohe_mark_held(True)
-    elif (scan_completed and miss == 0 and cells and cap
-          and cap <= len(_bag_rows(cap)) * len(STASH_BAG_COLS)):
-        _stash_xiaohe_mark_held(False)
-    # 腾空位之后再把吕布信物归位到背包第一格（此时背包空格已补出来，换位中转更方便）
-    if _stash_lvbu_held():
-        _stash_place_lvbu_first(context, adb, serial, tag)
+        name = pre_names.get((x, y), "") if pre_names is not None \
+            else _stash_read_cached(context, adb, serial, x, y, _stash_name_cache)
+        if not name:
+            miss += 1
+            if miss <= 3:
+                print(f"[{tag}] 格子({x},{y}) 长按后读不出名字")
+            continue
+        plain = name.replace(" ", "").strip()
+        is_force = any(f and (f in plain or plain in f or _name_like(plain, f) >= 0.5)
+                       for f in force)
+        # 2026-11-02 19:50 实机（龙且的信物「将印」）暴露：`need` 为 0 时
+        # （名单内信物到手、但不需要腾空位）这里 `moved(0) >= need(0)` 恒成立，
+        # **每个格子都在读名字前被 continue 掉**，于是「只确认信物在不在背包」
+        # 这条分支一次都没检查过 → found_keep 永远是 0 → 误判「背包里没找到」
+        # → 白去仓库末尾翻（仓库还是空的）。确认在不在背包时不能跳格子。
+        if not is_force and moved >= need and not must_find:
+            continue                       # 普通挪够了，但还要继续找常买件
+        owner = _shop_xinwu_owner(name)
+        if owner and owner in _stash_pending():
+            _stash_probe["found"] += 1
+            if _in_names(owner, pool):
+                _stash_probe["found_keep"] += 1
+        if owner == "十常侍":
+            print(f"[{tag}] 「{name}」是十常侍的西园账簿（最好的信物），留背包")
+            continue
+        if is_force:
+            print(f"[{tag}] 「{name}」是常买件（便宜货，不占背包）→ 移仓库")
+        elif owner and _in_names(owner, pool):
+            print(f"[{tag}] 「{name}」是 {owner} 的信物 → 名单内，留背包")
+            continue
+        elif not owner:
+            # 不在 73 条对照表里的信物（衔枚/巫蛊人偶等新物品）：按名单外处理，
+            # 空位不足时照样挪仓库腾位（对照表更新不过来，死认会卡满背包）。
+            print(f"[{tag}] 「{name}」不在信物对照表 → 按名单外，可挪仓库")
+        slot = _stash_free_slot(context, used_slot)
+        if not slot:
+            print(f"[{tag}] 这一页仓库格子都占满了，停手")
+            break
+        if _stash_drag(adb, serial, x, y, slot[0], slot[1], context=context, tag=tag):
+            used_slot.add(slot)
+            moved += 1
+            _stash_name_cache.pop((x, y), None)   # 背包这格空了
+            _stash_box_cache[slot] = name         # 仓库新格直接记住
+            if is_force:
+                _stash_force_done(plain)
+                force = _stash_force_pending()
+            print(f"[{tag}] 「{name}」（{owner or '名单外'}）→ 仓库 {slot}（{moved}/{need}）")
+            time.sleep(1.8)
+        else:
+            print(f"[{tag}] 「{name}」拖不动，跳过")
     # 原来写成 `{'，已补到 N 格' if moved >= need}`：need=0 时 0>=0 成立，
     # 明明一个没挪也会打出「背包空位已补到 0 格」，看着像腾好了，其实什么也没做。
     if moved:
@@ -3008,84 +2129,290 @@ class ProbeHandChange(CustomRecognition):
         return None
 
 
-def _ten_hand_change_cancel_pt(context, img=None):
-    """确认屏幕上有「是否需要更换初始手牌？」弹窗时，返回「取消」按钮点击坐标；没有弹窗返回 None（绝不盲点）。"""
-    if img is None:
-        img = _grab(context)
+def _cancel_hand_change_after_ten(context, tag="TenReward"):
+    """十常侍蛊惑面板关掉后，游戏必然弹「是否需要更换初始手牌？」→ 点「取消」。
+
+    2026-11-03 22:07 用户反馈：蛊惑结束后没取消换手牌，脚本直接进了战斗。
+    原来完全靠 pipeline 的 `probe_hand_change`，但那个识别要把 20px 金色描边标题
+    放大 4 倍才读得出，实测会漏——漏了之后就轮到「打开作战面板」，弹窗一直挂着。
+    这里在「蛊惑面板刚关」这个百分百成立的上下文里直接点按钮，不再赌 OCR：
+    先尽量认一次（只为把日志说清楚），认没认到都点。
+    """
+    time.sleep(_jitter(1.0))
+    seen = ""
+    for t, _b in _ocr_up(context, (450, 300, 390, 100), zoom_h=400):
+        s = (t or "").replace(" ", "")
+        if "初始手牌" in s or "更换" in s:
+            seen = s
+            break
+    print(f"[{tag}] 蛊惑结束 → 取消换手牌（{('认到：' + seen) if seen else '未认到，按惯例直接点取消'}）")
+    # 取消按钮中心（pipeline「取消换手牌」click target [706,396,60,34] 的中心）
+    context.tasker.controller.post_click(*_jitter_pt((736, 413), 5)).wait()
+    time.sleep(_jitter(0.7))
+
+
+def _battle_menu_state(context, image):
+    """优先排除取消托管，两种按钮共用图标，不能只比图标。"""
+    img = _canvas(image)
     if img is None:
         return None
-    head = _ocr_crop_on_frame(context, img, (430, 290, 420, 120), zoom_h=360)
-    head_txt = "".join((t or "").replace(" ", "") for t, _b in (head or []))
-    has_head = ("初始手牌" in head_txt) or ("更换" in head_txt)
-    btn_items = _ocr_crop_on_frame(context, img, (620, 360, 240, 110), zoom_h=220)
-    cancel_box = next(((t, b) for t, b in (btn_items or []) if "取消" in (t or "") and b is not None), None)
-    if has_head and cancel_box is not None:
-        t, b = cancel_box
-        return int(b[0] + b[2] / 2.0), int(b[1] + b[3] / 2.0), head_txt
-    if has_head:
-        return 736, 413, head_txt
-    if cancel_box is not None and any(k in head_txt for k in ("手牌", "初始", "更换")):
-        t, b = cancel_box
-        return int(b[0] + b[2] / 2.0), int(b[1] + b[3] / 2.0), head_txt
-    return None
+    if _match(img, "battle_auto_active.png", (1180, 155, 100, 62), .76):
+        return "active"
+    if _match(img, "托管.png", (1195, 128, 80, 84), .86):
+        return "ready"
+    # 未展开时不跑小字 OCR。展开后即使缺图也能按完整文字判断。
+    if not _match(img, "battle_menu_settings.png", (1110, 45, 90, 85), .76):
+        return None
+    text = "".join(t for t, _ in _ocr_up_on(context, img, (1180, 174, 100, 30), 150))
+    if "取消" in text:
+        return "active"
+    return "ready" if text == "托管" else None
 
 
-def _cancel_hand_change_after_ten(context, tag="TenReward"):
-    """十常侍战斗触发后若弹出「是否需要更换初始手牌？」→ 点「取消」。
+@AgentServer.custom_recognition("battle_panel_needed")
+class BattlePanelNeeded(CustomRecognition):
+    """「打开作战面板」的前置判定：确认还在战斗里，再去点右上角菜单。
 
-    2026-12-24 修正：旧版「未认到也盲点一次 (736,413)」在选完蛊惑直接回地图时会误点地图，
-    现在必须先 OCR 认到换手牌弹窗（标题或「取消」按钮）才点，没弹窗只打日志不动屏幕。
+    2026-12-24 实机：刚打赢/结算画面出来时，左上仍 OCR 得到「第」，
+    命中「打开作战面板」→ 点 (1224,80) 打开菜单，但这时根本没有托管
+    按钮可点，空转约 20 秒后报「流程未走通」，14:52/14:53 连续触发值守
+    重启死循环。这里先看底部是否已经出现结算按钮字样（下一步/点击空白/
+    确定/领取奖励），有就直接让位给「下一步」「点击空白下一步」等节点。
     """
+
+    PANEL_ROI = (55, 45, 110, 40)
+    BOTTOM_ROI = (430, 575, 420, 115)
+
+    def analyze(self, context, argv):
+        raw = getattr(argv, "image", None)
+        hit = None
+        for t, b in _ocr_up_on(context, raw, self.PANEL_ROI, zoom_h=300):
+            if "第" in (t or ""):
+                hit = b
+                break
+        if hit is None:
+            return None
+        bottom = "".join(t for t, _ in _ocr_on(context, raw, self.BOTTOM_ROI))
+        for w in ("下一步", "点击空白", "确定", "领取奖励", "已通关", "战绩"):
+            if w in bottom:
+                print(f"[Battle] 底部出现「{w}」→ 已是结算画面，不打开作战面板")
+                return None
+        # 2026-12-25：已是托管状态就别再开面板。否则菜单会盖住「离开中…」提示条，
+        # 之后既认不出已托管、又反复点菜单，卡到 20s 超时重启。
+        img = getattr(argv, "image", None)
+        if _match(_canvas(img), "battle_auto_active.png", (1180, 155, 100, 62), .76):
+            return None
+        if EnsureTuoguan.active_on(context, img):
+            print("[Battle] 已是托管状态 → 不打开作战面板（避免菜单遮住离开中提示）")
+            return None
+        return tuple(int(v) for v in hit)
+
+
+@AgentServer.custom_recognition("battle_auto_ready")
+class BattleAutoReady(CustomRecognition):
+    def analyze(self, context, argv):
+        # 结算页上点出来的菜单也可能糊弄出「托管」按钮，先排掉已经打完的画面
+        img = getattr(argv, "image", None)
+        if _battle_over_hint(context, img):
+            return None
+        if _battle_menu_state(context, img) == "ready":
+            return (1209, 151, 47, 48)
+
+
+def _battle_over_hint_detail(context, image=None):
+    """返回 (结算提示文本, box)。box 用于当场点击，不只是用于判断。"""
+    items = (_ocr_on(context, image, (430, 575, 420, 115)) if image is not None
+             else _all_ocr(context, (430, 575, 420, 115)))
+    for t, b in items:
+        s = (t or "").replace(" ", "")
+        if any(w in s for w in ("下一步", "点击空白", "领取奖励", "已通关")):
+            return s, tuple(b)
+    return "", None
+
+
+def _battle_over_hint(context, image=None):
+    """底部是否出现结算提示词（下一步/点击空白/领取奖励/已通关）。
+
+    可选传入已有的一帧复用，避免每次判定都重新截屏。
+    """
+    return _battle_over_hint_detail(context, image)[0]
+
+
+def _click_battle_over_prompt(context, image, over):
+    """已确认本场结束后，直接点 OCR 到的结算提示按钮，避免停留在托管节点。
+
+    这是原 pipeline「下一步 / 点击空白下一步」会做的同一件事，只是把交接
+    提前到 EnsureTuoguan 内：识别到就立即点，不再依赖下一轮节点重新命中。
+    """
+    text, box = _battle_over_hint_detail(context, image)
+    if not text or box is None:
+        print(f"[Battle] 已看到「{over}」但这一帧定位不到按钮框，交回 pipeline 结算")
+        return False
+    cx, cy = int(box[0] + box[2] // 2), int(box[1] + box[3] // 2)
+    context.tasker.controller.post_click(*_jitter_pt((cx, cy))).wait()
+    print(f"[Battle] 战斗已结束（{over}）→ 当场点击「{text}」({cx},{cy})，直接交接给结算")
     time.sleep(_jitter(0.5))
-    clicked = False
-    for _ in range(3):
-        pt = _ten_hand_change_cancel_pt(context)
-        if pt is None:
-            if clicked:
-                print(f"[{tag}] 换手牌弹窗已关闭 ✓")
-            else:
-                print(f"[{tag}] 未看到换手牌弹窗，不盲点取消")
-            return
-        cx, cy, seen = pt
-        print(f"[{tag}] 认到换手牌弹窗（{seen[:20]}）→ 点取消 @({cx},{cy})")
-        context.tasker.controller.post_click(*_jitter_pt((cx, cy), 5)).wait()
-        clicked = True
-        time.sleep(_jitter(0.7))
+    return True
+
+
+# 2026-12-26 03:44 复盘：战斗在托管生效前已打完、点掉「点击空白处关闭」后，
+# 游戏会再弹「不在房间内」提示框；旧结算提示词不含它，助手停在「开启托管」直到流程未走通。
+_NOT_IN_ROOM_ROI = (380, 290, 520, 200)
+_NOT_IN_ROOM_OK_ROI = (500, 400, 280, 110)
+
+
+def _not_in_room_detail(context, image=None):
+    """识别「不在房间内」提示框，返回 (提示文字, 提示框)。"""
+    items = (_ocr_on(context, image, _NOT_IN_ROOM_ROI) if image is not None
+             else _all_ocr(context, _NOT_IN_ROOM_ROI))
+    for t, b in items:
+        s = (t or "").replace(" ", "")
+        if "不在房间" in s:
+            return s, tuple(b)
+    return "", None
+
+
+def _dismiss_not_in_room(context, image=None):
+    """当场点掉「不在房间内」提示框的「确定」，避免卡在托管/结算之间。"""
+    text, _ = _not_in_room_detail(context, image)
+    if not text:
+        return False
+    ok = None
+    items = (_ocr_on(context, image, _NOT_IN_ROOM_OK_ROI) if image is not None
+             else _all_ocr(context, _NOT_IN_ROOM_OK_ROI))
+    for t, b in items:
+        if "确定" in (t or "").replace(" ", ""):
+            ok = tuple(b)
+            break
+    pt = (int(ok[0] + ok[2] // 2), int(ok[1] + ok[3] // 2)) if ok else (640, 457)
+    context.tasker.controller.post_click(*_jitter_pt(pt)).wait()
+    print(f"[Battle] 不在房间内提示（{text}）→ 点「确定」{pt}")
+    time.sleep(_jitter(0.6))
+    return True
 
 
 @AgentServer.custom_action("ensure_tuoguan")
 class EnsureTuoguan(CustomAction):
-    """点「托管」之前，先确认现在**不在**托管状态。
+    """由托管图标模板触发。按钮中心与右侧武将重叠，点上沿并确认状态。
 
-    坑（2026-11-01 16:34 实机抓到的）：托管按钮是 19x15 的小图，阈值只能压到 0.7
-    （实测分数 0.779），**已经托管时它照样匹配成功** → 战斗循环每轮点一次，
-    等于反复「开启/取消托管」，游戏就僵在那儿不出牌，看着就像"歇逼"。
-    这里用底部那行红字「离开中…点击取消离开状态」兜底：认到就一次都不点。
+    2026-12-23 用户反馈：托管偶尔点不了、会误点开武将详情页导致卡住。
+    改为在按钮上沿安全区轮换多个落点，误开详情时立即关闭再换位置重试。
     """
 
-    ROI = (452, 512, 240, 130)      # 「离开中」红字（与 pipeline 里「已托管」同一个原生 OCR 口径）
-    BTN = (1234, 168)               # 托管按钮中心（pipeline target [1216,152,36,32] 的中心）
+    # 1280×720 画布。托管按钮识别框 (1209,151,47,48)，向下偏移会进入右侧武将详情，
+    # 候选落点全部压在上沿 y<=166，避开详情热区。
+    BTN = (1233, 164)
+    BTN_CANDIDATES = ((1233, 164), (1221, 157), (1245, 157), (1215, 162), (1250, 162))
+    # 2026-12-25 07:30 复盘：「离开中…点击取消离开状态」提示条横跨 x≈505~875、y≈568~605，
+    # 旧 ROI (442,534,405,102) 右缘只到 847 切掉尾巴，133 宽的 pipeline ROI 更是只切到左半截，
+    # 战斗中特效/慢帧一叠加就 OCR 读空 → 误判「没托管」→ 去开作战面板，菜单一盖更读不到，
+    # 空转到 20s 超时重启（03:50 / 05:16 / 07:30 三次都是它）。放宽到整条并放大再认。
+    ROI = (430, 525, 480, 115)
 
-    def _is_tuoguan(self, context):
-        # 这里故意用**原生 OCR**而不是 _ocr_up：pipeline 的「已托管/验证托管」就是原生 OCR
-        # 认这块红字，实测能认；放大重采样反而把金色描边的红字糊掉。
-        for t, _b in _all_ocr(context, self.ROI):
+    @classmethod
+    def active(cls, context):
+        """截图一次后复用同一帧做多项判定，避免每次判定连抓 3~4 次屏。"""
+        try:
+            context.tasker.controller.post_screencap().wait()
+            raw = context.tasker.controller.cached_image
+        except Exception:  # noqa: BLE001
+            return False
+        return cls.active_on(context, raw)
+
+    @classmethod
+    def active_on(cls, context, image):
+        if image is None:
+            return False
+        if _battle_menu_state(context, image) == "active":
+            return True
+        # 便宜的原尺寸 OCR（宽 ROI 已覆盖整条提示），认不出再放大兜底，全程复用同一帧
+        for t, _ in _ocr_on(context, image, cls.ROI):
+            if "离开中" in t or "取消离开" in t:
+                return True
+        for t, _ in _ocr_on(context, image, (1180, 145, 100, 68)):
+            if "取消托管" in t:
+                return True
+        for t, _ in _ocr_up_on(context, image, cls.ROI, zoom_h=400):
             s = (t or "").replace(" ", "")
             if "离开中" in s or "取消离开" in s:
                 return True
         return False
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
-        if self._is_tuoguan(context):
-            print("[Battle] 已经在托管中（离开中）→ 不再点托管")
+        frame = _grab(context)
+        if _dismiss_not_in_room(context, frame):
+            frame = _grab(context)
+        if self.active_on(context, frame):
+            print("[Battle] 已在托管中，不重复点击")
             return True
-        context.tasker.controller.post_click(*_jitter_pt(self.BTN)).wait()
-        time.sleep(1.3)
-        if self._is_tuoguan(context):
-            print("[Battle] 开启托管 ✓")
-        else:
-            print("[Battle] 点了托管但没看到「离开中」，下一轮再试")
-        return True
+        over = _battle_over_hint(context, frame)
+        if over:
+            print(f"[Battle] 底部出现「{over}」→ 战斗已结束，不再找托管")
+            _click_battle_over_prompt(context, frame, over)
+            _dismiss_not_in_room(context)
+            return False   # 直接交回 pipeline on_error 结算链，不再继续走「托管」
+        if _stopping() or _battle_menu_state(context, frame) != "ready":
+            return False
+        total = len(self.BTN_CANDIDATES)
+        for idx, pt in enumerate(self.BTN_CANDIDATES, 1):
+            if _stopping():
+                return False
+            context.tasker.controller.post_click(*pt).wait()
+            # 模拟器慢帧时托管提示条可能 3~4s 后才出来，旧窗口 2.5s 太短会误判失败
+            for delay in (0.6, 0.9, 1.3, 1.8):
+                time.sleep(delay)
+                frame = _grab(context)
+                if _dismiss_not_in_room(context, frame):
+                    frame = _grab(context)
+                if self.active_on(context, frame):
+                    print(f"[Battle] 托管上沿点击成功（落点 {idx}/{total} {pt}），已确认托管状态")
+                    return True
+                over = _battle_over_hint(context, frame)
+                if over:
+                    # 这一场在点托管期间已经打完：别再换落点乱点，直接让结算流程接手
+                    print(f"[Battle] 底部出现「{over}」→ 本场已结束，放弃继续找托管")
+                    _click_battle_over_prompt(context, frame, over)
+                    _dismiss_not_in_room(context)
+                    return False   # 交回 pipeline on_error 结算链，跳过后续托管落点
+            # frame 是上面刚抓到的同一帧：直接复用，避免为了判断武将详情
+            # 再额外截一次屏。像素相同，OCR 结果与重新抓屏时一致。
+            items = _ocr_on(context, frame) or []
+            if _hero_detail_open(items):
+                print(f"[Battle] 托管落点 {idx}/{total} {pt} 点开武将详情 → 关闭并换位置")
+                _close_hero_detail(context, items)
+            else:
+                print(f"[Battle] 托管落点 {idx}/{total} {pt} 未确认托管状态，换位置重试")
+            if _battle_menu_state(context, _grab(context)) != "ready":
+                break
+        # 最后再给一次慢帧确认机会，避免「其实已经托管了」却报失败走 on_error
+        time.sleep(1.0)
+        frame = _grab(context)
+        if self.active_on(context, frame):
+            print("[Battle] 托管状态延迟确认成功（已开启托管）")
+            return True
+        over = _battle_over_hint(context, frame)
+        if over:
+            print(f"[Battle] 底部出现「{over}」→ 战斗已结束，不再找托管")
+            _click_battle_over_prompt(context, frame, over)
+            _dismiss_not_in_room(context)
+            return False   # 直接交回 pipeline on_error 结算链，不再继续走「托管」
+        print("[Battle] 多个落点均未确认托管状态，交回战斗流程重新识别")
+        return False
+
+
+@AgentServer.custom_recognition("battle_auto_active_probe")
+class BattleAutoActiveProbe(CustomRecognition):
+    """pipeline「已托管」节点改用它判定：提示条 + 右上取消托管图标任一命中即算在托管。
+
+    原节点是 OCR「离开中」ROI (472,533,133,111)，只切到提示条左半截，瞄不到整句；
+    战斗中技能特效/动画帧一挡就读空，节点不命中 → 兜底去点「打开作战面板」，
+    菜单弹出来反而把提示条盖住，之后永远认不出已托管，一路空转到 20s 超时重启。
+    """
+
+    def analyze(self, context, argv):
+        if EnsureTuoguan.active_on(context, getattr(argv, "image", None)):
+            return (1209, 151, 47, 48)
+        return None
 
 
 @AgentServer.custom_recognition("probe_settle")
@@ -3102,7 +2429,8 @@ class ProbeSettle(CustomRecognition):
     """
 
     def analyze(self, context: Context, argv):
-        txt = "".join(t for t, _b in _all_ocr(context, (0, 0, 1280, 720)))
+        words = _all_ocr(context, (0, 0, 1280, 720))
+        txt = "".join(t for t, _b in words)
         if not txt:
             return None
         if not any(w in txt for w in ("本局战绩", "本局奖励", "完胜")):
@@ -3113,61 +2441,31 @@ class ProbeSettle(CustomRecognition):
         return [1, 1, 1, 1]
 
 
+
 @AgentServer.custom_recognition("probe_stash_pending")
 class ProbeStashPending(CustomRecognition):
     """三种情况才命中：有待挪信物 / 开局没查过仓库 / 到了周期整理的层。其余零开销跳过。"""
 
     def analyze(self, context: Context, argv):
         param = _param_dict(argv)
-        _stash_lvbu_due_flag[0] = False
-        # 信物图标补库：每前进 XINWU_LIB_SCAN_GAP 层触发一轮。放在 pending 早退之前，
-        # 否则只要某段路 pending 不断，补扫层数检查会被一直跳过。
-        # 只在地图页触发；触发即记层数（同一层重复探测不会反复触发）；层数回跳（新局/换链）视为新一轮。
-        if XINWU_LIB_SCAN_GAP > 0 and not _xinwu_lib_scan_due[0] and _on_map_page_cached(context):
-            cur_f = _read_floor_cached(context)
-            if cur_f is not None:
-                last_f = _xinwu_lib_scan_floor[0]
-                if last_f is None or cur_f < last_f or cur_f - last_f >= XINWU_LIB_SCAN_GAP:
-                    _xinwu_lib_scan_floor[0] = cur_f
-                    _xinwu_lib_scan_due[0] = True
-                    print(f"[XinwuLib] 层数 {last_f} → {cur_f}，到点触发未入库信物补扫"
-                          f"（间隔 {XINWU_LIB_SCAN_GAP} 层，本轮最长 {XINWU_LIB_SCAN_BUDGET:.0f} 秒）")
-        lib_hit = [1, 1, 1, 1] if _xinwu_lib_scan_due[0] else None
-        if _stash_pending():
+        if _stash_pending() or _stash_verify_flag[0] or _stash_force_pending():
             _tidy_due_flag[0] = False
             return [1, 1, 1, 1]
-        # 2026-12-25 用户口径：持有吕布信物时检查背包剩余空格，空位不足 3 格就把背包信物挪去仓库保持 3 格。
-        # 不再一刀切「每层只补一次」：拿到新信物会作废缓存并解除暂停，回地图空位 <3 就再补；
-        # 只有开包后实测仍凑不够 3 格（全是保护信物腾不动/仓库满等）才按层暂停，防空转反复开关背包。
-        if _stash_lvbu_held() and _on_map_page_cached(context):
-            cur_floor = _read_floor_cached(context)
-            done_floor = _stash_lvbu_topup_floor[0]
-            already_tried = done_floor is not None and (cur_floor is None or cur_floor == done_floor)
-            if not already_tried:
-                free_map = _map_bag_free_slots(context)
-                need_topup = (free_map is not None and free_map < STASH_HOLD_LVBU_RESERVE)
-                need_first = not _stash_lvbu_at_first[0]
-                if need_topup or need_first:
-                    _tidy_due_flag[0] = False
-                    _stash_lvbu_due_flag[0] = True
-                    reason = f"背包空位 {free_map} < {STASH_HOLD_LVBU_RESERVE}" if need_topup else "吕布信物待确认在第一格"
-                    print(f"[Xinwu] 持有吕布信物，{reason} → 开背包整理/归位（当前层 {cur_floor}）")
-                    return [1, 1, 1, 1]
         # 周期整理：每 tidy_gap 层一次（0 = 关掉周期整理，只留事件驱动）；
         # 只在地图页触发，战斗/事件页里层数虽能读到但不整理
         gap = _int_or(param.get("tidy_gap"), 0)
         if gap <= 0 or not _on_map_page_cached(context):
             _tidy_due_flag[0] = False
-            return lib_hit
+            return None
         floor = _read_floor_cached(context)
         if floor is None:
             _tidy_due_flag[0] = False
-            return lib_hit
+            return None
         last = _tidy_state["last_floor"]
         # 层数回跳（floor < last）说明换了战斗链/读了战斗轮数，视为新一轮照常触发
         if last is not None and 0 <= floor - last < gap:
             _tidy_due_flag[0] = False
-            return lib_hit
+            return None
         _tidy_due_flag[0] = True
         return [1, 1, 1, 1]
 
@@ -3237,8 +2535,8 @@ def _allowed_rewards(name, rewards, blocked, tidy_on=True):
 
 
 def _clean_hero(name):
-    """OCR 出来的「张宝赠礼」收敛成「张宝」"""
-    return (name or "").replace("赠礼", "").replace("的", "").strip()
+    """OCR 出来的「张宝赠礼」收敛成「张宝」，并统一异体字/别名（如 钟离昧→钟离眜）"""
+    return _norm_hero((name or "").replace("赠礼", "").replace("的", "").strip())
 
 
 def _reward_label(text) -> str:
@@ -3262,10 +2560,10 @@ def _gift_title_name(context):
 
 
 def _fallback_rewards(name, cat1_list, cat2_list, blocked, tidy_on=True):
-    """没有武将栏时按什么顺序拿奖励 —— 全部交给 `_reward_order`（唯一打分链）。
+    """没有武将栏时按什么顺序拿奖励 —— 全部交给 `_reward_order`（唯一的八级链）。
 
     以前这里还按「在 cat1 还是 cat2 名单」再分一套顺序，跟全局打架；现在不分了：
-    名单判断已经在 `_reward_prio` 里做成高优先信物 10 / 高优先驰援 20 两档。
+    名单判断已经在 `_reward_prio` 里做成 10 / 20 两档。
     """
     clean = _clean_hero(name)
     if not name:
@@ -3276,6 +2574,33 @@ def _fallback_rewards(name, cat1_list, cat2_list, blocked, tidy_on=True):
     final = _allowed_rewards(name, order, blocked, tidy_on) or order
     print(f"[GiftAgent] 「{clean}」可拿顺序：{' > '.join(final)}")
     return final
+
+
+def _current_general_name(context):
+    """尽力读出赠礼界面当前武将名（读不到返回空串，调用方自行降级）。
+
+    注意别用 run_recognition 带 expected=[]：MaaFW 那边 expected 为空时 hit 直接是 False，
+    就算满屏是字也拿不到结果（之前 fallback 一直显示「随机武将」就是这个原因）。
+    """
+    items = _all_ocr(context, (179, 509, 929, 49))
+    if not items:
+        print("[GiftAgent] 赠礼界面底部没读到任何文字，武将名只能空着")
+        return ""
+    seen = []
+    for t, _box in items:
+        t = (t or "").strip().replace(" ", "")
+        if not t:
+            continue
+        seen.append(t)
+        # 只要纯中文 2~6 个字：这块区域还会扫到等级、按钮上的英文缩写（读出过「KAA」）
+        if not re.fullmatch(r"[\u4e00-\u9fa5]{2,6}", t):
+            continue
+        if any(w in t for w in GIFT_REWARD_WORDS):
+            continue
+        return t
+    # 读不到名字时把原文打出来，下次能直接看出是 ROI 歪了还是被过滤条件拦了
+    print(f"[GiftAgent] 武将名没认出来，底部读到的文字: {seen[:10]}")
+    return ""
 
 
 def _try_rewards(context, name, rewards, blocked, tries, tidy_on=True):
@@ -3317,8 +2642,8 @@ def _single_gift_pick(context):
 
     # 标题里的字→本名，必须在点之前读（点完页面就没了）
     hero = _hero_alias(_gift_title_name(context) or "")
-    # 页内顺序也走同一条打分链（`_reward_order`）：
-    #   高优先信物 10 > 高优先驰援 20 > 未录入归属信物 25 > 驰援 30 > 资助 40 > 信物 50 > 武将牌 60 > 并肩作战 70
+    # 页内顺序也走同一条八级链（`_reward_order`）：
+    #   自定义信物 10 > 自定义驰援 20 > 驰援 30 > 资助 40 > 信物 50 > 武将牌 60 > 并肩作战 70
     #   李斯的资助 = 5（本局还没拿过资助时全盘最先）、孙权孙策驰援拿过后垫底，
     #   这些都是 `_reward_prio` 里的分，不再在这里写第二套顺序。
     words = tuple(_reward_order(hero)) if hero else SINGLE_GIFT_WORDS
@@ -3376,20 +2701,17 @@ class HandleGiftSelection(CustomAction):
         print(f"[{current_time}] [GiftAgent] 原始 cat1_list: {cat1_list}")
         print(f"[{current_time}] [GiftAgent] 原始 cat2_list: {cat2_list}")
         print(f"[{current_time}] [GiftAgent] 自动整理背包: {'开（信物都拿，之后整理）' if tidy_on else '关（只拿名单内信物）'}")
-        print(f"[{current_time}] [GiftAgent] 优先级链: 龙且/范增驰援{PRIO_TOP_CHIYUAN} > 高优先信物{PRIO_CAT1_XINWU} > 高优先驰援{PRIO_CAT2_CHIYUAN}"
-              f" > 未录入归属信物{PRIO_XINWU_UNRECORDED} > 驰援{PRIO_CHIYUAN} > 资助{PRIO_ZIZHU} > 信物{PRIO_XINWU} > 武将牌{PRIO_HERO_CARD}"
+        print(f"[{current_time}] [GiftAgent] 优先级链: 自定义信物{PRIO_CAT1_XINWU} > 自定义驰援{PRIO_CAT2_CHIYUAN}"
+              f" > 驰援{PRIO_CHIYUAN} > 资助{PRIO_ZIZHU} > 信物{PRIO_XINWU} > 武将牌{PRIO_HERO_CARD}"
               f" > 并肩作战{PRIO_BINGJIAN} > 黑名单{PRIO_BLOCKED}")
         print(f"[{current_time}] [GiftAgent] 本次优先级 信物: {' > '.join(_get_active_list('cat1', cat1_list)) or '无'}")
         # 驰援显示的是实际挑选顺序：按视频档位排（强档在前、典韦最后），同档保持名单先后
         _cy_sorted = sorted(_get_active_list('cat2', cat2_list), key=_chiyuan_tier)
         print(f"[{current_time}] [GiftAgent] 本次优先级 驰援: {' > '.join(_cy_sorted) or '无'}")
-        # 高优先信物已经到手的：顺位已经自动下调（信物 10 → 80/50），这里先点名让日志可对账
+        # 自定义信物已经到手的：顺位已经自动下调（信物 10 → 50），这里先点名让日志可对账
         _xinwu_done = [n for n in _parse_list(cat1_list, CAT1_DEFAULT) if "信物" in _taken_of(n)]
         if _xinwu_done:
-            print(f"[{current_time}] [GiftAgent] 高优先信物已到手（顺位自动下调）: {'、'.join(_xinwu_done)}")
-        # 当前场上归属武将未录入模板的名单，方便日志直接对账为什么先点谁
-        _rec_owners = _xinwu_recorded_owners()
-        print(f"[{current_time}] [GiftAgent] 模板库已覆盖归属武将 {len(_rec_owners)} 名；未录入归属信物档={PRIO_XINWU_UNRECORDED}")
+            print(f"[{current_time}] [GiftAgent] 自定义信物已到手（顺位自动下调）: {'、'.join(_xinwu_done)}")
         print(
             f"[{current_time}] [GiftAgent] 黑名单 信物{blocked['信物'] or '无'} "
             f"驰援{blocked['驰援'] or '无'} 资助{blocked['资助'] or '无'}"
@@ -3433,12 +2755,6 @@ class HandleGiftSelection(CustomAction):
             ):
                 _txt = "选择一项赠礼"
             if "选择一项赠礼" in _txt:
-                # 神秘修仙女底部也写「请选择一项赠礼」，但三行不是信物/驰援，
-                # 绝不能让 _single_gift_pick 按「兜底点最长行」乱点（会点进百骸复生敌人复活）。
-                if _mystic_woman_state_kind(_all_ocr(context)) == "options":
-                    print(f"[{current_time}] [MysticWoman] 拦截到「选择赠礼」误入神秘修仙女面板，改走专属记录处理")
-                    _mystic_woman_step(context, source="gift_guard", cat1_raw=cat1_list, cat2_raw=cat2_list)
-                    return True
                 got = _single_gift_pick(context)
                 if not got:
                     print(f"[{current_time}] [GiftAgent] 单人物赠礼没有可选行，退出这一页")
@@ -3448,55 +2764,33 @@ class HandleGiftSelection(CustomAction):
                 print(f"◇ 赠礼：单人物 · {got}")
                 continue
 
-            # ========== 名单武将（高优先信物 / 高优先驰援）+ 未录入归属信物武将 ==========
+            # ========== 名单武将（信物名单 / 驰援名单）==========
             # 谁的人顺位更靠前就先进谁的分支。以前固定「先 cat1 再 cat2」，
-            # 于是「高优先信物已到手、顺位掉到 30」的人还会盖住 20 档的驰援名单成员，
+            # 于是「自定义信物已到手、顺位掉到 30」的人还会盖住 20 档的驰援名单成员，
             # 动态降级等于白做。
             _h1 = _general_hits(context, "cat1", cat1_list)
             _h2 = _general_hits(context, "cat2", cat2_list, rank_by_tier=True)
-            # 龙且/范增的驰援还没拿（且未被黑名单挡）时，不论他是否在 cat1/cat2 名单里，
-            # 都作为独立候选跟各名单头名比顺位（范增不在名单也能被优先点进来拿驰援）。
-            _ht = [(n, b) for n, b in _general_hits(context, "cat2", ",".join(CHIYUAN_TOP_XINWU))
-                   if _reward_prio(n, "驰援") == PRIO_TOP_CHIYUAN]
-            _hu = _unrecorded_xinwu_hits(context)
-            _choices = []
-            if _ht:
-                _choices.append((_hero_prio(_ht[0][0]), 0, "top"))
-            if _h1:
-                _choices.append((_hero_prio(_h1[0][0]), 1, "cat1"))
-            if _h2:
-                _choices.append((_hero_prio(_h2[0][0]), 2, "cat2"))
-            if _hu:
-                _choices.append((_hero_prio(_hu[0][0]), 3, "unrec"))
-            _pool = min(_choices)[2] if _choices else None
+            _pool = None
+            if _h1 and _h2:
+                _pool = "cat1" if _hero_prio(_h1[0][0]) <= _hero_prio(_h2[0][0]) else "cat2"
+            elif _h1:
+                _pool = "cat1"
+            elif _h2:
+                _pool = "cat2"
             name = None
-            if _pool == "top":
-                name = _ht[0][0]
-                print(f"[{current_time}] [GiftAgent] 龙且/范增驰援优先：直接选中 {name}（驰援 {PRIO_TOP_CHIYUAN} 分，高于所有信物）")
-                _click_and_wait(context, _ht[0][1])
-                time.sleep(_jitter(0.5))
-                _pool = "cat2"       # 后续走驰援名单的记账与日志分支
-            elif _pool == "cat1":
+            if _pool == "cat1":
                 name = _click_general_until_gone(context, "cat1", cat1_list)
             elif _pool == "cat2":
                 name = _click_general_until_gone(context, "cat2", cat2_list, rank_by_tier=True)
-            elif _pool == "unrec":
-                name, _ubox = _hu[0]
-                print(f"[{current_time}] [GiftAgent] 未录入归属信物优先：选中 {name}"
-                      f"（信物 {PRIO_XINWU_UNRECORDED} 分，在普通驰援{PRIO_CHIYUAN}/普通信物{PRIO_XINWU}之前）")
-                _click_and_wait(context, _ubox)
-                time.sleep(_jitter(0.5))
             if name:
-                tag = {"cat1": "信物名单", "cat2": "驰援名单"}.get(_pool, "未录入信物")
+                tag = "信物名单" if _pool == "cat1" else "驰援名单"
                 tier_note = _chiyuan_note(name)
                 print(f"[{current_time}] [GiftAgent] {tag} 选中 {name}"
                       f"（顺位 {_hero_prio(name)}{'，' + tier_note if tier_note else ''}）")
-                # 顺序由打分链算：高优先信物 10 / 高优先驰援 20 / 未录入归属信物 25 打头，
-                # 已到手就自动掉到下一档
+                # 顺序由八级链算：自定义信物 10 / 自定义驰援 20 打头，
+                # 已到手就自动掉到下一档（信物 50 / 驰援 30）
                 _ord = _reward_order(name)
                 print(f"[{current_time}] [GiftAgent] 奖励顺序：{' > '.join(_ord)}（{_prio_note(name)}）")
-                # 不在补充 CSV 归属武将列：点进赠礼卡片后、点奖励前只读 OCR「获得XXX」自动补录归属
-                _gift_maybe_shot_unlisted_hero(context, name)
                 got = _try_rewards(context, name, _ord, blocked, 15, tidy_on)
                 if not got:
                     # 全被黑名单挡了：什么都不点会让界面停在这一页，直接退出更安全
@@ -3535,7 +2829,6 @@ class HandleGiftSelection(CustomAction):
                       + (f"（{picked_note}）" if picked_note else ""))
                 _click_and_wait(context, picked_box)
                 time.sleep(_jitter(0.7))
-                _gift_maybe_shot_unlisted_hero(context, picked_name)
                 rewards = _fallback_rewards(picked_name, cat1_list, cat2_list, blocked, tidy_on)
                 if not rewards:
                     print(f"◇ 赠礼：{picked_name} · 整理背包已关且没有能拿的奖励，退出赠礼")
@@ -3610,6 +2903,351 @@ class HandleGiftFallback(CustomAction):
         return True
 
 
+# ---------------------------------------------------------------- 偶遇朏朏：按实际描述选效果
+# 2026-12-25 13:31 实机确认：**选项名每次随机，不能按名字判断效果**。
+# 同一张未点击截图里三个描述与当时选项名的对应是：
+#   商店道具价格降低10%（效果唯一） / 你的伙伴技能触发概率+8% / 需要战斗的概率降低（效果唯一）
+# 用户口径：根据实际描述选择。朏朏事件自身三项优先级：
+#   伙伴技能触发概率+8% > 需要战斗的概率降低 > 商店道具价格降低10%；
+# 选项名只用于定位点击坐标，不再参与排序。
+# 地图节点层纳入权重面板「特殊地点池」统一选点：
+#   仅用内存布尔标记 _feifei_picked_once 区分本局「初次/之后」（开新局清零，不落盘、不累计效果列表）：
+#   初次 -> node_feifei_first「朏朏（初次）」；之后 -> node_feifei「朏朏」。
+#   面板内只保留固定效果优先级：伙伴技能触发概率+8% > 需要战斗的概率降低 > 商店价格降低10%（9折）。
+_feifei_picked_once = [False]      # 本局是否已完成过第 1 次朏朏面板选择（仅用于初次/之后权重切换）
+_feifei_chosen = [""]              # 本次面板点中的选项名（仅日志展示）
+_feifei_log_at = [0.0, ""]
+_feifei_priority_log_at = [0.0, ""]
+
+_FEIFEI_ROI = (0, 60, 1280, 660)        # 找三个选项名和各自下方描述文字
+_FEIFEI_OPTIONS = ("我来帮你", "讨价还价", "快睡午觉")
+_FEIFEI_EFFECT_PRIORITY = ("partner_skill", "encounter_down", "shop_discount")
+_FEIFEI_EFFECT_NAMES = {
+    "partner_skill": "伙伴技能触发概率+8%",
+    "shop_discount": "商店道具价格降低10%",
+    "encounter_down": "需要战斗的概率降低",
+}
+
+
+# ---------------------------------------------------------------- OCR 纯函数结果缓存
+# OCR 的结果只取决于输入像素、ROI 和缩放参数。同一帧常被多个识别器/同一动作的
+# 多次判断反复 OCR（尤其是静态地图、等待托管、战斗结算过渡）。缓存以像素摘要为
+# 键而不是以对象 id 为键：Maa 每次回调可能给出新的 numpy 对象，但同一画面仍可命中。
+# 只在结果正常返回时写入；异常、点击后的新画面都会走正常路径，不拿旧结果替代。
+# 上限 384 条，超出按最久未使用淘汰，不持有任何历史截图。
+_OCR_CACHE_MAX = 384
+_OCR_CACHE = {}
+_OCR_CACHE_LOCK = threading.Lock()
+
+
+def _ocr_digest(image):
+    """返回图像像素的 128-bit 摘要；无法哈希时返回 None（调用方直接走原逻辑）。"""
+    try:
+        arr = np.ascontiguousarray(image)
+        return hashlib.blake2b(memoryview(arr).cast("B"), digest_size=16).digest()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _ocr_cache_get(image, tag, parts):
+    digest = _ocr_digest(image)
+    if digest is None:
+        return None
+    key = (digest, tag, parts)
+    with _OCR_CACHE_LOCK:
+        value = _OCR_CACHE.pop(key, None)
+        if value is not None:
+            _OCR_CACHE[key] = value       # LRU：命中后移到末尾
+        return value
+
+
+def _ocr_cache_put(image, tag, parts, value):
+    digest = _ocr_digest(image)
+    if digest is None:
+        return
+    key = (digest, tag, parts)
+    with _OCR_CACHE_LOCK:
+        _OCR_CACHE.pop(key, None)
+        _OCR_CACHE[key] = tuple(value)
+        while len(_OCR_CACHE) > _OCR_CACHE_MAX:
+            _OCR_CACHE.pop(next(iter(_OCR_CACHE)), None)
+
+
+def _ocr_image(context, image, roi, expected=None):
+    """对给定帧做区域 OCR，返回 [(文本, box), ...]，不额外截屏。"""
+    parts = (tuple(roi), tuple(expected or ()))
+    cached = _ocr_cache_get(image, "ocr_image", parts)
+    if cached is not None:
+        return list(cached)
+    try:
+        detail = context.run_recognition_direct(
+            JRecognitionType.OCR, JOCR(roi=list(roi), expected=list(expected or [])), image
+        )
+    except Exception as e:
+        print(f"[OCR] 识别异常: {e}")
+        return []
+    out = []
+    if detail and detail.hit:
+        for r in detail.all_results or []:
+            text = (getattr(r, "text", "") or "").strip()
+            if text:
+                out.append((text.replace(" ", ""), tuple(r.box)))
+    _ocr_cache_put(image, "ocr_image", parts, out)
+    return out
+
+
+def _feifei_option_name(text):
+    """OCR 文本是选项名时返回规范名（兼容「午觉」截断），否则空串。"""
+    s = (text or "").replace(" ", "")
+    for key in _FEIFEI_OPTIONS:
+        if key in s:
+            return key
+    if "午觉" in s:
+        return "快睡午觉"
+    return ""
+
+
+def _feifei_effect_from_desc(text):
+    """仅按画面上的效果描述分类；不参考选项名。返回稳定英文键或空串。"""
+    t = re.sub(r"[\s:：,，。．.·（）()【】\[\]]+", "", str(text or ""))
+    if not t:
+        return ""
+    # 伙伴技能概率 +8%（允许 OCR 掉加号/百分号，只要有「伙伴/技能触发概率」核心词）
+    if (("伙伴" in t and ("技能" in t or "触发" in t))
+            or "技能触发概率" in t or "技能触发" in t and "8" in t):
+        return "partner_skill"
+    # 商店道具价格降低10%
+    if any(k in t for k in ("商店", "道具", "商品", "价格", "物价")) \
+            and any(k in t for k in ("降低", "减少", "下降", "折扣", "10%", "10％", "便宜")):
+        return "shop_discount"
+    # 需要战斗/遭遇的概率降低
+    if any(k in t for k in ("战斗", "遇敌", "遭遇")) \
+            and any(k in t for k in ("概率", "需要")) \
+            and any(k in t for k in ("降低", "减少", "下降")):
+        return "encounter_down"
+    return ""
+
+
+def _scan_feifei_layout(context, img):
+    """一次 OCR 同时得到 {选项名: 名字框} 和每个名字下方实际描述的解析结果。
+
+    实机布局（1280×720）：每个选项名字在上、描述紧贴其下，三条竖排；
+    选项名仅在每次遭遇中随机分配，所以只按「名字框下方、同一左边界区域」
+    绑定描述，再按描述效果排序。返回 (found, rows)。
+    """
+    items = _ocr_image(context, img, _FEIFEI_ROI, None)
+    found = {}
+    for text, box in items:
+        key = _feifei_option_name(text)
+        if key and key not in found:
+            found[key] = tuple(box)
+    labels = sorted(((name, box) for name, box in found.items()), key=lambda r: r[1][1])
+    rows = []
+    for pos, (name, box) in enumerate(labels):
+        bottom = box[1] + box[3]
+        # 描述在名字正下方；到下一个选项名之前都属于这一项的说明区域
+        limit = labels[pos + 1][1][1] - 5 if pos + 1 < len(labels) else bottom + 105
+        parts = []
+        for text, ibox in items:
+            if _feifei_option_name(text):
+                continue
+            if not (bottom - 3 <= ibox[1] < limit):
+                continue
+            if abs(ibox[0] - box[0]) > 110:     # 左边是朏朏立绘/背包图标，不是说明文字
+                continue
+            s = (text or "").replace(" ", "")
+            if len(s) >= 2:
+                parts.append((ibox[1], ibox[0], s))
+        parts.sort()
+        desc = "".join(s for _, _, s in parts)
+        rows.append({
+            "name": name,
+            "box": box,
+            "description": desc,
+            "effect": _feifei_effect_from_desc(desc),
+        })
+    return found, rows
+
+
+def _is_feifei_panel(context, img, text=""):
+    """真正的「偶遇朏朏」三选一面板：选项名 + 效果描述双重校验。
+
+    2026-12-26 实机：陈平「重金买计」事件的【讨价还价】与朏朏选项重名，
+    仅凭「讨价还价 / 快睡午觉」字样会把陈平事件劫持进朏朏逻辑反复刷屏。
+    真朏朏面板三条描述必属 _FEIFEI_EFFECT_PRIORITY（伙伴+8%/减遇敌/商店9折），
+    这里要求至少 2 个选项名命中且至少 2 条不同的朏朏效果描述。
+    """
+    if img is None:
+        return False
+    if text and not any(k in text for k in _FEIFEI_OPTIONS):
+        return False
+    try:
+        found, rows = _scan_feifei_layout(context, img)
+        if len(found) < 2:
+            return False
+        effects = {r["effect"] for r in rows if r["effect"] in _FEIFEI_EFFECT_PRIORITY}
+        return len(effects) >= 2
+    except Exception as e:
+        print(f"[Feifei] 面板校验异常：{e}")
+        return False
+
+
+def _scan_feifei(context, img):
+    """兼容旧调用：只返回 {规范名: box}。"""
+    return _scan_feifei_layout(context, img)[0]
+
+
+def _feifei_pick_choice(found, rows):
+    """只按实际描述固定优先级选：伙伴+8% > 战斗概率降低 > 商店降价10%，不看随机选项名。"""
+    candidates = [r for r in (rows or [])
+                  if r.get("name") in found and r.get("effect") in _FEIFEI_EFFECT_PRIORITY]
+    if not candidates:
+        return None, None, "未识别到任何效果描述，本帧不猜"
+    candidates.sort(key=lambda r: (_FEIFEI_EFFECT_PRIORITY.index(r["effect"]), r["box"][1]))
+    best = candidates[0]
+    effect = _FEIFEI_EFFECT_NAMES[best["effect"]]
+    chosen = best["name"]
+    return chosen, found[chosen], f"按固定优先级选「{effect}」｜描述：{best['description']}"
+
+
+def _feifei_current_weight(w=None):
+    """返回 (is_first, weight_score)：本局首次完成朏朏选择前用 node_feifei_first，之后用 node_feifei。"""
+    if w is None:
+        w = _load_weights()
+    is_first = not _feifei_picked_once[0]
+    sc = int(w.get("node_feifei_first" if is_first else "node_feifei", 0))
+    return is_first, sc
+
+
+_FEIFEI_NODE_ROI = (150, 100, 1050, 520)
+_FEIFEI_NODE_THRESHOLD = 0.75
+_TEN_NODE_ROI = (407, 209, 374, 336)      # 与 pipeline「十常侍」map_node_guard 保持一致
+_TEN_NODE_THRESHOLD = 0.8
+
+
+def _feifei_yield_log(message):
+    """让位提示只在内容变化或超过20秒时打一次，避免地图轮询刷屏。"""
+    now = time.time()
+    if message == _feifei_priority_log_at[1] and now - _feifei_priority_log_at[0] < 20:
+        return
+    _feifei_priority_log_at[:] = [now, message]
+    print(message)
+
+
+@AgentServer.custom_recognition("feifei_node")
+class FeifeiNode(CustomRecognition):
+    """地图上的朏朏节点：按 node_feifei_first / node_feifei 权重参与特殊地点统一池竞争。"""
+
+    def analyze(self, context, argv):
+        img = _canvas(getattr(argv, "image", None))
+        if img is None:
+            return None
+        text = " ".join(t for t, _ in _ocr_image(context, img, (0, 0, 1280, 720), None))
+        if any(w in text for w in ("展开手牌", "结束回合", "出牌阶段")):
+            return None
+        # 弹窗标题「偶遇朏朏」与地图节点标签「朏朏」都含「朏」且落在标签 ROI 内，
+        # 弹窗已开着时不能把标题当标签去点上方图标（会乱点弹窗并循环）
+        if any(k in text for k in ("偶遇朏朏", "再想一想", "选择事件", "选择武将")):
+            return None
+        box = None
+        source = ""
+        # 1) 地图节点文字标签「朏朏」（排除弹窗标题「偶遇朏朏」）
+        for t, b in _ocr_image(context, img, (150, 120, 1020, 500), None):
+            if "朏" in t and len(t) <= 4 and "偶遇" not in t:
+                cx = b[0] + b[2] // 2
+                # 文字一般在图标正下方，点它上方约 38px 的图标中心
+                ty = max(110, b[1] - 38)
+                box = (cx - 30, ty - 20, 60, 40)
+                source = f"[Feifei] 地图 OCR 认到「{t}」标签 @{b}，点上方图标 ({cx},{ty})"
+                break
+        if box is None:
+            # 2) 模板兜底（放宽到整个地图区域）
+            hit = _match(img, "朏朏.png", _FEIFEI_NODE_ROI, _FEIFEI_NODE_THRESHOLD)
+            if hit:
+                raw_box, score = hit
+                box = tuple(raw_box)
+                source = f"[Feifei] 地图模板认到朏朏图标 得分{score:.3f} @{raw_box}"
+        if box is None:
+            return None
+
+        is_first, fei_sc = _feifei_current_weight()
+        dec = _pick_special_location(context, img, _load_weights())
+        if dec and dec.get("kind") == "feifei":
+            _feifei_yield_log(
+                f"{source} → 特殊地点池选中朏朏（{'初次' if is_first else '之后'}，权重 {dec['score']} 分）")
+            return box
+        _feifei_yield_log(
+            f"[Feifei] 朏朏（{'初次' if is_first else '之后'}）权重 {fei_sc} "
+            f"本轮未进特殊地点池首选（让位 {dec.get('label') if dec else '无'}）")
+        return None
+
+
+@AgentServer.custom_recognition("feifei_choice")
+class FeifeiChoice(CustomRecognition):
+    """偶遇朏朏三选一：按每行实际描述选效果，选项名随机不参与排序。"""
+
+    def analyze(self, context, argv):
+        img = _canvas(getattr(argv, "image", None))
+        if img is None:
+            return None
+        found, rows = _scan_feifei_layout(context, img)
+        # 至少认出 2 个选项 + 2 条朏朏效果描述才算面板，防「讨价还价」等重名选项误判
+        if len(found) < 2 or len({r["effect"] for r in rows
+                                 if r["effect"] in _FEIFEI_EFFECT_PRIORITY}) < 2:
+            return None
+        chosen, box, tag = _feifei_pick_choice(found, rows)
+        if chosen is None:
+            print(f"[Feifei] {tag}；本帧不点击，等待更清晰的一帧")
+            return None
+        _feifei_chosen[0] = chosen
+        sig = f"{tag}:{chosen}:{box}"
+        now = time.time()
+        if sig != _feifei_log_at[1] or now - _feifei_log_at[0] > 4:
+            _feifei_log_at[0], _feifei_log_at[1] = now, sig
+            layout = "；".join(f"{r['name']}={_FEIFEI_EFFECT_NAMES.get(r['effect'], r['effect'] or '未识别')}"
+                               for r in rows)
+            print(f"[Feifei] {tag} → 选「{chosen}」@{box}（{layout}）")
+        return list(box)
+
+
+@AgentServer.custom_action("feifei_pick")
+class FeifeiPick(CustomAction):
+    """点击选中的选项；确认面板关闭后才记「本轮已选」。动作内最多重试 3 次防点击被动画吞掉。"""
+
+    def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
+        for attempt in range(1, 4):
+            if _stopping():
+                return True
+            img = _me_snap(context)
+            found, rows = _scan_feifei_layout(context, img) if img is not None else ({}, [])
+            is_panel = (len(found) >= 2 and len({r["effect"] for r in rows
+                                                if r["effect"] in _FEIFEI_EFFECT_PRIORITY}) >= 2)
+            if not is_panel:
+                # 面板已关闭：若本轮点中过选项，标记本局「初次」已用完，之后改用 node_feifei 权重
+                last = _feifei_chosen[0]
+                _feifei_chosen[0] = ""
+                if last:
+                    if not _feifei_picked_once[0]:
+                        _feifei_picked_once[0] = True
+                        print(f"[Feifei] 面板已关闭（本次选「{last}」），后续地图朏朏改用「朏朏」权重")
+                    else:
+                        print(f"[Feifei] 面板已关闭（本次选「{last}」）")
+                return True
+            chosen, box, tag = _feifei_pick_choice(found, rows)
+            if chosen is None:
+                print(f"[Feifei] 第 {attempt}/3 次暂不点击：{tag}")
+                continue
+            cx, cy = int(box[0] + box[2] // 2), int(box[1] + box[3] // 2)
+            _feifei_chosen[0] = chosen
+            print(f"[Feifei] 第 {attempt}/3 次点「{chosen}」({cx},{cy})（{tag}）")
+            # _me_click 已含约 1.0~2.0 秒的拟人等待；返回后立即进入下一轮
+            # 实际抓帧判断面板是否关闭，关闭就结束，不再额外固定睡 0.8 秒。
+            _me_click(context, cx, cy)
+        # 3 次后仍开着则不记「已选」，交给 pipeline 继续重试，避免漏掉正确选项
+        print("[Feifei] 连点 3 次面板仍未关，未记已选，交回重试")
+        return True
+
+
 # 重置赠礼标记
 def _reset_gift_state(reason=""):
     """清掉「本局」的所有内存态。选将面板一打开就调一次（= 新一局开始了）。
@@ -3629,48 +3267,65 @@ def _reset_gift_state(reason=""):
         _chiyuan_seq.clear()
     with _gift_taken_lock:
         _gift_taken.clear()          # 新一局：四类奖励的领取记录重新统计
-    _GIFT_HERO_SHOT_TS.clear()
     with _xinwu_stash_lock:
         _xinwu_stash.clear()
-        _xinwu_obtained.clear()
-        _stash_lvbu_in_bag[0] = False
-        _stash_xiaohe_in_bag[0] = False
-    _stash_lvbu_due_flag[0] = False
-    _stash_lvbu_topup_floor[0] = None
-    _stash_lvbu_at_first[0] = False
-    _xiaohe_resample.update({"pending": False, "tries": 0, "last_try": 0.0, "reason": "", "old_speed": None})
-    _stash_map_free_cache.update({"ts": 0.0, "free": None})
     with _battle_count_lock:
         _battle_count = 0
-    # 2026-12-24 用户口径：战斗计数归零后，主动开武将信息面板 → 点左侧武将名字 → 读全8项 → 关面板回地图。
-    # 注意这里常在「开始选将」时触发，绝不能当场点屏幕；只挂起标记，等地图主循环回到地图页再执行。
-    _attr_resample_after_reset.update({"pending": True, "tries": 0, "last_try": 0.0})
-    _hero_attr_state["floor1_done"] = False
+    _feifei_picked_once[0] = False    # 新一局：朏朏（初次）权重重新生效
+    _feifei_chosen[0] = ""
+    with _map_event_lock:
+        _map_event_tries.clear()
+        _map_event_seen.clear()
+        _battle_block_seen.clear()
+    _battle_block_force[0], _battle_block_force[1] = False, ""
+    _battle_block_last[0], _battle_block_last[1] = 0, 0
+    _map_event_fallback_used[0] = False
+    _map_event_fb_ts[0] = 0.0         # 新一轮清空地图事件尝试/跳过记录与兜底冷却
     # 开局不再扫仓库（2026-11-01 用户要求），但新一局的格子内容全变了，
     # 名字缓存必须清掉，否则会拿上一局的格名去判断、挪错东西。
     _stash_name_cache.clear()
     _stash_box_cache.clear()
     _stash_miss.clear()
-    _caocao_banned_points.clear()
-    _recent_battle_point_picks.clear()
     print(f"[Reset] 重置赠礼状态{('（' + reason + '）') if reason else ''}："
-          f"清空已领取武将、四类记账、本局驰援次序；战斗计数归零（已挂起回地图主动重记武将属性）")
+          f"清空已领取武将、四类记账、本局驰援次序；战斗计数、朏朏本局效果累计归零")
+
+
+@AgentServer.custom_action("reset_gift_state")
+class ResetGiftState(CustomAction):
+    """
+    重置赠礼状态 — 每次千里开局选将后执行一次。
+    pipeline 中配 DirectHit + Custom，不依赖任何前序识别结果。
+    """
+
+    def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
+        _reset_gift_state("pipeline 触发")
+        return True
 
 
 # ==================== v1.0.8：战斗内做日常 / 十常侍领奖 / 商店买行囊 ====================
 
 _battle_count = 0
 _battle_count_lock = threading.Lock()
-_attr_resample_after_reset = {"pending": False, "tries": 0, "last_try": 0.0}
 
 
-def _all_ocr(context, roi=(0, 0, 1280, 720)):
-    """整屏（或指定区域）OCR，返回 [(文本, box), ...]，box=(x,y,w,h)"""
-    try:
-        context.tasker.controller.post_screencap().wait()
-        image = context.tasker.controller.cached_image
-    except RuntimeError:
+def _all_ocr(context, roi=(0, 0, 1280, 720), image=None):
+    """整屏（或指定区域）OCR，返回 [(文本, box), ...]，box=(x,y,w,h)。
+
+    image 可选：调用方已有同一帧（如自定义识别的 argv.image）时直接复用，
+    不再重复 post_screencap。不传时行为与旧版完全一致。
+    """
+    if image is None:
+        try:
+            context.tasker.controller.post_screencap().wait()
+            image = context.tasker.controller.cached_image
+        except RuntimeError:
+            return []
+    if image is None:
         return []
+    parts = (tuple(roi),)
+    cached = _ocr_cache_get(image, "all_ocr", parts)
+    if cached is not None:
+        return list(cached)
     try:
         detail = context.run_recognition_direct(
             JRecognitionType.OCR, JOCR(roi=list(roi), expected=[]), image
@@ -3684,6 +3339,46 @@ def _all_ocr(context, roi=(0, 0, 1280, 720)):
             text = (getattr(r, "text", "") or "").strip()
             if text:
                 out.append((text.replace(" ", ""), tuple(r.box)))
+    _ocr_cache_put(image, "all_ocr", parts, out)
+    return out
+
+
+def _ocr_on(context, image, roi=(0, 0, 1280, 720)):
+    """对已有的一帧做 OCR（不重新截屏），返回 [(文本去空格, box_in_canvas)]。
+
+    先把帧归一化到 1280×720 再按 roi 裁剪，和 _ocr_up_on 的坐标口径一致，
+    不管传入的是原图还是自定义识别给的 argv.image 都不会错位。
+    """
+    img = _canvas(image)
+    if img is None:
+        return []
+    x, y, w, h = [int(v) for v in roi]
+    parts = ((x, y, w, h),)
+    cached = _ocr_cache_get(img, "ocr_on", parts)
+    if cached is not None:
+        return list(cached)
+    x, y = max(0, x), max(0, y)
+    crop = img[y:y + h, x:x + w]
+    if crop.size == 0:
+        return []
+    try:
+        detail = context.run_recognition_direct(
+            JRecognitionType.OCR,
+            JOCR(roi=[0, 0, crop.shape[1], crop.shape[0]], expected=[]),
+            crop,
+        )
+    except Exception as e:
+        print(f"[OCR] 识别异常: {e}")
+        return []
+    out = []
+    if detail and detail.hit:
+        for r in detail.all_results or []:
+            text = (getattr(r, "text", "") or "").strip()
+            if text:
+                bx, by, bw, bh = r.box
+                out.append((text.replace(" ", ""),
+                            (int(bx) + x, int(by) + y, int(bw), int(bh))))
+    _ocr_cache_put(img, "ocr_on", parts, out)
     return out
 
 
@@ -3697,21 +3392,8 @@ def _click_box(context, box):
 # ==================== 层数读取 ====================
 # 战斗界面左上是「第N轮」+「144/164」（当前层/总层），地图页左上标题是「千里单骑无尽118」。
 # 麒麟扫荡、战斗日常、整理背包的「每 N 层做一次」都靠它。
-MAP_FLOOR_ROI = (105, 165, 250, 50)     # 地图左卡「当前挑战：N层」所在区域（逻辑 1280×720）
-MAP_FLOOR_MAX_AGE = 1800.0              # 主页层数缓存有效期（秒）
-_map_floor_cache = {"floor": None, "ts": 0.0}   # 只在读到有效层数时更新，弹窗遮挡读不到时保留旧值
-
-
-def _record_floor(v):
-    """统一记录层数缓存：所有读层数的步骤读到有效值都走这里，读不到绝不写 None。"""
-    if v is not None and 1 <= int(v) <= 999:
-        _map_floor_cache["floor"] = int(v)
-        _map_floor_cache["ts"] = time.time()
-        _floor_cache["floor"] = int(v)
-
-
-def _read_floor(context):
-    """读当前层数（地图页左侧「当前挑战：N层」），读不到返回 None（同时把有效值记入层数缓存）。
+def _read_floor(context, image=None):
+    """读当前层数（地图页左侧「当前挑战：N层」），读不到返回 None。
 
     2026-11-20 重要修正：战斗界面左上那个「第1轮 / 144/162」**不是层数**
     （144/162 是本局内部的进度计数），真实层数是地图页左侧卡片的
@@ -3719,15 +3401,18 @@ def _read_floor(context):
     千骑凌雪成就的判定整个是错的。
     """
     try:
-        items = _ocr_up(context, MAP_FLOOR_ROI, zoom_h=250)
+        roi = (235, 166, 240, 58)
+        items = (_ocr_up_on(context, image, roi, zoom_h=250) if image is not None
+                 else _ocr_up(context, roi, zoom_h=250))
         texts = [(t or "").strip() for t, _b in items]
         for t in texts:
             m = re.search(r"(\d{1,3})\s*层", t)
             if m:
-                v = int(m.group(1))
-                _record_floor(v)
-                return v
-        if time.time() - _floor_dbg["t"] > 60:
+                return int(m.group(1))
+        # 2026-12-26 用户要求：战斗/结算/选将页没有「当前挑战：N层」是常态，
+        # 「没找到「N层」/ 层数没读到」刷屏且对排障无意义，默认不打印。
+        # 需要排查层数读取时把 FLOOR_NOISE_LOG 临时改成 True 即可。
+        if FLOOR_NOISE_LOG and time.time() - _floor_dbg["t"] > 60:
             _floor_dbg["t"] = time.time()
             print(f"[Floor] 没找到「N层」，读到：{texts[:8]}")
     except Exception as e:
@@ -3737,6 +3422,7 @@ def _read_floor(context):
     return None
 
 
+FLOOR_NOISE_LOG = False       # 默认隐藏 [Floor] 没找到 / [Achieve] 层数没读到 两条噪声日志
 _floor_dbg = {"t": 0.0}
 
 
@@ -3744,62 +3430,14 @@ _floor_cache = {"t": 0.0, "floor": None}
 
 
 def _read_floor_cached(context, ttl=25.0):
-    """带缓存的层数读取：probe 这类高频入口用它，别每轮流水线都 OCR 两回。
-
-    读不到层数（弹窗遮挡/非地图页）时不覆盖上次有效值，缓存为空才返回 None。
-    """
+    """带缓存的层数读取：probe 这类高频入口用它，别每轮流水线都 OCR 两回。"""
     now = time.time()
     if now - _floor_cache["t"] < ttl:
-        if _floor_cache["floor"] is not None:
-            return _floor_cache["floor"]
-        if _map_floor_cache["floor"] is not None:
-            return _map_floor_cache["floor"]
-        return None
+        return _floor_cache["floor"]
     f = _read_floor(context)
     _floor_cache["t"] = now
-    if f is not None:
-        _floor_cache["floor"] = f
-    elif _floor_cache["floor"] is None and _map_floor_cache["floor"] is not None:
-        _floor_cache["floor"] = _map_floor_cache["floor"]
-    return _floor_cache["floor"]
-
-
-def _sample_map_floor(context, img):
-    """在地图主页当前帧上采样层数写入缓存（节流 2 秒，不额外截屏；供被遮挡的对局面板读层数）。"""
-    now = time.time()
-    if now - _map_floor_sample_ts[0] < 2.0:
-        return
-    _map_floor_sample_ts[0] = now
-    try:
-        if img is None or img.shape[0] != 720 or img.shape[1] != 1280:
-            return
-        # 顺带确认这一帧是地图主页（有「休息」顶栏或当前挑战字样），防别的界面同位置数字污染层数
-        for t, _b in _ocr_crop_on_frame(context, img, MAP_FLOOR_ROI, zoom_h=150):
-            m = re.search(r"(\d{1,3})\s*层", str(t))
-            if m and 1 <= int(m.group(1)) <= 999:
-                old = _map_floor_cache["floor"]
-                _record_floor(int(m.group(1)))
-                if old != int(m.group(1)):
-                    print(f"[Floor] 主页层数缓存更新：{old} → {m.group(1)}层")
-                break
-    except Exception as e:
-        if time.time() - _floor_dbg["t"] > 60:
-            _floor_dbg["t"] = time.time()
-            print(f"[Floor] 主页采样异常：{e}")
-
-
-_map_floor_sample_ts = [0.0]
-
-
-def _cached_map_floor():
-    """返回 (层数, 记录于多少秒前)；无缓存或超期返回 (None, 0.0)。只读不写。"""
-    v = _map_floor_cache["floor"]
-    if v is None or not _map_floor_cache["ts"]:
-        return None, 0.0
-    age = time.time() - _map_floor_cache["ts"]
-    if age > MAP_FLOOR_MAX_AGE:
-        return None, age
-    return v, age
+    _floor_cache["floor"] = f
+    return f
 
 
 def _int_or(raw, default):
@@ -4084,6 +3722,23 @@ class BattleDaily(CustomAction):
                 except Exception:
                     pass
 
+        # 手动启动分配新编号，智能重启沿用原编号和累计用量。
+        allow_orders = isinstance(param, dict) and param.get("allow_orders") is True
+        used = 0
+        if allow_orders:
+            run_id = param.get("order_run")
+            if not run_id:
+                run_id = str(context.get_task_job().job_id)
+            limit = param.get("order_limit", 0)
+            limit = int(limit) if str(limit).isascii() and str(limit).isdigit() else 0
+            if _daily_state.get("order_run") != run_id:
+                _daily_state.update(order_run=run_id, orders_used=param.get("orders_used", 0))
+            used = _daily_state["orders_used"]
+            allow_orders = used < limit
+            if not allow_orders and _daily_state.get("reported_run") != run_id:
+                _daily_state["reported_run"] = run_id
+                print(f"[OrderUsage] {run_id} {used}", flush=True)
+
         # 按场次节流：每 floor_gap 场战斗做一次（默认 5，界面可改，0 = 每场都做）。
         # 2026-10-31 实机发现：战斗里读到的「层数」其实是战斗轮数（每场从 1 重新
         # 数起，还会中途跳），拿它做差会永远跳过——所以改成数场次，一场≈一层。
@@ -4104,17 +3759,14 @@ class BattleDaily(CustomAction):
             _dismiss_popup(context, items)
             items = _all_ocr(context)
 
-        # 只在托管战斗中执行（离开中 = 托管状态提示）
-        # 刚点完「开启托管」，这行提示要等几秒才出来；2026-11-03 实测只等 3×1.2s
-        # 不够用——第 51/56/106 场都是「读到 None → 不在托管状态 → 跳过」，
-        # 白丢一次日常机会（每 5 场才轮到一次）。这里拉长到 5×1.5s。
-        if not self._has(items, "离开中"):
-            for _ in range(5):
+        # 与托管入口共用状态判定，手牌遮挡底部提示时仍可识别“取消托管”。
+        for attempt in range(6):
+            if self._has(items, "离开中", "取消离开", "取消托管") or EnsureTuoguan.active(context):
+                break
+            if attempt < 5:
                 time.sleep(_jitter(1.5))
                 items = _all_ocr(context)
-                if self._has(items, "离开中"):
-                    break
-        if not self._has(items, "离开中"):
+        else:
             # 计数回退：这次不算数，下一场重新判，别让「时机没对上」白白吃掉一次日常
             _daily_state["count"] = count - 1
             print(f"[BattleDaily] 第 {count} 场托管提示还没出来，本场不做，下场补做")
@@ -4158,9 +3810,11 @@ class BattleDaily(CustomAction):
 
         # 2) 读军令状：为 0 就一次都不刷（刷一次要消耗 1 个军令状，0 还刷会弹购买框）
         _shot_probe(context, "daily_panel", items)
-        orders = _read_orders(context)
+        orders = _read_orders(context) if allow_orders else None
         left = 0 if orders is None else max(0, orders)
-        if orders is None:
+        if not allow_orders:
+            print("[BattleDaily] 已禁用军令状，仅领奖和免费更换任务")
+        elif orders is None:
             print("[BattleDaily] 读不到军令状数量，为安全起见不刷新")
         elif orders <= 0:
             print("[BattleDaily] 军令状为 0，不花军令状刷；40 银的卡改用免费「更换任务」")
@@ -4179,7 +3833,7 @@ class BattleDaily(CustomAction):
         #      ③ 未完成的 **60 银**任务 → 不花军令状，只用免费圆标换一次。
         done = 0
         tried = set()      # 本轮处理过的格子 (col,row)，每张卡最多一次军令状刷新
-        while orders is not None and left > reserve and done < max_refresh:
+        while allow_orders and orders is not None and left > reserve and done < max_refresh:
             status = _read_daily_status(context)
             btns = _daily_refresh_buttons(context, items)
             slot = None
@@ -4220,22 +3874,33 @@ class BattleDaily(CustomAction):
             print(f"[BattleDaily] 刷第 {done + 1} 次：第 {row + 1} 行第 {col + 1} 列"
                   f"（{tag}，原文「{info.get('text', '')}」），军令状剩 {left}")
             _shot_probe(context, "daily_before_refresh", items)
-            items, ok, why = self._refresh_once(context, items, hit)
-            # 2026-12-23：点击偶尔没生效（20:07 一次没弹框就把整轮刷新 break 了，
-            # 后面 4 张已完成的卡全没刷）。没反应就重读按钮重点，最多再试 2 次。
-            retries = 2
-            while not ok and retries > 0 and why in ("没弹确认框", "找不到确定"):
-                retries -= 1
-                time.sleep(_jitter(1.0))
-                items = _all_ocr(context)
-                if not self._panel_open(items):
-                    break
-                btns2 = _daily_refresh_buttons(context, items)
-                hit2 = next((x for x in btns2 if _btn_slot(x[1]) == slot), None)
-                if hit2 is None:
-                    break
-                print(f"[BattleDaily] 第 {row + 1} 行第 {col + 1} 列刷新没反应（{why}），重试（还剩 {retries + 1} 次机会）")
-                items, ok, why = self._refresh_once(context, items, hit2)
+            ok, why = False, "刷新异常"
+            try:
+                items, ok, why = self._refresh_once(context, items, hit)
+                # 2026-12-23：点击偶尔没生效（20:07 一次没弹框就把整轮刷新 break 了，
+                # 后面 4 张已完成的卡全没刷）。没反应就重读按钮重点，最多再试 2 次。
+                retries = 2
+                while not ok and retries > 0 and why in ("没弹确认框", "找不到确定"):
+                    retries -= 1
+                    time.sleep(_jitter(1.0))
+                    items = _all_ocr(context)
+                    if not self._panel_open(items):
+                        break
+                    btns2 = _daily_refresh_buttons(context, items)
+                    hit2 = next((x for x in btns2 if _btn_slot(x[1]) == slot), None)
+                    if hit2 is None:
+                        break
+                    print(f"[BattleDaily] 第 {row + 1} 行第 {col + 1} 列刷新没反应（{why}），重试（还剩 {retries + 1} 次机会）")
+                    items, ok, why = self._refresh_once(context, items, hit2)
+            finally:
+                # 新版可能直接扣除。点击后无法确认结果时保守占用一张额度。
+                if ok or why in ("没弹确认框", "找不到确定", "刷新异常"):
+                    used += 1
+                    _daily_state["orders_used"] = used
+                    allow_orders = used < limit
+                    if not allow_orders:
+                        _daily_state["reported_run"] = run_id
+                    print(f"[OrderUsage] {run_id} {used}", flush=True)
             if not ok:
                 print(f"[BattleDaily] 第 {row + 1} 行第 {col + 1} 列刷新失败（{why}），跳过这张，继续刷其他已完成的卡")
                 continue
@@ -4257,9 +3922,9 @@ class BattleDaily(CustomAction):
         # 4) 收尾：没花军令状的那些 40 银卡（含军令状为 0 时没进循环的），用免费「更换任务」各试一次。
         #    未完成的 60 银（最高档）的卡不动，免费圆标也不点。
         status = _read_daily_status(context)
-        rest = sorted(k for k in status if k not in tried and status[k].get("value") != 60)
+        rest = sorted(k for k in status if k not in tried)
         if rest:
-            print("[BattleDaily] 剩下的 40 银卡用免费「更换任务」各试一次："
+            print("[BattleDaily] 剩下的卡用免费「更换任务」各试一次："
                   + "、".join(f"第 {r + 1} 行第 {c + 1} 列({status[(c, r)].get('value')})" for c, r in rest))
         for col, row in rest:
             if not self._panel_open(items):
@@ -4270,206 +3935,26 @@ class BattleDaily(CustomAction):
         # 5) 关面板（必须确认真的关掉，否则会卡在任务面板上）
         closed = self._close_panel(context, items)
 
-        print(f"[BattleDaily] 完成，刷新 {done} 次，军令状剩 {left}，面板{'已关闭' if closed else '仍未关闭!'}")
+        summary = f"刷新 {done} 次，军令状剩 {left}" if orders is not None else "未使用军令状"
+        print(f"[BattleDaily] 完成，{summary}，面板{'已关闭' if closed else '仍未关闭!'}")
         return True
 
 
-# 十常侍拿西园账簿口径（2026-12-24 用户确认）：
-# 西园账簿不在「请选择一项蛊惑」三选一卡面里（那里永远只出 6 种蛊惑 debuff 卡），而是**打十常侍的战斗**战后给的。
-# 触发十常侍战斗的方法：不断点击画面上的「十常侍的战斗.png」（左侧十常侍群像模板位置），把战斗点出来。
-TEN_PORTRAIT_TPL = "十常侍的战斗.png"
-TEN_PORTRAIT_ROI = (60, 30, 460, 500)        # 群像在左半屏，模板 134x106 在 (130,110) 一带
-TEN_POKE_PTS = ((200, 140), (262, 232), (330, 320), (204, 392), (378, 120))  # 模板偶发漏匹配时兜底点群像区
-TEN_BATTLE_CLICK_MAX = 30                    # 触发战斗最多连续点击次数
-TEN_POKE_TPL_SCORE = 0.7
-TEN_MIN_FLOOR = 20                           # 低于 20 层属性不够打不过：选蛊惑卡回图，绝不点群像触发战斗（2026-12-25 用户口径）
-
-# 低层选蛊惑规则（沿用 2026-12-24 前实机验证过的版本）：优先 蛊惑五 > 蛊惑一 > 蛊惑二 > 蛊惑三 > 蛊惑四；
-# 蛊惑六（速度固定为1）尽量不选；点击的是卡片「标题」框而不是长描述文字（描述框跨卡缝会点空）。
-TEN_BAN_KEYS = ("速度固定", "固定为1", "速度+")
-TEN_PICK_RULES = (
-    ("蛊惑五·太平百钱翻倍", ("太平百钱", "百钱")),
-    ("蛊惑一·战法转天雷", ("天雷", "战法牌")),
-    ("蛊惑二·装备牌增强", ("装备牌",)),
-    ("蛊惑三·体力上限翻倍", ("桃", "体力上限")),
-    ("蛊惑四·行动牌弃牌", ("弃", "行动牌")),
-)
-
-
-def _pick_ten_guhuo_lowfloor(context) -> bool:
-    """低于 20 层专用：在蛊惑三选一面板里选一张蛊惑卡（跳过群像战斗），绝不点群像/人物触发战斗。"""
-    items = _all_ocr(context)
-    texts = [t for t, _ in items]
-    titles = [(t, b) for t, b in items if "蛊惑" in t and "请选择" not in t and len(t) <= 10]
-    if not titles:
-        # 可能还停在「选择事件」/对话页而非蛊惑卡面：不点群像，交给 pipeline 的「十常侍选择事件」继续推进
-        print(f"[TenReward] 低层未读到蛊惑卡标题，不点群像战斗，交回 pipeline 继续推进。屏幕文字: {' | '.join(texts)[:160]}")
-        return True
-
-    descs = [(t, b) for t, b in items
-             if "请选择" not in t and not ("蛊惑" in t and len(t) <= 10)]
-
-    def desc_of(title_box):
-        # 三张卡横向并排，标题 y 几乎一样：必须同时限制 y 带与 x 中心距离，防把邻卡说明拼进来串号/连坐禁选
-        ty, tx_c = title_box[1], title_box[0] + title_box[2] / 2.0
-        mine = sorted(
-            (db[1], db[0], dt) for dt, db in descs
-            if ty + 14 <= db[1] <= ty + 115 and abs((db[0] + db[2] / 2.0) - tx_c) <= 115
-        )
-        return "".join(t for *_pos, t in mine)
-
-    def norm(s):
-        out = s or ""
-        for ch in " 【】[]（）()，。、,.：:；;「」『』·":
-            out = out.replace(ch, "")
-        return out
-
-    cards = []
-    for t, b in titles:
-        d = desc_of(b)
-        full = norm(t + d)
-        banned = any(k in full for k in TEN_BAN_KEYS)
-        cards.append((t, b, full, banned, d))
-        print(f"[TenReward] 低层候选卡「{t}」→ {d[:40]}{'（蛊惑六·尽量不选）' if banned else ''}")
-
-    pick = None
-    for label, keys in TEN_PICK_RULES:
-        for t, b, full, banned, d in cards:
-            if not banned and any(k in full for k in keys):
-                pick = (t, b)
-                print(f"[TenReward] 低层命中「{label}」→ 选「{t}」")
-                break
-        if pick:
-            break
-    if pick is None:
-        # 关键词都没匹配上时，优先挑非禁选的第一张；绝不能退回去点人物触发战斗
-        fallback = next(((t, b) for t, b, _f, bn, _d in cards if not bn), cards[0][:2])
-        pick = fallback
-        print(f"[TenReward] 低层未匹配到优选关键词，兜底选首张可用蛊惑「{pick[0]}」（仍不点群像）")
-
-    t, box = pick
-    cx, cy = _click_box(context, box)
-    print(f"[TenReward] 低层选蛊惑「{t}」@({cx},{cy})")
-    time.sleep(_jitter(1.5))
-
-    for _ in range(3):
-        hit = next(((t2, b2) for t2, b2 in _all_ocr(context) if "确定" in t2 or "确认" in t2), None)
-        if not hit:
-            break
-        cx2, cy2 = _click_box(context, hit[1])
-        print(f"[TenReward] 低层确认「{hit[0]}」@({cx2},{cy2})")
-        time.sleep(_jitter(1.2))
-
-    # 选完蛊惑若弹「是否更换初始手牌」按原安全逻辑点取消（该函数只在 OCR 认到弹窗时才点，不盲点）
-    left = _all_ocr(context)
-    if not any("蛊惑" in x for x, _ in left):
-        _cancel_hand_change_after_ten(context)
-    print("[TenReward] 低层蛊惑选择流程结束（全程未点群像触发战斗）")
-    return True
-
-
-def _note_xiyuan_if_seen(texts, source="TenReward"):
-    """在屏幕文字里认到「西园账簿/帐薄」→ 记入本局信物账本 _xinwu_obtained（背包永久受保护、绝不挪仓库）。"""
-    joined = "".join((t or "").replace(" ", "") for t in (texts or []))
-    if "西园" in joined and any(ch in joined for ch in ("账", "帐", "簿", "薄")):
-        _mark_xinwu_stash("十常侍", None)
-        print(f"[{source}] 认到「西园账簿」字样 → 已记入本局信物账本（本局已拿到西园账簿，之后不再靠蛊惑面板）")
-        return True
-    return False
-
-
-def _ten_battle_ready(context, img):
-    """十常侍战斗画面是否已加载出来（左上角回合数「第」或底部托管按钮）。"""
-    try:
-        r_items = _ocr_crop_on_frame(context, img, (55, 45, 110, 40), zoom_h=160) or []
-        if any((t or "").strip().startswith("第") or (t or "").strip() == "回" for t, _ in r_items):
-            return True
-        b_items = _ocr_crop_on_frame(context, img, (1180, 130, 90, 70), zoom_h=160) or []
-        if any("托管" in (t or "") for t, _ in b_items):
-            return True
-    except Exception:
-        pass
-    return False
-
-
-def _wait_ten_battle_start(context, timeout=8.0, tag="TenReward"):
-    """取消换手牌后战斗要加载几秒：轮询等战斗画面出来再交回 pipeline，避免在加载页误配节点。"""
-    deadline = time.time() + timeout
-    while time.time() < deadline and not _stopping():
-        img = _grab(context)
-        if img is not None:
-            # 加载途中若又弹一次换手牌，顺手取消
-            if _ten_hand_change_cancel_pt(context, img=img) is not None:
-                _cancel_hand_change_after_ten(context, tag=tag)
-            elif _ten_battle_ready(context, img):
-                print(f"[{tag}] 已进入十常侍战斗画面 ✓ 交回战斗循环接管")
-                return True
-            # 顺带识别屏幕上的西园账簿提示
-            try:
-                txts = [t for t, _ in (_ocr_crop_on_frame(context, img, (200, 120, 880, 520), zoom_h=440) or [])]
-                _note_xiyuan_if_seen(txts, source=tag)
-            except Exception:
-                pass
-        time.sleep(_jitter(0.8))
-    print(f"[{tag}] 等待战斗画面 {int(timeout)}s 未完全加载，交回 pipeline 由临时战斗/战斗内接续接管")
-    return True
-
-
-def _trigger_ten_battle(context, tag="TenReward"):
-    """不断点击「十常侍的战斗.png」群像位置触发十常侍战斗，认到换手牌弹窗就点取消让战斗开打。
-    全程不点任何蛊惑三选一卡（选蛊惑会直接回地图、拿不到西园账簿）。"""
-    _fl = _map_floor_cache.get("floor")
-    if _fl is None:
-        _fl = _read_floor_cached(context)
-    if _fl is not None and _fl < TEN_MIN_FLOOR:
-        print(f"[{tag}] 当前层数 {_fl} < {TEN_MIN_FLOOR}，禁止点群像触发十常侍战斗（交回选蛊惑流程）")
-        return _pick_ten_guhuo_lowfloor(context)
-    for i in range(TEN_BATTLE_CLICK_MAX):
-        if _stopping():
-            return True
-        img = _grab(context)
-        if img is None:
-            time.sleep(_jitter(0.6))
-            continue
-        # 1) 若已经弹出「是否需要更换初始手牌？」→ 点取消，战斗即触发
-        cancel_pt = _ten_hand_change_cancel_pt(context, img=img)
-        if cancel_pt is not None:
-            print(f"[{tag}] 战斗已触发（认到换手牌弹窗）→ 点取消进战斗（不选蛊惑）")
-            _cancel_hand_change_after_ten(context, tag=tag)
-            _wait_ten_battle_start(context, timeout=8.0, tag=tag)
-            return True
-
-        # 2) 按十常侍的战斗.png 模板匹配位置点群像（不断点击触发战斗）
-        match = _match(img, TEN_PORTRAIT_TPL, TEN_PORTRAIT_ROI, TEN_POKE_TPL_SCORE)
-        if match is not None:
-            (bx, by, bw, bh), score = match
-            px, py = _jitter_pt((bx + bw // 2, by + bh // 2), 8)
-            context.tasker.controller.post_click(px, py).wait()
-            print(f"[{tag}] 点十常侍战斗群像[{score}]（第{i + 1}下）@({px},{py})")
-        else:
-            # 模板这帧没对上：看屏幕是不是还停在十常侍事件/蛊惑面板，是则用群像区兜底点
-            txts = [t for t, _b in _ocr_crop_on_frame(context, img, (350, 150, 750, 500), zoom_h=400)]
-            joined = "".join(t or "" for t in txts)
-            if not any(k in joined for k in ("蛊惑", "十常侍", "选择", "阉人", "底线", "好东西")):
-                print(f"[{tag}] 群像模板消失且事件文字也没了（第{i + 1}下后），停止点击交回 pipeline（不选蛊惑）")
-                if _ten_hand_change_cancel_pt(context, img=img) is not None:
-                    _cancel_hand_change_after_ten(context, tag=tag)
-                    _wait_ten_battle_start(context, timeout=8.0, tag=tag)
-                return True
-            px, py = TEN_POKE_PTS[i % len(TEN_POKE_PTS)]
-            context.tasker.controller.post_click(*_jitter_pt((px, py), 8)).wait()
-            print(f"[{tag}] 群像模板未匹配到，兜底点人物区（第{i + 1}下）@({px},{py})")
-        time.sleep(_jitter(0.75))
-
-    print(f"[{tag}] 连点 {TEN_BATTLE_CLICK_MAX} 次仍未见换手牌弹窗，最后做一次安全取消后交回 pipeline")
-    _cancel_hand_change_after_ten(context, tag=tag)
-    return True
+# 十常侍蛊惑：**只拿「太平百钱」**，其他蛊惑一律不选。
+# 2026-11-01 21:07 用户口径：西园账簿不用在蛊惑面板抢——它是战斗结束后直接给的，
+# 所以这里不再做「西园账簿」第二优先，只认太平百钱。
+# 三张卡里没有太平百钱时，点面板左边的十常侍人物把这次蛊惑跳过（点人物=跳过，实测），
+# 一直点到面板消失、进战斗为止。
+# （游戏里写的是「西园帐薄」，商店/信物对照表那边仍然认，见 XINWU_OWNER）
+# 蛊惑面板左边十常侍人物的位置（点一下=跳过一档；连点会把面板点没、进「换手牌」）
+TEN_POKE_PTS = ((200, 140), (262, 232), (330, 320), (204, 392), (378, 120))
+TEN_SKIP_MAX = 40           # 跳过面板最多点几下（用户要求：一直点到十常侍开打、面板消失为止）
 
 
 @AgentServer.custom_action("handle_ten_reward")
 class HandleTenReward(CustomAction):
-    """十常侍领奖：不选蛊惑三选一（选蛊惑会跳过战斗直接回地图，拿不到西园账簿），
-    而是按「十常侍的战斗.png」群像不断点击，触发十常侍战斗去赢西园账簿。"""
+    """蛊惑面板要点「卡片标题」而不是长描述文本
+    —— 描述文字框常跨卡片，点中心会落在卡片缝里，等于没点，进而触发 MaaFW 死循环检测"""
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
         try:
@@ -4479,36 +3964,98 @@ class HandleTenReward(CustomAction):
             return True
 
     def _run(self, context, argv):
-        # 单层判断（2026-12-25 用户口径）：低于 20 层选蛊惑卡，绝不点十常侍群像触发战斗；20 层及以上照旧。
-        # 优先取地图主页刚采样的 _map_floor_cache（事件面板盖住左侧层数时 _read_floor 可能读不到）。
-        fl = _map_floor_cache.get("floor")
-        if fl is None:
-            fl = _read_floor_cached(context)
-        if fl is not None and fl < TEN_MIN_FLOOR:
-            print(f"[TenReward] 当前层数 {fl} < {TEN_MIN_FLOOR}，层数太低属性不够 → 选蛊惑，不点群像触发战斗")
-            return _pick_ten_guhuo_lowfloor(context)
+        items = _all_ocr(context)
+        texts = [t for t, _ in items]
+        print("[TenReward] 屏幕文字: " + " | ".join(texts)[:300])
 
-        img = _grab(context)
-        if img is None:
-            print("[TenReward] 截图失败，本次直接返回")
+        if not any("蛊惑" in t or "请选择" in t for t in texts):
+            print("[TenReward] 当前不是蛊惑面板，直接返回")
             return True
-        # 先看是不是已经在战斗或已弹换手牌：有换手牌直接点取消；已在战斗则不点群像
-        if _ten_hand_change_cancel_pt(context, img=img) is not None:
+
+        # 2026-10-31 实测：这群人物一点就相当于「跳过」，连点会把面板点没，
+        # 所以一下都不点，直接读卡选。
+
+        titles = [
+            (t, b) for t, b in items
+            if "蛊惑" in t and "请选择" not in t and len(t) <= 10
+        ]
+        if not titles:
+            print("[TenReward] 三张蛊惑卡一张都没读到（面板可能已关），不做任何点击")
+            return True
+        descs = [(t, b) for t, b in items if len(t) >= 6 and "请选择" not in t]
+
+        def desc_of(title_box):
+            """把这张卡的文字拼起来。
+
+            三张卡纵向排列（标题间距约 130），说明就写在标题下面 14~78px 那条带里，
+            常被 OCR 切成两三块（同一行左右两段、或换行成单独一个「倍」）。
+            2026-10-31 实机踩坑：以前按「离哪个标题 x 最近」分配，隔壁卡的说明会被算到
+            自己头上——蛊惑二读到了蛊惑三的「速度降为1」，蛊惑二自己却是空，于是
+            「无法打出桃」这种负面词没判出来，选中负面蛊惑还打印「非负面」。
+            改成纯 y 带判断：标题间距 130，说明带宽 64，绝不会跨卡。
+            """
+            ty = title_box[1]
+            mine = [(db[1], db[0], dt) for dt, db in descs
+                    if ty + 14 <= db[1] <= ty + 78]
+            mine.sort()
+            return "".join(t for *_pos, t in mine)
+
+        def pick_money():
+            """2026-11-01 20:10 用户口径（简化，不做任何收益判断）：
+            **只要这一屏有「太平百钱」，就选太平百钱**；一张都没有就不选，直接狂点进入战斗。
+            不再按「无法/翻倍」打分——之前的打分把「蛊惑三（5 场无钱、之后翻倍）」当成先苦后甜
+            拿对了，但规则太绕、实机容易判错，用户要求回到「有无即可」。
+            """
+            for t, b in titles:
+                d = desc_of(b)
+                if "太平百钱" in d or "太平百钱" in (t or ""):
+                    print(f"[TenReward] 「{t}」含太平百钱 → 直接选")
+                    return (t, b)
+            return None
+
+        for t, b in titles:
+            print(f"[TenReward] 候选「{t}」→ {desc_of(b)[:40]}")
+
+        # 2026-11-01 21:07 用户口径：**只认太平百钱**。
+        # 西园账簿不用在这里抢——它是战斗结束后直接给的，蛊惑面板里没有太平百钱就一路点过去。
+        pick = pick_money()
+        if not pick:
+            print("[TenReward] 三张卡里没有太平百钱 → 不选任何蛊惑，一直点到进战斗")
+            for i in range(TEN_SKIP_MAX):
+                px, py = TEN_POKE_PTS[i % len(TEN_POKE_PTS)]
+                context.tasker.controller.post_click(*_jitter_pt((px, py), 6)).wait()
+                print(f"[TenReward] 点十常侍跳过（第{i + 1}下）@({px},{py})")
+                time.sleep(_jitter(0.8))
+                texts2 = [t for t, _ in _all_ocr(context)]
+                if not any("蛊惑" in t or "请选择" in t for t in texts2):
+                    print("[TenReward] 蛊惑面板已关（没拿东西，直接进战斗）")
+                    _cancel_hand_change_after_ten(context)
+                    return True
+            print("[TenReward] 蛊惑面板一直没关，先交回 pipeline（下次再刷西园账簿）")
+            return True
+
+        t, box = pick
+        cx, cy = _click_box(context, box)
+        print(f"[TenReward] 选择「{t}」@({cx},{cy})")
+        time.sleep(_jitter(1.5))
+
+        for _ in range(3):
+            hit = next(
+                ((t2, b2) for t2, b2 in _all_ocr(context) if "确定" in t2 or "确认" in t2),
+                None,
+            )
+            if not hit:
+                break
+            cx2, cy2 = _click_box(context, hit[1])
+            print(f"[TenReward] 确认「{hit[0]}」@({cx2},{cy2})")
+            time.sleep(_jitter(1.2))
+
+        left = _all_ocr(context)
+        still = any("蛊惑" in x for x, _ in left)
+        print(f"[TenReward] 完成，蛊惑面板{'仍在（可能没点中）' if still else '已关闭'}")
+        if not still:
             _cancel_hand_change_after_ten(context)
-            _wait_ten_battle_start(context, timeout=8.0)
-            return True
-        roi_items = _ocr_crop_on_frame(context, img, (80, 90, 1150, 560), zoom_h=560) or []
-        texts = [t for t, _b in roi_items]
-        print("[TenReward] 屏幕文字: " + " | ".join(texts)[:240])
-        _note_xiyuan_if_seen(texts, source="TenReward")
-
-        on_ten_event = any(k in "".join(texts) for k in ("蛊惑", "请选择一项", "十常侍", "阉人", "选择事件"))
-        match = _match(img, TEN_PORTRAIT_TPL, TEN_PORTRAIT_ROI, TEN_POKE_TPL_SCORE)
-        if not on_ten_event and match is None:
-            print("[TenReward] 当前既不是十常侍蛊惑/对话面板也没认到群像，不做任何点击")
-            return True
-
-        return _trigger_ten_battle(context)
+        return True
 
 
 # 商店：名单里的武将信物/武将牌优先买（比买行囊优先）
@@ -4538,7 +4085,7 @@ XINWU_OWNER: dict[str, str] = {
     "衔枚": "章邯",
     # 2026-11-01 从游戏「千里图鉴 · 赠礼」逐格点读出来的全量（图鉴总览写「信物 98」，这里对满 98 件）。
     # 楚汉 / 秦 / 战国 / 西汉这一大批是 3.0 表整段缺失的，以前商店出这些信物一律认不出归属。
-    "刺字": "英布", "将印": "龙且", "骨鲠": "钟离昧", "会稽守印": "项梁",
+    "刺字": "英布", "将印": "龙且", "骨鲠": "钟离眜", "会稽守印": "项梁",
     "金锭": "季布", "毛笔": "蒙恬", "羽檄": "蒙毅", "鱼腹书": "陈胜",
     "五铢钱": "刘彻", "巫蛊人偶": "陈阿娇", "祭天金人": "霍去病", "马鞍": "卫青",
     "天人三策": "董仲舒", "大黄": "李广", "丝绸": "张骞", "冀茸": "卫子夫",
@@ -4548,35 +4095,18 @@ XINWU_OWNER: dict[str, str] = {
     # 图鉴写法与 3.0 表有出入的：以图鉴为准，旧写法留着当别名（货架/OCR 两种都可能出现）
     "新野板面": "张飞", "衣袂": "凌统", "蒲元传": "姜维", "九章律": "萧何",
     # 图鉴里查不到刘备（搜索显示「暂无搜索结果」），草鞋只能沿用 3.0 表
-    # 2026-12-25 实机仓库读名补录（用户确认归属平原君）
-    "囊中锥": "平原君",
-    # 2026-12-25 自动补库漏收发现，用户在补充 CSV 填写归属后录入（图标均已入库）
-    "殉俑": "芈八子", "移花木": "春申君", "折竹册": "张仪",
 }
 
-# 运行期自动补录的「信物名 → 归属武将」持久化文件：进程启动/重载动作时自动合并进 XINWU_OWNER
-XINWU_AUTO_OWNER_JSON = os.path.normpath(os.path.join(
-    CONFIG_DIR, "..", "resource", "xinwu_auto_owner.json"))
-
-
-def _xinwu_load_auto_owner_into_table():
-    try:
-        if os.path.exists(XINWU_AUTO_OWNER_JSON):
-            data = json.load(open(XINWU_AUTO_OWNER_JSON, encoding="utf-8"))
-            if isinstance(data, dict):
-                for k, v in data.items():
-                    k = (k or "").replace(" ", "").strip()
-                    v = (v or "").strip()
-                    if k and v and not _xinwu_owner_for_name(k):
-                        XINWU_OWNER[k] = v
-    except Exception as e:
-        print(f"[XinwuTpl] 读取自动补录归属表失败（忽略不影响运行）: {e}")
-
-
-_xinwu_load_auto_owner_into_table()
-
-
 SHOP_CARD_Y = (110, 520)    # 商品卡片标题所在的纵向范围（信物专区 y≈178、武将牌专区 y≈474）
+
+
+def _shop_names(cat1_list="", cat2_list=""):
+    names = []
+    for raw, dft in ((cat1_list, CAT1_DEFAULT), (cat2_list, CAT2_DEFAULT)):
+        for n in _parse_list(raw, dft):
+            if n and n not in names:
+                names.append(n)
+    return names
 
 
 def _shop_xinwu_owner(title):
@@ -4631,6 +4161,10 @@ def _shop_targets(items, names):
         if not t or not (SHOP_CARD_Y[0] <= box[1] <= SHOP_CARD_Y[1]):
             continue
         owner = _shop_xinwu_owner(t)
+        # 常买件（草鞋）不看名单，看到就拿；排在最前面（idx=-1）
+        if any(w and (w in t or t in w) for w in SHOP_ALWAYS_BUY):
+            out.append((owner or "常买", t, box, -1))
+            continue
         if not owner:
             continue
         for idx, n in enumerate(names):
@@ -4647,6 +4181,11 @@ def _shop_targets(items, names):
 SHOP_NON_HERO = ("行囊", "将印", "箭盾", "马鞍", "板面", "专区", "售罄", "购买",
                  "折扣", "元宝", "刷新", "小铺", "商品", "限购", "信物", "武将",
                  "优惠", "特惠", "折")
+
+
+# 不管名单里有没有这个武将，货架上一律买（用户口径 2026-10-31：草鞋也买）。
+# 草鞋是 刘备 的信物，但它是通用件，名单里没刘备也要买。
+SHOP_ALWAYS_BUY = ("草鞋",)
 
 
 def _name_like(a, b):
@@ -4708,6 +4247,12 @@ def _shop_close_popup(context, items=None):
     """
     for _ in range(4):
         items = _all_ocr(context) if items is None else items
+        if _has_popup(items):
+            # 资源更新提示不是商品详情弹窗，旧 _shop_popup_open 认不出；先取消它，
+            # 否则会把「确定/取消」误当商品操作，退店也会被遮罩挡住。
+            _shop_clear_update_popup(context, items)
+            items = None
+            continue
         if not items or not _shop_popup_open(items):
             return True
         # ①「取消」：详情/购买弹窗底部都是文字按钮，最不容易点空
@@ -4790,6 +4335,7 @@ def _buy_shop_card(context, box, must_names=None, must_items=None, shelf_titles=
     context.tasker.controller.post_click(*_jitter_pt((cx, cy))).wait()
     time.sleep(_jitter(1.2))
     items = _all_ocr(context)
+    items = _shop_clear_update_popup(context, items)
     buy = next(
         ((t, b) for t, b in items if "购买" in t and any(c.isdigit() for c in t)), None
     ) or next(((t, b) for t, b in items if "购买" in t), None)
@@ -4825,7 +4371,9 @@ def _buy_shop_card(context, box, must_names=None, must_items=None, shelf_titles=
     print(f"[ShopBuy] 购买 {buy[0]} @({cx2},{cy2})")
     time.sleep(_jitter(1.3))
     for _ in range(2):
-        hit = next(((t, b) for t, b in _all_ocr(context) if "确定" in t or "确认" in t), None)
+        now_items = _all_ocr(context)
+        now_items = _shop_clear_update_popup(context, now_items)
+        hit = next(((t, b) for t, b in now_items if "确定" in t or "确认" in t), None)
         if not hit:
             break
         _click_box(context, hit[1])
@@ -4835,37 +4383,38 @@ def _buy_shop_card(context, box, must_names=None, must_items=None, shelf_titles=
 
 @AgentServer.custom_action("handle_shop_priority")
 class HandleShopPriority(CustomAction):
-    """巴清/吕不韦商店只买 cat1_list（界面「信物武将（最高优先）」）里武将的信物，不买武将牌/驰援名单信物/其他物品。
-    买完货架会补货，所以循环看。行囊由后续「购买行囊」节点单独买。"""
+    """商店买信物名单武将的信物（只买信物，不买武将牌）。买完货架会补货，所以循环看。
+
+    2026-12-26 04:42 用户口径：商店只按信物名单 cat1_list 买，驰援名单 cat2_list
+    不再顺带买信物（龙且只在 cat2_list 里，却导致商店买了「将印」；买完整理背包
+    又只查 cat1_list，口径前后不一致）。注意不能用 _shop_names(..., "")，
+    空串会回退到 CAT2_DEFAULT 默认驰援名单，必须只解析 cat1_list。
+    """
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
-        global _last_money
         params = _param_dict(argv)
-        # 2026-12-24 用户口径：巴青(巴清)/吕不韦商店只买行囊 + 武将信物（最高优先 = cat1_list）。
-        # 不再合并 cat2_list（驰援名单），也不无条件买草鞋（刘备在 cat1 时才自然按名单买到草鞋）。
-        # 兼容中英文逗号，并做别名归一（甄姬→甄宓），避免「章邯，钟离昧」被当成一个名字。
-        cat1_raw = params.get("cat1_list", "")
-        if not cat1_raw or "{" in cat1_raw:
-            cat1_raw = ""
-        names = []
-        for piece in re.split(r"[,，]", cat1_raw):
-            n = _norm_hero(piece)
-            if n and n not in names:
-                names.append(n)
+        names = list(dict.fromkeys(n for n in _parse_list(params.get("cat1_list", ""), CAT1_DEFAULT) if n))
         if not names:
-            names = [_norm_hero(x) for x in CAT1_DEFAULT]
+            return True
         items = _wait_shop(context)
         if not items:
             print("[ShopBuy] 没截到图，跳过")
             return True
+        items = _shop_clear_update_popup(context, items)
+        if _has_popup(items):
+            return True
 
-        # 名单武将对应的信物名（洛神泪→甄姬/甄宓、太平要术→张角）
+        # 名单武将对应的信物名（洛神泪→甄姬、太平要术→张角）
         want = []
         for item, hero in XINWU_OWNER.items():
             if _in_names(hero, names):
                 want.append(item)
-        print(f"[ShopBuy] 巴清/吕不韦只买行囊+最高优先信物名单：{len(names)} 人（{'、'.join(names)}）"
-              f" → 可买信物 {len(want)} 种：{'、'.join(want) or '无'}")
+        # 常买件（草鞋）与名单无关，永远都要
+        for item in SHOP_ALWAYS_BUY:
+            if item not in want:
+                want.append(item)
+        print(f"[ShopBuy] 信物名单 {len(names)} 人 → 要买的信物 {len(want)} 种：{'、'.join(want)}"
+              f"（含常买 {'、'.join(SHOP_ALWAYS_BUY)}）")
         titles = [
             (t, b)
             for t, b in items
@@ -4889,15 +4438,21 @@ class HandleShopPriority(CustomAction):
                          if it not in bought and it not in tried), None)
             if cand:
                 owner, item_name, box = cand
-                print(f"[ShopBuy] 「{item_name}」是 {owner} 的信物（最高优先名单内），点开买")
+                plain = item_name.replace(" ", "").strip()
+                is_always = any(w and (w in plain or plain in w) for w in SHOP_ALWAYS_BUY) or owner == "常买"
+                if is_always:
+                    print(f"[ShopBuy] 「{item_name}」是常买信物，点开买")
+                else:
+                    print(f"[ShopBuy] 「{item_name}」是 {owner} 的信物，点开买")
                 if _buy_shop_card(context, box, must_items=[item_name], shelf_titles=shelf):
                     bought.append(item_name)
-                    live = _read_money(context)
-                    if live is not None:
-                        _last_money = live
-                    if owner and owner != "常买":
+                    if is_always:
+                        # 买完就排队丢仓库（草鞋便宜，占着背包没意义）
+                        _stash_force_add(plain)
+                        print(f"[ShopBuy] 「{plain}」已标记：回地图页移入仓库")
+                    elif owner and owner != "常买":
                         # 2026-11-01 用户口径：买了指定的信物也要回背包确认一遍
-                        _mark_xinwu_stash(owner, cat1_raw)
+                        _mark_xinwu_stash(owner, params.get("cat1_list", ""))
                 else:
                     tried.append(item_name)
                     print(f"[ShopBuy] 「{item_name}」没买成，跳过它继续看别的")
@@ -4925,6 +4480,7 @@ class HandleShopPriority(CustomAction):
             items = _all_ocr(context)
             if not items and rnd < 1:
                 items = _wait_shop(context)
+            items = _shop_clear_update_popup(context, items)
             if items and not any(m in " ".join(t for t, _ in items) for m in SHOP_MARKS):
                 print("[ShopBuy] 不在商店了，收手")
                 break
@@ -4953,9 +4509,7 @@ SHOP_EXIT_CONFIRM = (549, 461)      # 「是否结束购买？」弹窗里的「
 # 这个面板的标识是右侧标题「武将技能 / 武将信息」；关闭方式是点左侧那张竖立的武将卡
 # （就是地图页打开它的同一张卡，toggle 语义，实测点一次即关）。
 HERO_DETAIL_MARKS = ("武将技能", "武将信息")
-# 2026-12-24 真机修正：旧 (85,350) 落在立绘卡左侧金红边框外，连点 3 次都打不开详情；
-# (180,360) 在吕布立绘正中（地图页与详情页同位，toggle 开/关均有效）
-HERO_DETAIL_CARD = (180, 360)       # 地图页/详情页左侧的武将立绘卡（点一下 toggle 详情）
+HERO_DETAIL_CARD = (85, 350)        # 地图页/详情页左侧的武将立绘卡（点一下 toggle 详情）
 
 
 def _hero_detail_open(items):
@@ -4970,9 +4524,6 @@ def _close_hero_detail(context, items=None, tries=3):
         items = _all_ocr(context) if items is None else items
         if not _hero_detail_open(items):
             return True
-        # 关面板前顺手记录一次属性（刚主动读完 5 秒内则跳过，避免重复点武将名字）
-        if time.time() - _hero_attr_state.get("last_ok_ts", 0.0) >= 5.0:
-            _record_hero_attrs(items, source="close_fn", context=context)
         context.tasker.controller.post_click(*_jitter_pt(HERO_DETAIL_CARD)).wait()
         time.sleep(_jitter(0.9))
         items = None
@@ -4999,6 +4550,10 @@ def _shop_exit_to_map(context, rounds=6):
     """
     for _ in range(rounds):
         items = _all_ocr(context) or []
+        if _has_popup(items):
+            print("[ShopBag] 关店：先关掉挡住商店的资源更新提示")
+            _shop_clear_update_popup(context, items)
+            continue
         joined = " ".join(t for t, _b in items)
         if "结束购买" in joined:
             context.tasker.controller.post_click(*_jitter_pt(SHOP_EXIT_CONFIRM)).wait()
@@ -5048,18 +4603,16 @@ class HandleShopBag(CustomAction):
         if not items:
             print("[ShopBag] 没截到图，跳过")
             return True
+        items = _shop_clear_update_popup(context, items)
+        if _has_popup(items):
+            print("[ShopBag] 更新提示未清掉，先不买行囊，交回流程")
+            return True
         print("[ShopBag] 屏幕文字: " + " | ".join(t for t, _ in items)[:300])
         # 上一个动作（买信物）可能留着详情弹窗挡住整屏，先关掉再找行囊
         _shop_close_popup(context)
         items = _all_ocr(context) or items
 
-        global _last_money
-        # 买信物会先花钱，进店时留的 _last_money 已过期 → 进店和每次购买后都现读一次，
-        # 免得拿着旧余额连点行囊（点不开还以为货架有问题）。
-        live = _read_money(context)
-        if live is not None:
-            _last_money = live
-        budget = live if live is not None else _last_money
+        budget = _last_money
         if budget is not None and budget < SHOP_MIN_MONEY:
             print(f"[ShopBag] 太平百钱只有 {budget}（< {SHOP_MIN_MONEY}），不买行囊")
             return True
@@ -5112,8 +4665,10 @@ class HandleShopBag(CustomAction):
             time.sleep(_jitter(1.3))
 
             for _ in range(2):
+                now_items = _all_ocr(context)
+                now_items = _shop_clear_update_popup(context, now_items)
                 hit = next(
-                    ((t3, b3) for t3, b3 in _all_ocr(context) if "确定" in t3 or "确认" in t3),
+                    ((t3, b3) for t3, b3 in now_items if "确定" in t3 or "确认" in t3),
                     None,
                 )
                 if not hit:
@@ -5125,9 +4680,6 @@ class HandleShopBag(CustomAction):
             bought += 1
             if budget is not None:
                 budget -= price
-            live = _read_money(context)
-            if live is not None:
-                _last_money, budget = live, live
             print(f"[ShopBag] 买到第 {bought} 个行囊（花 {price}，剩 {budget}），看货架有没有补货")
             items = _all_ocr(context)
             if not items or not any(m in " ".join(t for t, _ in items) for m in SHOP_MARKS):
@@ -5832,8 +5384,6 @@ class CloseHeroDetail(CustomAction):
         items = _all_ocr(context) or []
         if not _hero_detail_open(items):
             return True
-        # 关闭前先记录「武将信息」面板里的速度等属性（非属性面板时 _record_hero_attrs 自动跳过）
-        _record_hero_attrs(items, source="close_node", context=context)
         print("[HeroDetail] ◆ 检测到武将详情面板，开始关闭")
         ok = _close_hero_detail(context, items)
         print("[HeroDetail] 关闭%s" % ("成功" if ok else "失败，已存图"))
@@ -5857,8 +5407,6 @@ _last_money = None
 # 选完节点马上就点进店，界面还在切，第一次点击经常被动画吞掉，留在手里好补点。
 _last_shop_box = None
 _last_shop_ts = 0.0
-# v3.0.12：商店门限的「连续拒绝」计数（见 ShopMoneyGate.analyze）
-_gate_refuse = {"key": None, "n": 0}
 
 
 def _save_shot(context, tag):
@@ -5909,12 +5457,9 @@ def _shop_probe(context, items=None):
 # 实机（1280x720 画布）：游戏会冷不丁弹「提示 / 检测到有新资源可下载是否更新？」，
 # 正好盖在赠礼、地图、结算上面，助手完全看不到底下的武将卡和按钮，
 # 于是每 5 秒空点一次、20 秒判「流程未走通」。2026-10-30 这轮连着中止 3 次就是它。
-POPUP_OK = (532, 475)         # 「确定」= 更新（1280x720 画布）
-# 2026-12-17 05:00 实机又来一种（战斗里直接弹，盖住整屏）：「提示 / 客户端需要重启更新资源 / 确定」。
-# 2026-12-17 07:05 实机：地图上弹「提示 / 顶号断开连接或登录重连失败 / 确定」→ 确定后回登录页。
-POPUP_MARKS = ("有新资源可下载", "是否更新", "不影响当前游戏体验",
-               "重启更新", "需要重启", "更新资源",
-               "顶号", "重连失败", "断开连接")
+POPUP_CHECKBOX = (468, 407)   # 「本次登录不再提示」左边那个小方框
+POPUP_CANCEL = (611, 452)     # 「取消」= 不更新，不影响当前游戏体验
+POPUP_MARKS = ("有新资源可下载", "是否更新", "不影响当前游戏体验")
 
 
 def _has_popup(items):
@@ -5923,10 +5468,7 @@ def _has_popup(items):
 
 
 def _dismiss_popup(context, items=None):
-    """发现「新资源可下载」提示框 → 点「确定」让它更新（游戏会自己下载并重启）。
-    2026-12-16 改口径：以前是勾「本次登录不再提示」+ 点「取消」= 跳过更新，
-    用户要的是「有更新就更新」。只点确定，不勾「不再提示」（勾了下次更新就不弹了）。
-    关过返回 True。"""
+    """发现更新提示框就勾上「本次登录不再提示」再点「取消」。关过返回 True。"""
     if items is None:
         try:
             items = _all_ocr(context)
@@ -5934,20 +5476,52 @@ def _dismiss_popup(context, items=None):
             return False
     if not _has_popup(items):
         return False
-    print("[Update] 弹出资源更新提示框 → 点确定，开始更新（游戏会自己下载并重启）")
-    ok = next(((t, b) for t, b in items if "确定" in t and b[1] > 400), None)
-    if ok:
-        _click_box(context, ok[1])
+    print("[Popup] 弹出「新资源可下载」提示框，勾掉不再提示并取消")
+    # 先勾掉，否则每次登录都会再弹；勾不到就按实测坐标点
+    cb = next(((t, b) for t, b in items if "不再提示" in t), None)
+    if cb:
+        _click_box(context, (cb[1][0] - 14, cb[1][1], 10, cb[1][3]))
     else:
-        context.tasker.controller.post_click(*POPUP_OK).wait()
-    time.sleep(2.0)
+        context.tasker.controller.post_click(*POPUP_CHECKBOX).wait()
+    time.sleep(_jitter(0.4))
+    cancel = next(((t, b) for t, b in items if "取消" in t), None)
+    if cancel:
+        _click_box(context, cancel[1])
+    else:
+        context.tasker.controller.post_click(*POPUP_CANCEL).wait()
+    time.sleep(_jitter(0.9))
     return True
+
+
+def _shop_clear_update_popup(context, items=None, tries=2):
+    """商店里突发「新资源可下载」时，先勾不再提示并取消，再重新读无遮挡的画面。
+
+    2026-12-25 16:11 实机：更新提示盖在巴清小铺子上，背景小铺子文字仍能 OCR 到；
+    旧商店动作不认这个弹窗，把弹窗的确定/取消当商品、关店点击全落在遮罩下，
+    空转到任务中止；重启后又只认临时战斗，直接卡到人工介入。所有商店 OCR 入口
+    统一走这里，清掉提示后再继续正常购买/退出。
+    """
+    items = list(items or []) if items is not None else (_all_ocr(context) or [])
+    for _ in range(max(1, tries)):
+        if not _has_popup(items):
+            return items
+        print("[Shop] 检测到「新资源可下载」提示盖住商店 → 勾选不再提示并取消")
+        _dismiss_popup(context, items)
+        time.sleep(_jitter(0.35))
+        items = _all_ocr(context) or []
+    if _has_popup(items):
+        print("[Shop] ⚠ 资源更新提示仍未消失，暂不乱点商店")
+    return items
 
 
 @AgentServer.custom_action("dismiss_popup")
 class DismissPopup(CustomAction):
     def run(self, context, argv):
         _dismiss_popup(context)
+        after = _all_ocr(context) or []
+        if any(m in " ".join(t for t, _ in after) for m in SHOP_MARKS):
+            print("[Popup] 更新提示关掉后仍在小铺子 → 自动关店回地图")
+            _shop_exit_to_map(context)
         return True
 
 
@@ -5996,6 +5570,10 @@ def _wait_shop(context, tries=4):
     global _last_shop_box
     items = _all_ocr(context)
     for i in range(tries):
+        if _has_popup(items):
+            # 更新提示盖在店铺上时，背景仍能读到「小铺子/专区」，必须先清提示，
+            # 否则后面会把弹窗按钮当商品、退店点击被遮罩吞掉。
+            items = _shop_clear_update_popup(context, items)
         text = " ".join(t for t, _ in items)
         if any(m in text for m in SHOP_MARKS):
             _shop_probe(context, items)
@@ -6077,12 +5655,22 @@ def _ocr_up(context, roi, zoom_h=720):
     返回 [(文本, box_in_canvas), ...]"""
     try:
         context.tasker.controller.post_screencap().wait()
-        img = _canvas(context.tasker.controller.cached_image)
+        raw = context.tasker.controller.cached_image
     except RuntimeError:
         return []
+    return _ocr_up_on(context, raw, roi, zoom_h)
+
+
+def _ocr_up_on(context, image, roi, zoom_h=720):
+    """同 _ocr_up，但复用已有的一帧（不重新截屏）。"""
+    img = _canvas(image)
     if img is None:
         return []
     x, y, w, h = [int(v) for v in roi]
+    parts = ((x, y, w, h), float(zoom_h))
+    cached = _ocr_cache_get(img, "ocr_up", parts)
+    if cached is not None:
+        return list(cached)
     crop = img[max(0, y):y + h, max(0, x):x + w]
     if crop.size == 0:
         return []
@@ -6107,6 +5695,7 @@ def _ocr_up(context, roi, zoom_h=720):
             bx, by, bw, bh = r.box
             out.append((t, (int(bx / scale) + x, int(by / scale) + y,
                             int(bw / scale), int(bh / scale))))
+    _ocr_cache_put(img, "ocr_up", parts, out)
     return out
 
 
@@ -6138,6 +5727,7 @@ CARD_ROW_SPLIT = 386         # 按钮中心 y 小于它算第 1 行卡片（行1
 DAILY_BTN_BANDS = ((240, 320, 900, 66),    # 第 1 行卡片底部（2026-11-16 实测卡底 y=378）
                    (240, 540, 900, 70))    # 第 2 行卡片底部（卡底 y≈600）
 DAILY_MSG_ROI = (390, 200, 500, 300)       # 「刷新任务」确认弹窗
+DAILY_ROW_DY = 220                         # 第 2 行卡片的碎银角标相对第 1 行的 y 偏移
 
 # 卡片右上角那颗圆形按钮：**「更换任务」**，免费，每张卡每 8 小时 1 次。
 # 弹窗原文（2026-11-05 21:00 实测）：「未完成的任务每8小时可以手动更换1次，是否确定更换？」
@@ -6149,6 +5739,14 @@ DAILY_SWAP_OK = (539, 473)                 # 「更换任务」弹窗的「确�
 _swap_cd = {}                              # {(列,行): 上次「8 小时内已用过」的时间戳}，别每场都白点一次
 
 
+def _ncc(a, b):
+    """归一化互相关（-1~1）。比 matchTemplate 单块调用便宜，也不用担心搜索区域"""
+    a = a.astype(np.float32) - float(a.mean())
+    b = b.astype(np.float32) - float(b.mean())
+    d = float(np.sqrt(float((a * a).sum()) * float((b * b).sum())))
+    return float((a * b).sum() / d) if d > 0 else -1.0
+
+
 def _read_orders(context):
     """读任务面板上的军令状数量，读不到返回 None（调用方按 0 处理，绝不瞎刷）"""
     for zoom in (480, 720):
@@ -6156,7 +5754,7 @@ def _read_orders(context):
         digits = ""
         for t, _box in items:
             digits += re.sub(r"[^0-9]", "", t)
-        if digits and len(digits) <= 3:
+        if digits and len(digits) <= 4:
             print(f"[BattleDaily] 军令状读数: {digits}")
             return int(digits)
     print("[BattleDaily] 军令状区域 OCR 没结果")
@@ -6300,6 +5898,36 @@ def _badge_grid(img):
     return grid, len(icons)
 
 
+def _silver_badges(img, dy=0):
+    """读出任务列表某一行三张卡片上碎银角标的数字，返回 [40, 60, 40]（空位是 None）。
+
+    角标数字只有 19x11，整块图标拿去比不行（紫底+碎银图案占八成，40/60 只差 0.008），
+    只比数字那一小块、并且放大到 1.35 倍再比（实测分差拉到 0.15~0.25，六张卡全判对）。
+    dy=0 读第 1 行，dy>0 读第 2 行。
+    """
+    grid, _n = _badge_grid(img)
+    row = 0 if dy == 0 else 1
+    return [grid.get((c, row)) for c in range(3)]
+
+
+def _badge_values(context, dy=0):
+    """任务列表三张卡上的碎银角标数字，如 [60, 60, 40]（空位是 None），dy 用来读第二行"""
+    try:
+        context.tasker.controller.post_screencap().wait()
+        img = _canvas(context.tasker.controller.cached_image)
+        if img is None:
+            return []
+        vals = _silver_badges(img, dy)
+        if vals:
+            print("[BattleDaily] 碎银角标: " + " / ".join(str(v) for v in vals))
+        else:
+            print("[BattleDaily] 任务列表上没认出碎银角标")
+        return vals
+    except Exception as e:
+        print(f"[BattleDaily] 碎银角标识别异常: {e}")
+        return []
+
+
 def _daily_refresh_buttons(context, items=None):
     """找出面板上**所有**「刷新 ×1」按钮，返回 [(文字, box), ...]（按从上到下、从左到右）。
 
@@ -6350,6 +5978,27 @@ def _daily_claim_buttons(context, items=None):
                 if "领取奖励" in t:
                     pool.append((t, b))
     return pool
+
+
+def _find_daily_refresh(context, items=None):
+    """找任务卡最底部的「刷新 ×1」按钮（只有可刷新的卡才有，位置不固定）。
+
+    托管中实机截图证明全屏 OCR 就能认到这颗按钮（蓝底白字，比想象的大），
+    认不到再放大扫两条卡片底部带兜底。
+    「刷新任务」是确认弹窗的标题，必须排掉，否则会点到弹窗标题上。
+    返回 (文字, box) 或 None。
+    """
+    pool = list(items or []) or _all_ocr(context)
+    hit = next(((t, b) for t, b in pool if "刷新" in t and "任务" not in t), None)
+    if hit:
+        print(f"[BattleDaily] 找到刷新按钮「{hit[0]}」@ {hit[1]}")
+        return hit
+    for band in DAILY_BTN_BANDS:
+        for t, b in _ocr_up(context, band):
+            if "刷新" in t and "任务" not in t:
+                print(f"[BattleDaily] 放大后找到刷新按钮「{t}」@ {b}")
+                return t, b
+    return None
 
 
 def _read_daily_cards(context):
@@ -6435,6 +6084,11 @@ def _read_daily_status(context):
     return out
 
 
+def _has_silver40(context):
+    """任务列表里有没有「碎银 40」的奖励——数字太小 OCR 认不出，只能靠双模板比对。"""
+    return 40 in [v for v in _badge_values(context) if v]
+
+
 def _read_money(context):
     """读地图页右上角太平百钱（取最右侧那个纯数字，避免把左边钱袋数当成本币）"""
     items = _ocr_up(context, MONEY_ROI_MAP)
@@ -6481,6 +6135,8 @@ RED_QUIET = 300.0     # 翻完聊天没红包时安静这么久；角标一旦�
 # 2026-10-31 实机教训：进了公会频道后「全部频道/弹幕显示/屏蔽全部」都会消失，
 # 只剩「房间」一个词，在线 OCR 一漏就把开着的服务判成已关 → 面板挡住整场战斗。
 # 补上左侧频道栏的 综合/系统/东汉/公会/模式 和发言条的「发言」——任何频道下都在。
+RED_CHAT_MARKS = ("全部频道", "弹幕显示", "屏蔽全部", "房间", "发送",
+                  "综合", "系统", "东汉", "公会", "模式", "发言")
 # 2026-11-07 08:10 实机：旧判定「整屏出现 系统/公会/模式/房间 任意一个」误报率太高——
 # 战斗画面偶尔就有「系统」这类字 → 判成「面板没收起」→ 去点画面中央 (707,340)
 # 和右上角 (855,129) → 把战斗点乱 → 掉「临时战斗」→ 中止（当夜就是这样停了 47 分钟）。
@@ -7352,14 +7008,23 @@ class ClosePetPanel(CustomAction):
     """伙伴界面残留时的兜底：按安卓返回键退出，直到左上角不再有「伙伴」标题"""
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
+        # 实测伙伴界面不吃安卓返回键（连按返回键纹丝不动），要点右上角金色返回箭头 (1231, 88)
         for i in range(3):
-            context.tasker.controller.post_press_key(4).wait()
+            if _stopping():
+                return True
+            context.tasker.controller.post_click(1231, 88).wait()
             time.sleep(_jitter(1.2))
             title = "".join(t for t, _ in _all_ocr(context, (40, 40, 240, 60)))
             if "伙伴" not in title:
-                print(f"[Pet] 关伙伴界面成功（第 {i + 1} 次返回键）")
+                print(f"[Pet] 关伙伴界面成功（点返回箭头，第 {i + 1} 次）")
                 return True
-        print("[Pet] 连按 3 次返回键仍在伙伴界面，继续往下试")
+            context.tasker.controller.post_press_key(4).wait()
+            time.sleep(_jitter(0.8))
+            title = "".join(t for t, _ in _all_ocr(context, (40, 40, 240, 60)))
+            if "伙伴" not in title:
+                print(f"[Pet] 关伙伴界面成功（第 {i + 1} 次兜底返回键）")
+                return True
+        print("[Pet] 连点 3 次返回箭头仍未离开伙伴界面，继续往下试")
         return True
 
 
@@ -7375,7 +7040,7 @@ class QuizEntry(CustomAction):
         try:
             daily = HandleDailyPurchase()
             daily._recover_to_city(context)
-            if not daily._open(context, DP_ACT_BTN, "今日卦象", "点活动", x_range=(0, 250)):
+            if not daily._open(context, DP_ACT_BTN, "活动", "点活动", x_range=(0, 250)):
                 daily._recover_to_city(context)
                 return True
             time.sleep(_jitter(0.8))
@@ -7403,8 +7068,6 @@ class ShopMoneyGate(CustomRecognition):
         """决定进店：把门面位置留一份，下一跳点击被动画吞掉时好补点"""
         global _last_shop_box, _last_shop_ts
         _last_shop_box, _last_shop_ts = box, time.time()
-        _gate_refuse["key"], _gate_refuse["n"] = None, 0
-        _map_poke("shop")
         return box
 
     def analyze(self, context, argv):
@@ -7425,56 +7088,23 @@ class ShopMoneyGate(CustomRecognition):
             return None
         box, score = hit
 
-        # v3.0.9（2026-12-13 13:00 实机）：地图上的人像节点会被「巴清.png」认成商店
-        # （实测 0.994，脸都是工笔画的），于是门限一直判「有商店、钱不够 → 不选」，
-        # 而人像节点已经被点空了 → 整条流水线在这里原地空转 20 分钟。
-        # 只要命中的框和霍夫圆找到的人像节点重叠，就当武将在处理，不当商店。
-        try:
-            sx, sy = box[0] + box[2] / 2.0, box[1] + box[3] / 2.0
-            for _cx, _cy, _r, _std in _map_event_circles(img):
-                if abs(sx - _cx) <= 45 and abs(sy - _cy) <= 45:
-                    print(f"[ShopGate] {tpl_name} {score} 和人像节点 ({_cx},{_cy}) 重叠 → 当武将事件，不认商店")
-                    return None
-        except Exception:  # noqa: BLE001  圆检测偶尔会抛，门限不能因此失效
-            pass
-
         money = _read_money(context)
         _last_money = money
+        w = _load_weights()
+        w_score = int(w.get(NODE_ICON_WKEY.get(tpl_name, ""), 0))
 
-        if money is None:
-            print(f"[ShopGate] {tpl_name} {score} 太平百钱读不到 → 按可购买进店")
-            return self._enter(box)
-        if money >= need:
-            print(f"[ShopGate] {tpl_name} {score} 太平百钱={money} ≥ {need} → 进店")
-            return self._enter(box)
-
-        # 只有「现在真的点得动」的其它节点才算替代项：map_node_guard 已经判定某模板
-        # 连点没反应而进了冷却，就不能再拿它当「还有别的可走」的借口一直不选商店。
-        def _cooling(name):
-            st = MapNodeGuard._state.get(name) or {}
-            return time.time() < st.get("cool", 0.0)
-
-        others = [n for n in self.OTHER_NODES
-                  if _match(img, n, roi, threshold) and not _cooling(n)]
-        if others:
-            # v3.0.12：门限必须能自限。2026-12-13 13:00 那次，「还有火堆 → 不选商店」
-            # 被连喊 603 次，而那个「火堆」其实早在节点冷却里点不动、人像节点也全被拉黑，
-            # 于是整条列表没有一个能命中 → 流水线原地空转 20 分钟 → 5 次重启用尽后永久停摆。
-            # 同一个位置连着判「不选商店」超过 5 次，说明根本没有别的路，就放行进店（不买）。
-            key = (tpl_name, int(box[0]) // 60, int(box[1]) // 60)
-            if _gate_refuse["key"] == key:
-                _gate_refuse["n"] += 1
+        dec = _pick_special_location(context, img, w, money=money)
+        if dec and dec.get("kind") == "icon" and dec.get("tpl") == tpl_name:
+            box = dec["box"]
+            if money is None:
+                print(f"[ShopGate] {tpl_name} {score} 太平百钱读不到、权重{w_score}在特殊地点池胜出 → 进店")
+            elif money >= need:
+                print(f"[ShopGate] {tpl_name} {score} 太平百钱={money}≥{need}、权重{w_score}在特殊地点池胜出 → 进店")
             else:
-                _gate_refuse["key"], _gate_refuse["n"] = key, 1
-            if _gate_refuse["n"] >= 5:
-                print(f"[ShopGate] {tpl_name} {score} 太平百钱={money} < {need}，但同一位置"
-                      f"已连判 {_gate_refuse['n']} 次「不选商店」= 别的路都走不通 → 放行进店")
-                _gate_refuse["key"], _gate_refuse["n"] = None, 0
-                return self._enter(box)
-            print(f"[ShopGate] {tpl_name} {score} 太平百钱={money} < {need}，还有 {others} → 不选商店")
-            return None
-        print(f"[ShopGate] 太平百钱={money} < {need}，但没有别的节点 → 只能进店（不买）")
-        return self._enter(box)
+                print(f"[ShopGate] 太平百钱={money}<{need}，且无其他特殊地点 → 进店兜底（权重{w_score}，不买）")
+            return self._enter(box)
+        _node_wlog(f"[ShopGate] {tpl_name} 权重={w_score}、百钱={money} 未胜出（让位 {dec.get('label') if dec else '无'}）")
+        return None
 
 
 # ==================== 地图节点防「点了没反应」（2026-12-06 凌晨踩坑） ====================
@@ -7486,9 +7116,232 @@ class ShopMoneyGate(CustomRecognition):
 #   变了（MAD ≥ tol）→ 说明点开了东西，计数器清零，正常返回；
 #   连续 limit 次没变 → 认定为假匹配/不可点，返回 None 让 pipeline 落到 战斗事件 等后继，
 #                      并进入 cooldown 冷却，过一阵再给一次机会（不永久拉黑）。
+def _match_all(img, name, roi, threshold=0.8, max_hits=8):
+    """ROI 内取多个模板候选（NMS 去重），按分数从高到低返回 [(box, score), ...]。"""
+    tpl = _tpl(name)
+    if tpl is None or img is None:
+        return []
+    x, y, w, h = [int(v) for v in roi]
+    x, y = max(0, x), max(0, y)
+    sub = img[y:y + h, x:x + w]
+    th, tw = tpl.shape[:2]
+    if sub.size == 0 or sub.shape[0] < th or sub.shape[1] < tw:
+        return []
+    res = cv2.matchTemplate(sub, tpl, cv2.TM_CCOEFF_NORMED).copy()
+    out = []
+    span_x, span_y = max(10, tw // 2), max(10, th // 2)
+    for _ in range(max_hits):
+        _, mx, _, ml = cv2.minMaxLoc(res)
+        if mx < threshold:
+            break
+        out.append(((x + ml[0], y + ml[1], tw, th), round(float(mx), 3)))
+        x0, y0 = max(0, ml[0] - span_x), max(0, ml[1] - span_y)
+        x1 = min(res.shape[1], ml[0] + span_x + 1)
+        y1 = min(res.shape[0], ml[1] + span_y + 1)
+        res[y0:y1, x0:x1] = -1.0
+    return out
+
+
+# ==================== 地图节点选择权重（2026-12-26 用户口径） ====================
+# 除「朏朏」和「默认战斗」保持原逻辑不参与外，其余 10 项由权重面板/预设决定先后与去留。
+# 分值 ≥0 为愿意去（分高先踩）；负分=不想去（图标不主动踩，人像点开后能跳就点「再想一想」）；
+# 全图都因负分避让没得选时，按权重分从高到低（负得最少的优先）兜底选一个，防卡死。
+NODE_ICON_ROI = {
+    "十常侍.png": (407, 209, 374, 336),
+    "火堆.png": (407, 209, 374, 336),
+    "福袋.png": (407, 209, 374, 336),
+    "巴清.png": (398, 201, 390, 351),
+    "吕不韦.png": (398, 201, 390, 351),
+}
+NODE_ICON_WKEY = {
+    "十常侍.png": "node_ten",
+    "巴清.png": "node_baqing",
+    "吕不韦.png": "node_lvbuwei",
+    "火堆.png": "node_fire",
+    "福袋.png": "node_bag",
+}
+NODE_ICON_ORDER = ("十常侍.png", "巴清.png", "吕不韦.png", "火堆.png", "福袋.png")
+
+# (权重键, 中文标签, 弹窗金色标题匹配别名)
+NODE_EVENT_CATS = (
+    ("node_zuoci", "左慈/疯疯老道", ("左慈", "疯疯老道")),
+    ("node_zhanxing", "占星术士/诸葛亮", ("占星术士", "诸葛亮", "卧龙出山", "卧龙")),
+    ("node_mozi", "墨家巨子/墨子", ("墨家巨子", "墨子")),
+    ("node_xiannv", "神秘修仙女", ("神秘修仙女", "神秘仙女", "神秘修", "修仙女")),
+    ("node_gouka", "小狗挡道/狗卡", ("狗卡", "小狗挡道", "卡卡转盘", "卡卡")),
+)
+
+
+_node_wlog_at = {}
+
+
+def _node_wlog(msg, gap=30.0):
+    """同一内容节流打印，避免地图轮询刷相同日志触发值守的「重复日志重启」规则。"""
+    now = time.time()
+    if now - _node_wlog_at.get(msg, 0.0) >= gap:
+        _node_wlog_at[msg] = now
+        print(msg)
+
+
+def _event_node_cat(title):
+    """把弹窗标题归到 5 类人事件权重之一；不属于这 5 类返回 (None, None)。"""
+    if not title:
+        return None, None
+    for key, label, aliases in NODE_EVENT_CATS:
+        if any(k in title for k in aliases):
+            return key, label
+    return None, None
+
+
+def _box_cool_remaining(tpl_name, box, now):
+    nodes = (MapNodeGuard._state.get(tpl_name) or {}).get("nodes") or {}
+    bx, by = box[0] + box[2] / 2.0, box[1] + box[3] / 2.0
+    until = 0.0
+    for k, nd in nodes.items():
+        if abs(k[0] - bx) < 24 and abs(k[1] - by) < 24:
+            until = max(until, float(nd.get("cool", 0.0)))
+    return max(0.0, until - now)
+
+
+_special_pick_cache = {"ts": 0.0, "dec": None}
+
+
+def _pick_special_location(context, img, w, money=None, circles=None, use_cache=True):
+    """地图「特殊地点」统一候选池：图标节点和人像节点不区分身份，全部放进同一个池子按权重比分。
+
+    候选来源：
+      - 图标：5 类权重图标在 ROI 内所有「未单点冷却」的匹配坐标，分值为各自 node_* 权重；
+        商店（巴清/吕不韦）保留太平百钱 >= 60 门限（钱不够且池里还有别的非商店特殊地点时不进）。
+      - 人像圆：未拉黑、非已通关印章的圆候选（朏朏满 3 次仍排除朏朏自己的圆）。
+        因点开前看不出具体是哪位，先用「5 类人事件里最高的 node_* 权重」作为这批圆在池中的分值；
+        点开后读到标题，再按该类的真实权重决定参与（>=0）还是点「再想一想」跳过（<0）。
+    排序规则：分数从高到低；同分按地图坐标从上到下、从左到右。
+      完全不给「图标」或「人像」任何固定优先权，也不按 NODE_ICON_ORDER 写死图标内部先后。
+    全负兜底：正分池为空时，把负分图标（非冷却）和负分人像圆（未拉黑）放一起按分从高到低兜底；
+      若连可选圆都点完了，交给 map_event 里的 _map_event_seen 历史记录兜底强开，保证不卡死。
+    """
+    now = time.time()
+    if use_cache and now - _special_pick_cache["ts"] < 0.25 and _special_pick_cache["dec"] is not None:
+        return _special_pick_cache["dec"]
+    _special_pick_cache["ts"] = now
+
+    def _mk(kind, tpl, box, sc, label):
+        return {"kind": kind, "tpl": tpl, "box": box, "score": int(sc),
+                "cx": box[0] + box[2] / 2.0, "cy": box[1] + box[3] / 2.0, "label": label}
+
+    base_cands = []
+    poor_shop_cands = []
+    has_shop_box = any(_match(img, s_tpl, NODE_ICON_ROI[s_tpl], 0.8) for s_tpl in ("巴清.png", "吕不韦.png"))
+    if has_shop_box and money is None:
+        try:
+            money = _read_money(context)
+        except Exception:  # noqa: BLE001
+            money = None
+
+    for tpl_name in NODE_ICON_ORDER:
+        roi = NODE_ICON_ROI[tpl_name]
+        sc = int(w.get(NODE_ICON_WKEY[tpl_name], 0))
+        for box, _m_sc in _match_all(img, tpl_name, roi, 0.8):
+            if _box_cool_remaining(tpl_name, box, now) > 0:
+                continue
+            item = _mk("icon", tpl_name, box, sc, f"{tpl_name}({sc}分)")
+            if tpl_name in ("巴清.png", "吕不韦.png") and not (money is None or money >= 60):
+                poor_shop_cands.append(item)
+            else:
+                base_cands.append(item)
+
+    # 朏朏作为独立候选进池（按初次/之后取不同权重）；它自己的圆不再混进普通人像圆
+    try:
+        fh = _match(img, "朏朏.png", _FEIFEI_NODE_ROI, _FEIFEI_NODE_THRESHOLD)
+    except Exception:  # noqa: BLE001
+        fh = None
+    if fh:
+        fei_is_first, fei_sc = _feifei_current_weight(w)
+        fbox = tuple(fh[0])
+        base_cands.append(_mk("feifei", "朏朏.png", fbox, fei_sc,
+                              f"朏朏({'初次' if fei_is_first else '之后'},{fei_sc}分)"))
+        fx, fy = fbox[0] + fbox[2] / 2.0, fbox[1] + fbox[3] / 2.0
+    else:
+        fx = fy = None
+
+    if circles is None:
+        try:
+            circles = _map_event_circles(img) or []
+        except Exception:  # noqa: BLE001
+            circles = []
+        circles = [c for c in circles if not _node_banned(c[0], c[1])]
+    if fx is not None:
+        circles = [c for c in circles if not (abs(c[0] - fx) <= 55 and abs(c[1] - fy) <= 55)]
+
+    max_ev = max(int(w.get(k, 0)) for k, _l, _kw in NODE_EVENT_CATS)
+    for c in circles:
+        cx, cy, r = c[0], c[1], c[2]
+        base_cands.append(_mk("portrait", None, (int(cx - r), int(cy - r), int(2 * r), int(2 * r)),
+                              max_ev, f"人像圆(最高人像权重{max_ev}分)"))
+
+    # 正分池：图标与人像同权竞争，只按分数高低与地图位置排
+    pos = [c for c in base_cands if c["score"] >= 0]
+    if pos:
+        pos.sort(key=lambda c: (-c["score"], c["cy"], c["cx"]))
+        dec = pos[0]
+        _special_pick_cache["dec"] = dec
+        return dec
+
+    # 连正分的「别的特殊地点」都没有时，太平百钱不够的商店若分 >=0 可兜底进店
+    poor_pos = [c for c in poor_shop_cands if c["score"] >= 0]
+    if poor_pos:
+        poor_pos.sort(key=lambda c: (-c["score"], c["cy"], c["cx"]))
+        dec = poor_pos[0]
+        _special_pick_cache["dec"] = dec
+        return dec
+
+    # 全负兜底池：图标与人像同样不区分，谁的负分最浅（最接近 0）选谁
+    neg = [c for c in base_cands if c["score"] < 0]
+    if not base_cands:
+        neg.extend(poor_shop_cands)
+    if neg:
+        neg.sort(key=lambda c: (-c["score"], c["cy"], c["cx"]))
+        dec = neg[0]
+        _special_pick_cache["dec"] = dec
+        return dec
+
+    _special_pick_cache["dec"] = None
+    return None
+
+
+def _gray_small(img, box, size=(64, 64)):
+    x, y, w, h = [int(v) for v in box]
+    crop = img[max(0, y):y + h, max(0, x):x + w]
+    if crop.size == 0:
+        return None
+    return cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), size,
+                      interpolation=cv2.INTER_AREA).astype(np.float32)
+
+
 @AgentServer.custom_recognition("map_node_guard")
 class MapNodeGuard(CustomRecognition):
-    _state = {}  # {template: {"prev": 缩略图, "hits": 0, "cool": 截止时间}}
+    """地图图标节点防呆（福袋 / 火堆 / 十常侍共用）。
+
+    2026-12-26 修复福袋误伤：
+    旧版只拿最高分一个坐标点，且冷却记在模板名上——一个不可达/已领的福袋点 3 次没变化，
+    就把全图所有福袋拉黑 30 分钟，冷却后回来还点同一个，日志反复「遇到福袋→点完没变化」。
+    现在：
+      1) ROI 内取多个候选坐标，优先挑「失败次数少、分数高」且未冷却的点，自动轮换不同布袋；
+      2) 失败计数和冷却都按单个坐标记录（同坐标距离 <24px 视为同一点），不再整模板一锅端；
+      3) 画面变化同时看 地图ROI缩略图 / 全屏缩略图(含顶部货币栏) / 点击点附近局部块 三个信号，
+         原地发奖励或货币跳变也算有效点击；一旦有变化立即清空全部 hits 和冷却（换图/移动后重新判断）；
+      4) 单坐标冷却封顶 10 分钟（参数 1800s 不再让某点锁死半小时），全部候选冷却时让位后续节点；
+      5) 与所有人像圆放进同一个「特殊地点池」纯按权重分竞争，图标/人像不区分先后身份。
+    """
+    _state = {}  # {tpl_name: {"prev_roi","prev_full","patch_box","prev_patch","last_key","nodes":{key:...}}}
+
+    @staticmethod
+    def _node_key(nodes, box):
+        cx, cy = box[0] + box[2] // 2, box[1] + box[3] // 2
+        for key in nodes:
+            if abs(key[0] - cx) < 24 and abs(key[1] - cy) < 24:
+                return key
+        return (cx, cy)
 
     def analyze(self, context, argv):
         param = _param_dict(argv)
@@ -7496,163 +7349,98 @@ class MapNodeGuard(CustomRecognition):
         roi = param.get("roi") or [407, 209, 374, 336]
         threshold = float(param.get("threshold") or 0.8)
         limit = int(param.get("limit") or 3)
-        cooldown = float(param.get("cooldown") or 1800)
+        cooldown = min(float(param.get("cooldown") or 1800), 600.0)  # 单坐标冷却封顶 10 分钟
         tol = float(param.get("tol") or 1.5)
 
         img = _canvas(getattr(argv, "image", None))
         if img is None:
             return None
 
-        # 顺手在地图主页缓存「当前体力 / 背包 N/M」（内置 2 秒节流，用当前帧不额外截屏），
-        # 供福袋弹窗盖住主页时世子之争 / 战前痛饮 判断血量与背包满未满。
-        _sample_map_vitals(context, img)
-        _sample_map_floor(context, img)     # 主页循环顺手缓存「当前挑战：N层」供弹窗遮挡时判层数
-        _sample_hero_attrs(context, img)     # 屏幕上出现「武将信息」属性面板时记录速度等 8 项属性
-
-        # 28 个福袋事件选项页全采齐之前，提高福袋节点权重：假匹配冷却从 30 分钟缩到 5 分钟，
-        # 采集齐了自动恢复原冷却；阈值/limit 不动，避免历史「装饰假匹配卡 5 小时」复发。
-        boost_note = ""
-        if tpl_name == "福袋.png":
-            _got, _all, _complete = _fubai_capture_progress()
-            if not _complete:
-                cooldown = min(cooldown, 300.0)
-                boost_note = f"（采集未齐 {_got}/{_all}，冷却缩短至 {cooldown / 60:.0f} 分钟）"
-
         now = time.time()
-        st = self._state.setdefault(tpl_name, {"prev": None, "hits": 0, "cool": 0.0})
-        if now < st.get("cool", 0.0):
+        st = self._state.setdefault(tpl_name, {
+            "prev_roi": None, "prev_full": None,
+            "patch_box": None, "prev_patch": None,
+            "last_key": None, "nodes": {}, "all_cool_log": 0.0,
+        })
+        nodes = st["nodes"]
+        cur_roi = _gray_small(img, roi)
+        cur_full = _gray_small(img, (0, 0, img.shape[1], img.shape[0]), (160, 90))
+
+        # 1) 结算上一次返回点击的结果：须达到「明显变化」才认作点开了，防小火苗/微动画噪声误判
+        if st.get("prev_roi") is not None:
+            big_change = False
+            if cur_roi is not None and cur_roi.shape == st["prev_roi"].shape and \
+                    float(np.abs(cur_roi - st["prev_roi"]).mean()) >= max(tol, 2.0):
+                big_change = True
+            if not big_change and cur_full is not None and st.get("prev_full") is not None and \
+                    cur_full.shape == st["prev_full"].shape and \
+                    float(np.abs(cur_full - st["prev_full"]).mean()) >= 1.8:
+                big_change = True
+            if not big_change and st.get("patch_box") is not None and st.get("prev_patch") is not None:
+                cp = _gray_small(img, st["patch_box"], (32, 32))
+                if cp is not None and cp.shape == st["prev_patch"].shape and \
+                        float(np.abs(cp - st["prev_patch"]).mean()) >= 3.5:
+                    big_change = True
+            st["prev_roi"] = None
+            _special_pick_cache["ts"] = 0.0  # 冷却/命中状态更新，强制下一轮重算特殊地点池
+            if big_change:
+                # 地图推进/换图/弹出过面板：旧站位下的不可达结论作废，全部重新来过
+                nodes.clear()
+            else:
+                lkey = st.get("last_key")
+                if lkey in nodes:
+                    nd = nodes[lkey]
+                    nd["hits"] = int(nd.get("hits", 0)) + 1
+                    if nd["hits"] >= limit:
+                        nd["cool"] = now + cooldown
+                        nd["hits"] = 0
+                        print(f"[Map] ⚠「{tpl_name}」@{lkey} 累计 {limit} 次无反应 → "
+                              f"仅冷却该坐标 {cooldown / 60:.0f} 分钟，改试其他同图标候选")
+                    else:
+                        # 立即短冷却该点 45 秒，让本轮优先轮换其他候选
+                        nd["cool"] = now + 45.0
+                        print(f"[Map] 「{tpl_name}」@{lkey} 点完无明显变化 → 该点休息 45s 换其他候选"
+                              f"（累计第 {nd['hits']}/{limit} 次）")
+
+        # 2) 收集当前候选，排除冷却中的，优先 hits 小、分数高
+        cands = _match_all(img, tpl_name, roi, threshold)
+        if not cands:
+            st["last_key"] = None
+            return None
+        alive = []
+        for box, score in cands:
+            key = self._node_key(nodes, box)
+            nd = nodes.setdefault(key, {"hits": 0, "cool": 0.0})
+            if now >= float(nd.get("cool", 0.0)):
+                alive.append((box, score, key))
+        if not alive:
+            if now - float(st.get("all_cool_log", 0.0)) > 200:
+                st["all_cool_log"] = now
+                soon = min(float(nodes[k].get("cool", now)) for k in nodes) - now
+                print(f"[Map] 「{tpl_name}」{len(cands)} 个候选均在单点冷却中"
+                      f"（最早 {max(1, int(soon))}s 后恢复），本轮让位后续节点")
+            st["last_key"] = None
             return None
 
-        hit = _match(img, tpl_name, roi, threshold)
-        if not hit:
-            st["prev"], st["hits"] = None, 0
-            return None
-        box, score = hit
+        # 统一特殊地点池裁决：与所有人像圆、其他图标放在同一池比权重（让位时 prev_roi 保持 None 不误计失败）
+        w = _load_weights()
+        if tpl_name in NODE_ICON_WKEY:
+            dec = _pick_special_location(context, img, w)
+            if not dec or dec.get("kind") != "icon" or dec.get("tpl") != tpl_name:
+                st["last_key"] = None
+                _node_wlog(f"[Map] 「{tpl_name}」本轮让位特殊地点池赢家：{dec.get('label') if dec else '无'}", 30)
+                return None
 
-        x, y, w, h = [int(v) for v in roi]
-        crop = img[max(0, y):y + h, max(0, x):x + w]
-        if crop.size == 0:
-            return None
-        small = cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), (64, 64),
-                           interpolation=cv2.INTER_AREA).astype(np.float32)
-
-        prev = st.get("prev")
-        changed = prev is None or prev.shape != small.shape or \
-            float(np.abs(small - prev).mean()) >= tol
-        if changed:
-            # 画面变了 = 上一次点击是有效的（或者刚换图），重新计数
-            st["prev"], st["hits"] = small, 0
-            _map_poke()             # 放行一次节点 = 地图上有实质动作
-            return box
-
-        st["hits"] = int(st.get("hits", 0)) + 1
-        if st["hits"] >= limit:
-            st["cool"] = now + cooldown
-            st["hits"] = 0
-            st["prev"] = None
-            print(f"[Map] ⚠「{tpl_name}」连点 {limit} 次画面没反应 → 跳过它"
-                  f"（{cooldown / 60:.0f} 分钟内不再试）{boost_note}")
-            return None
-        print(f"[Map] 「{tpl_name}」点完没变化（第 {st['hits']}/{limit} 次，{score}）")
+        alive.sort(key=lambda item: (int(nodes[item[2]].get("hits", 0)), -item[1]))
+        box, score, key = alive[0]
+        cx, cy = box[0] + box[2] // 2, box[1] + box[3] // 2
+        patch_box = (max(0, cx - 32), max(0, cy - 32), 64, 64)
+        st["prev_roi"] = cur_roi
+        st["prev_full"] = cur_full
+        st["patch_box"] = patch_box
+        st["prev_patch"] = _gray_small(img, patch_box, (32, 32))
+        st["last_key"] = key
         return box
-
-
-def _entry_sleep(sec: float) -> bool:
-    """分段睡眠（可被停止标志打断）；正常睡满返回 True，被停止打断返回 False。"""
-    end = time.time() + max(0.0, float(sec))
-    while True:
-        if _stopping():
-            return False
-        rem = end - time.time()
-        if rem <= 0:
-            return True
-        time.sleep(min(0.1, rem))
-
-
-def _map_entry_panel_open(context, kind: str) -> bool:
-    """双击进入动作里检查火堆/福袋面板是否已弹出（口径与 fire_panel / fubai_event 识别一致）。"""
-    try:
-        if kind == "fire":
-            return len(_fire_rows(context)) >= 2
-        # 福袋：复用 FubaiEvent 识别（_page_ocr 短缓存保证 28 个事件只做 1 次 OCR）
-        raw = _grab(context)
-        if raw is None:
-            return False
-        canvas = _canvas(raw)
-        _page_ocr_cache.update({"ts": 0.0, "data": None})
-
-        class _Arg:
-            image = canvas
-            custom_recognition_param = {}
-
-        arg = _Arg()
-        probe = FubaiEvent()
-        for ev in FUBAI_EVENTS:
-            arg.custom_recognition_param = {"event": ev}
-            if probe.analyze(context, arg) is not None:
-                return True
-    except Exception as e:
-        print(f"[MapEntry] 面板已开检测异常(按未开继续): {type(e).__name__}: {e}")
-    return False
-
-
-@AgentServer.custom_action("map_icon_entry_click")
-class MapIconEntryClick(CustomAction):
-    """火堆/福袋地图图标「间隔 1 秒双击进入」动作（2026-12-25 用户口径）：
-
-    日志实证点 1 次图标就开的案例极少（多数成功进入实际点了 2~3 下图标，第一下常被吞）。
-    流程：点第 1 下 → 约 1 秒后检查面板是否已开（已开则不点第 2 下，避免误点面板内部）
-          → 未开补点第 2 下 → 交回 pipeline next 轮询；仍不开由节点 timeout + on_error 约 2~5 秒回地图重点。
-    """
-
-    def run(self, context, argv):
-        param = _param_dict(argv)
-        node_name = str(getattr(argv, "node_name", "") or "")
-        kind = str(param.get("kind") or ("fire" if "火堆" in node_name else "fubai"))
-        label = "火堆" if kind == "fire" else "福袋"
-        tpl_name = f"{label}.png"
-
-        cx, cy = 0, 0
-        box = getattr(argv, "box", None)
-        try:
-            if box is not None and hasattr(box, "x"):
-                bx, by, bw, bh = int(box.x), int(box.y), int(box.w), int(box.h)
-            elif box is not None:
-                bx, by, bw, bh = [int(v) for v in list(box)[:4]]
-            else:
-                raise ValueError("box is None")
-            cx, cy = bx + bw // 2, by + bh // 2
-        except Exception:
-            img0 = _grab(context)
-            hit = _match(_canvas(img0), tpl_name, (407, 209, 374, 336), 0.8) if img0 is not None else None
-            if hit:
-                bx, by, bw, bh = hit[0]
-                cx, cy = bx + bw // 2, by + bh // 2
-            else:
-                print(f"[MapEntry] {label} 未拿到识别框且模板兜底未中，本次不盲点")
-                return True
-
-        t0 = time.time()
-        x1, y1 = _jitter_pt((cx, cy))
-        context.tasker.controller.post_click(x1, y1).wait()
-        print(f"[MapEntry] {label} 第 1 次点击图标 ({x1},{y1})")
-
-        # 睡到约 0.65s 做面板检查（检查含 OCR 约 0.3s，出结果时距第 1 下正好约 1 秒）
-        if not _entry_sleep(0.65):
-            return True
-        if _map_entry_panel_open(context, kind):
-            print(f"[MapEntry] {label} 第 1 次点击已打开面板 ✓ 免点第 2 下")
-            return True
-
-        # 补足与第 1 下的间隔 >= 1.0 秒（若 OCR 检查本身已超 1 秒则立即点）
-        rem = 1.0 - (time.time() - t0)
-        if rem > 0 and not _entry_sleep(rem):
-            return True
-        x2, y2 = _jitter_pt((cx, cy))
-        context.tasker.controller.post_click(x2, y2).wait()
-        dt = time.time() - t0
-        print(f"[MapEntry] {label} 面板未开，间隔 {dt:.2f}s 补点第 2 次 ({x2},{y2})；若仍未进交由地图超时重试")
-        return True
 
 
 # ==================== 千骑凌雪：128 武将 × 第 128 层（v2.8.0） ====================
@@ -7840,12 +7628,46 @@ _pick_panel_state = [False]
 # 它置位 → 下次进选将必是新局；同局内选将重试不会重复置位。
 _round_new = [True]        # 进程启动后第一局也算新局
 _pick_last = [0.0]         # 上次真正点中武将的时刻（超时兜底用）
+_PICK_KNOWN_CACHE = {"names": None}
+
+
+def _pick_known_heroes():
+    """已知真实武将名集合（胜率表 + 品阶表 + 战斗名册）。
+
+    用来禁止把「另一个确实存在的武将」当做目标名的 OCR 近似错字：
+    例如目标是吕布、候选是吕雉——二者都是真名，绝不能因为同姓就模糊选中吕雉。
+    """
+    if _PICK_KNOWN_CACHE["names"] is not None:
+        return _PICK_KNOWN_CACHE["names"]
+    names = set()
+    resource_dir = os.path.normpath(os.path.join(CONFIG_DIR, "..", "resource"))
+    try:
+        with open(os.path.join(resource_dir, "winrate.json"), "r", encoding="utf-8") as fp:
+            names.update((json.load(fp).get("heroes") or {}).keys())
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        with open(os.path.join(resource_dir, "grades.json"), "r", encoding="utf-8") as fp:
+            for group in json.load(fp).get("grades") or []:
+                names.update(group.get("heroes") or [])
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        names.update(_battle_roster())
+    except Exception:  # noqa: BLE001
+        pass
+    names = {str(n).strip() for n in names if isinstance(n, str) and n.strip()}
+    _PICK_KNOWN_CACHE["names"] = names
+    return names
 
 
 @AgentServer.custom_recognition("pick_hero")
 class PickHero(CustomRecognition):
     ROW = (0, 495, 1280, 225)          # 武将名册区域（含名字）
-    MIN_RATIO = 0.5
+    # 2026-12-25 16:45 另一台机器反馈选吕布却选了吕雉：旧阈值0.5 + 同姓奖励0.15
+    # 让「吕布 vs 吕雉」拿到0.65直接通过，于是第一页有吕雉、吕布在后面的页时误选。
+    # 现在：真名不同的候选直接排除；2字名只接受精确命中；3/4字未知错字需更高相似度。
+    MIN_RATIO = 0.85
     TITLE_ROI = (500, 392, 320, 76)    # 面板标题「武将选择」：判断选将面板开没开
     CARD_PT = (1109, 397)              # 地图页右侧「选择 / 开始挑战」卡片 → 点开选将面板
     # 名册是「一屏一页」的分页列表（一页约 2 行、30 人），不是自由滚动。
@@ -7862,16 +7684,6 @@ class PickHero(CustomRecognition):
     def _panel_open(self, context):
         return any("武将选择" in t or "选择武将" in t
                    for t, _b in _all_ocr(context, self.TITLE_ROI))
-
-    def _open_panel(self, context):
-        """没开选将面板就点右侧那张卡片（第一次点击偶尔被新手引导吃掉，所以点两次）。"""
-        for i in range(2):
-            if self._panel_open(context):
-                return True
-            print(f"[PickHero] 选将面板没开，点右侧卡片 {self.CARD_PT}")
-            context.tasker.controller.post_click(*_jitter_pt(self.CARD_PT)).wait()
-            time.sleep(_jitter(1.6))
-        return self._panel_open(context)
 
     def _scan(self, context):
         """截当前这一屏，把名册那一带放大后 OCR，返回 [(名字, canvas_box)]。"""
@@ -7913,9 +7725,15 @@ class PickHero(CustomRecognition):
     def _best(self, cands, want):
         """在候选里挑最像 want 的那个，返回 (ratio, 文本, box) 或 None。"""
         best = None
+        known = _pick_known_heroes() if want else set()
         for t, box in cands:
+            if want and t != want and t in known:
+                # 候选本身是另一个合法武将：这是选错人，不是 OCR 错字，不参与模糊匹配。
+                continue
             ratio = difflib.SequenceMatcher(None, want, t).ratio() if want else 1.0
-            if want and (want[0] in t or t[0] in want):
+            if want and t == want:
+                ratio = 1.15
+            elif want and len(want) >= 3 and (want[0] in t or t[0] in want):
                 ratio += 0.15
             if best is None or ratio > best[0]:
                 best = (ratio, t, box)
@@ -7987,6 +7805,11 @@ class PickHero(CustomRecognition):
                     _pick_ok["n"] += 1
                     _pick_ok["t"] = now
                     return box
+                elif best:
+                    ratio, text, _box = best
+                    if text != want:
+                        print(f"[PickHero] 第{page + 1}页最像「{text}」({ratio:.2f})，"
+                              f"低于阈值 {self.MIN_RATIO:.2f} 或不是真名误读；不拿它代替「{want}」，继续找")
             if not adb or page + 1 >= self.MAX_PAGES:
                 break
             _adb_swipe(adb, serial, *self.SCROLL_FROM, *self.SCROLL_TO, self.SCROLL_MS)
@@ -8056,9 +7879,12 @@ class PickHero(CustomRecognition):
                 achieve = False
         was_open = _pick_panel_state[0]
         panel_now = self._panel_open(context)   # 进来这一刻面板是否已经开着
-        if not self._open_panel(context):
+        if not panel_now:
+            # 识别阶段只读：面板没开直接判「不命中」，绝不点屏幕。
+            # 2026-12-26 05:15 复盘：pick_hero 挂在「千里总入口 / 启动过渡等待」的 next 里，
+            # Maa 每轮都按顺序调它；旧代码在这里 _open_panel → 连点右侧 (1109,397) 两次、
+            # 每次再睡 1.6s，结果结算页/战斗页被误点、一轮被拖成 8 秒空转 → 频繁「流程未走通」。
             _pick_panel_state[0] = False
-            print("[PickHero] 选将面板没打开，这次先不选")
             return None
         _pick_panel_state[0] = True
         if not was_open:
@@ -8184,6 +8010,9 @@ class PickHero(CustomRecognition):
             cands = self._scan(context)
             best = self._best(cands, want) if cands else None
             if not best or best[0] < self.MIN_RATIO:
+                if best:
+                    print(f"[PickHero] 搜索候选「{best[1]}」({best[0]:.2f}) 不够匹配「{want}」"
+                          f"（阈值 {self.MIN_RATIO:.2f}）→ 不选它，清空搜索走翻页")
                 # 搜索条件留着会把名册过滤成只剩这些结果，翻页兜底前必须清空
                 self._tap_pt(context, self.SEARCH_BOX)
                 time.sleep(0.7)
@@ -8220,12 +8049,61 @@ class PickHero(CustomRecognition):
         time.sleep(0.6)
 
 
+FLOOR_STATE_FILE = os.path.join(os.path.dirname(CONFIG_DIR), "tools", "tmp", "floor_state.json")
+_floor_map_read = {"t": 0.0}
+
+
+def _record_floor_state(floor):
+    """把最近读到的层数写到 tools/tmp/floor_state.json（最近/本轮最高），供半小时截图汇报。"""
+    if not floor:
+        return
+    try:
+        st = {}
+        try:
+            with open(FLOOR_STATE_FILE, encoding="utf-8") as f:
+                st = json.load(f)
+                if not isinstance(st, dict):
+                    st = {}
+        except Exception:
+            st = {}
+        old = st.get("floor")
+        peak = int(st.get("peak") or 0)
+        if old is not None and floor != old:
+            # 2026-12-25 01:17 复盘：换层后地图整体构图几乎一样，
+            # _me_sync_map 的缩略指纹差 <=18 判不出「换图」→ 上一层的拉黑记录残留，
+            # 新层三个节点同坐标全被当成已拉黑 → 直接强制开打黑名单武将，没机会换节点。
+            # 层数变化是最可靠的换图信号，这里一并清零。
+            try:
+                _reset_node_records(f"层数变化 {old}→{floor}层")
+            except Exception:
+                pass
+        if old is not None and floor < old:
+            peak = floor                   # 层数回跳（新一轮）就重算本轮最高
+        if floor == old and st.get("updated"):
+            return
+        st.update({
+            "floor": floor,
+            "peak": max(peak, floor),
+            "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+        })
+        os.makedirs(os.path.dirname(FLOOR_STATE_FILE), exist_ok=True)
+        tmp = FLOOR_STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, FLOOR_STATE_FILE)
+        print(f"[Floor] 读到当前挑战：{floor}层（本轮最高 {st.get('peak')} 层）")
+    except Exception as e:
+        print(f"[Floor] 写层数状态失败：{e}")
+
+
 @AgentServer.custom_recognition("report_floor")
 class ReportFloor(CustomRecognition):
-    """只做副作用：把当前层数写进成就进度文件，永远返回「未命中」不打断流程。
+    """只做副作用：记录当前层数，永远返回「未命中」不打断流程。
 
     挂在「战斗内接续」的 next 首位，战斗/地图每绕一圈都会经过这里；
-    内部按 20 秒节流，不会真的每步都截屏。
+    内部按节流，不会真的每步都截屏。
+    - 层数写 tools/tmp/floor_state.json（最近/本轮最高/时间），供半小时截图汇报；
+    - 成就模式下再把层数写进进度文件（_achieve_report）。
     """
 
     THROTTLE = 2.0
@@ -8235,16 +8113,135 @@ class ReportFloor(CustomRecognition):
         if now - _floor_report["t"] < self.THROTTLE and _floor_report["floor"] is not None:
             return None
         st = _achieve_load()
-        if not st.get("current"):
-            return None                 # 不在成就模式
-        floor = _read_floor(context)
+        # 复用 MAA 交给本次识别的同一帧，省掉一次只为读层数的额外截屏。
+        floor = _read_floor(context, image=getattr(argv, "image", None))
         if floor is None:
-            if now - _floor_report["t"] > 60:
+            if now - _floor_report["t"] > 10:
                 _floor_report["t"] = now
+            if FLOOR_NOISE_LOG and st.get("current") and now - _floor_report.get("warn_t", 0) > 60:
+                _floor_report["warn_t"] = now
                 print("[Achieve] 层数没读到（当前界面没有「当前挑战：N层」）")
             return None
-        _achieve_report(floor)
+        _floor_report["t"] = now
+        _floor_report["floor"] = floor
+        _record_floor_state(floor)
+        if st.get("current"):
+            _achieve_report(floor)
         return None
+
+
+def _invitation_controls(image):
+    """1280×720 画布，标题、邀请文案、忽略按钮必须同时匹配。
+
+    2026-12-25 用户口径：碰到邀请界面**直接点忽略**，不再去勾「本次登录不再
+    接受游戏邀请」。勾选框只用于日志说明。返回 (忽略按钮中心点, 是否已勾选)。
+    """
+    img = _canvas(image)
+    title = _match(img, "invite_title.png", (500, 160, 280, 146), .78)
+    if not title:
+        return None
+    x, y, _, _ = title[0]
+    label = _match(img, "invite_label.png", (x+63, y+168, 229, 58), .72)
+    button = _match(img, "invite_ignore.png", (x+85, y+214, 148, 68), .78)
+    if not label or not button:
+        return None
+    lx, ly, _, _ = label[0]
+    bx, by, bw, bh = button[0]
+    checked = _match(img, "invite_checked.png", (lx-38, ly-11, 46, 43), .78)
+    return (bx + bw//2, by + bh//2), bool(checked)
+
+
+def _jinlan_close(image):
+    """金兰奖励会遮住地图，单凭「点击空白」也可能是战斗结算。"""
+    img = _canvas(image)
+    if not _match(img, "jinlan_item.png", (568, 292, 144, 148), .80):
+        return None
+    if not _match(img, "jinlan_title.png", (500, 155, 280, 112), .72):
+        return None
+    close = _match(img, "jinlan_close.png", (510, 490, 260, 78), .74)
+    if close:
+        x, y, w, h = close[0]
+        return x + w//2, y + h//2
+
+
+@AgentServer.custom_recognition("endless_popup")
+class EndlessPopup(CustomRecognition):
+    """只识别、不点击。
+
+    2026-12-24 事故：以前在 analyze 回调里直接 post_click / post_screencap，
+    触发 Maa 底层 access violation reading 0xFFFFFFFFFFFFFFFF，识别器回调抛异常后
+    返回结构未正确写入，导致 guard 节点被误判命中并反复 JumpBack，任务卡死后中止。
+    点击全部挪到 handle_endless_popup 动作里执行。
+    """
+
+    def analyze(self, context, argv):
+        if _stopping():
+            return None
+        img = _canvas(argv.image)
+        if img is None:
+            return None
+        if _jinlan_close(img):
+            return (0, 0, 1, 1)
+        if _invitation_controls(img):
+            return (0, 0, 1, 1)
+        return None
+
+
+def _safe_canvas_click(context, x, y, log_tag="[Invite]"):
+    """点击 1280×720 画布坐标：先走 Maa controller，失败（经典
+    'access violation' OSError）就退回 ADB input tap，保证这一下一定点得下去。"""
+    if _stopping():
+        return False
+    try:
+        context.tasker.controller.post_click(*_jitter_pt((x, y))).wait()
+        return True
+    except Exception as e:  # noqa: BLE001
+        print(f"{log_tag} controller 点击失败：{e} → 改用 adb tap 兜底")
+    try:
+        adb, serial = _adb_cached()
+        if adb:
+            w, h = _adb_dev_size(adb, serial)
+            dx, dy = int(x * w / 1280), int(y * h / 720)
+            return _adb_shell(adb, serial, f"input tap {dx} {dy}")
+    except Exception as e:  # noqa: BLE001
+        print(f"{log_tag} adb 点击兜底也失败：{e}")
+    return False
+
+
+@AgentServer.custom_action("handle_endless_popup")
+class HandleEndlessPopup(CustomAction):
+    def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
+        try:
+            if _stopping():
+                return True
+            if _jinlan_close(_me_snap(context)):
+                point = _jinlan_close(_grab(context))
+                if point and not _stopping():
+                    _safe_canvas_click(context, *point, "[Jinlan]")
+                    print("[Jinlan] 恭喜获得金兰，已点击空白处关闭")
+                return True
+            controls = _invitation_controls(_me_snap(context))
+            if not controls:
+                return True
+            # 2026-12-25 用户口径：直接点「忽略」，不碰「本次登录不再接受游戏邀请」。
+            ignore, checked = controls
+            _safe_canvas_click(context, *ignore, "[Invite]")
+            print(f"[Invite] 检测到游戏邀请（{'已勾选不再接受' if checked else '未勾选不再接受'}）"
+                  f"→ 已直接点击「忽略」，继续原流程")
+            for _ in range(5):
+                time.sleep(0.4)
+                if _stopping():
+                    return True
+                again = _invitation_controls(_grab(context))
+                if not again:
+                    break
+                _safe_canvas_click(context, *again[0], "[Invite]")
+                print("[Invite] 邀请弹窗还在 → 再点一次「忽略」")
+            return True
+        except Exception as e:  # noqa: BLE001
+            # 守卫动作绝不能把异常抛回 Maa，否则任务会卡死等重启
+            print(f"[Invite] 处理邀请/金兰时异常（已忽略，继续原流程）：{e}")
+            return True
 
 
 # ==================== 战斗卡死看门狗 ====================
@@ -8256,14 +8253,14 @@ class ReportFloor(CustomRecognition):
 #   ③ 轻推一下——点屏幕中心空白。结算/胜负/领奖这类盖住战斗的面板，
 #      流水线里也是靠「点空白」过去的，所以这一下是安全且有效的；
 #      推满 4 轮（约 12 分钟）还冻就只打 ⚠ 日志，不再乱点。
-_stall = {"px": None, "t": 0.0, "round": 0, "shots": 0, "marked": False,
+_stall = {"px": None, "t": 0.0, "round": 0, "shots": 0,
           "otxt": "", "otxt_t": 0.0, "otxt_since": 0.0}
 
 
 @AgentServer.custom_recognition("battle_stall")
 class BattleStall(CustomRecognition):
     FREEZE_SEC = 180.0      # 画面一动不动 3 分钟
-    TEXT_SEC = 360.0        # 画面在动、但「第N轮」6 分钟没变（战斗不推进）
+    TEXT_SEC = 240.0        # 画面在动、但「第N轮」4 分钟没变（战斗不推进）
     MAX_ROUND = 4
     MAX_SHOT = 6
     OCR_GAP = 20.0          # 轮数 OCR 至少隔 20 秒一次，别每圈都识别
@@ -8284,7 +8281,9 @@ class BattleStall(CustomRecognition):
     @staticmethod
     def _round_text(context, img):
         """读左上角「第N轮」那行字（raw 图，画布 roi ×0.75）。读不到返回空串。"""
-        x, y, w, h = 41, 34, 84, 30
+        # 「第N轮」在 canvas(1280x720) 的 x 65~115、y 50~75；旧 roi(41,34,84,30)
+        # 只盖到 y34~64 切掉下半截，OCR 读不到 → 2026-12-24 16:45 卡战斗时轮数兜底空转
+        x, y, w, h = 55, 42, 90, 44
         crop = img[y:y + h, x:x + w]
         if crop.size == 0:
             return ""
@@ -8318,46 +8317,23 @@ class BattleStall(CustomRecognition):
             frozen = now - _stall["t"] >= self.FREEZE_SEC
             if diff > 2.0:                  # 画面在动 → 冻结计时重来
                 _stall["t"] = now
-                _stall["round"] = 0         # 只有画面真的动过才清「推了几轮」计数
-                _stall["marked"] = False
             # 画面在动也可能是「战斗不推进」（托管开着原地转），用轮数文字兜一层
             if now - _stall["otxt_t"] >= self.OCR_GAP:
                 _stall["otxt_t"] = now
                 txt = self._round_text(context, img)
                 if txt != _stall["otxt"]:
                     _stall["otxt"], _stall["otxt_since"] = txt, now
+                    if txt:
+                        _stall["round"] = 0     # 轮数推进/首次识别才算真进展，才清计数
             text_stuck = bool(_stall["otxt"]) and (now - _stall["otxt_since"] >= self.TEXT_SEC)
             if not (frozen or text_stuck):
                 return None
             why = "画面不动" if frozen else f"轮数一直是「{_stall['otxt']}」"
-            # 2026-12-17 05:00 实机：战斗里弹「提示 / 客户端需要重启更新资源 / 确定」，旧逻辑
-            # 只会点空白，整整卡了近 2 小时。认到更新类弹窗 → 点确定（游戏自己重启下载），
-            # 之后靠 `进入战役` 的登录页/活动弹窗恢复逻辑接回来（见 _recover_blocking）。
-            if frozen:
-                try:
-                    if _dismiss_popup(context):
-                        _stall["t"], _stall["otxt_since"] = now, now
-                        _stall["round"] = 0
-                        return None
-                except Exception:
-                    pass
             _stall["t"], _stall["otxt_since"] = now, now
             if _stall["round"] >= self.MAX_ROUND:
                 if _stall["shots"] < self.MAX_SHOT:
                     p = self._save(img, "giveup")
                     print(f"[Stall] ⚠ {why}，已推 {self.MAX_ROUND} 轮仍没进展，不再乱点（图 {p}）")
-                # 连推 4 轮（≥12 分钟）画面还冻着 = 客户端真卡死 → 留标记给外部看门狗重启客户端
-                if not _stall.get("marked"):
-                    _stall["marked"] = True
-                    try:
-                        mark = os.path.join(self.SHOT_DIR, "client_frozen.txt")
-                        with open(mark, "w", encoding="utf-8") as fp:
-                            fp.write("%s 战斗画面冻结 %ds，已推 %d 轮无效\n"
-                                     % (time.strftime("%Y-%m-%d %H:%M:%S"),
-                                        int(now - _stall["t"]), self.MAX_ROUND))
-                        print("[Stall] ⚠⚠ 已写 tools/tmp/client_frozen.txt（外部看门狗会重启客户端）")
-                    except Exception as exc:
-                        print(f"[Stall] 写标记失败：{exc}")
                 return None
             _stall["round"] += 1
             p = self._save(img, f"r{_stall['round']}") if _stall["shots"] < self.MAX_SHOT else ""
@@ -8366,133 +8342,6 @@ class BattleStall(CustomRecognition):
             time.sleep(_jitter(0.9))
         except Exception as exc:
             print(f"[Stall] 看门狗自身异常（忽略）：{exc}")
-        return None
-
-
-# ==================== 地图页空转看门狗（v3.0.12） ====================
-# 2026-12-13 13:00 实机：地图上一个节点都命不中（商店门限被 603 次误判、人像节点全被拉黑、
-# 火堆又在节点冷却里），流水线在「继续战斗」原地空转 20 分钟，restartCount 到 5 之后
-# 永久停摆，只能靠人看出来。战斗有空转检测（battle_stall），地图一直没有。
-# 这里同时看两个信号，任一成立就算空转：
-#   ① 地图区域像素 3 分钟没变（MAD < 2）—— 界面冻死，或者点的全都不是节点；
-#   ② 距上次「地图上有实质动作」超过 15 分钟 —— 地图还在动（云飘、装饰动画），但流程不推进。
-# 命中后：清掉人像拉黑 + 节点冷却、存图、打 ⚠ 日志；两次都救不回来就给外部看门狗留
-# tools/tmp/client_frozen.txt，由它重启游戏客户端（agent 自己不能重启任务）。
-_map_progress = [0.0]        # 最近一次「地图上有实质动作」的时间
-_map_stall = {"prev": None, "last_change": 0.0, "stage": 0,
-              "last_call": 0.0, "shots": 0}
-
-
-def _map_poke(_tag: str = "") -> None:
-    """地图上有实质动作（点到人像、放行节点、进店）→ 空转计时重来。"""
-    _map_progress[0] = time.time()
-
-
-@AgentServer.custom_recognition("map_stall")
-class MapStall(CustomRecognition):
-    CHECK_GAP = 6.0         # 两次判定至少隔 6 秒（「继续战斗」每秒都在跑）
-    STATIC_SEC = 180.0      # 地图画面 3 分钟没变化，且
-    NO_POKE_SEC = 180.0     # 3 分钟内没有任何实质动作
-    HARD_SEC = 900.0        # 兜底：15 分钟没动作，不管画面动没动
-    MARKER_SEC = 480.0      # 空转满 8 分钟还没救回来 → 让外部看门狗重启客户端
-    SHOT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                            "tools", "tmp")
-    MARKER = os.path.join(SHOT_DIR, "client_frozen.txt")
-
-    def _save(self, img, tag):
-        try:
-            os.makedirs(self.SHOT_DIR, exist_ok=True)
-            p = os.path.join(self.SHOT_DIR,
-                             f"mapstall_{time.strftime('%m%d_%H%M%S')}_{tag}.jpg")
-            cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])[1].tofile(p)
-            _map_stall["shots"] += 1
-            print(f"[MapStall] 现场图 {p}")
-        except Exception:
-            pass
-
-    def _marker(self, idle):
-        try:
-            os.makedirs(self.SHOT_DIR, exist_ok=True)
-            with open(self.MARKER, "w", encoding="utf-8") as fp:
-                fp.write("%s 地图空转 %ds，请重启游戏客户端\n"
-                         % (time.strftime("%Y-%m-%d %H:%M:%S"), int(idle)))
-            print("[MapStall] ⚠⚠ 已写 tools/tmp/client_frozen.txt（外部看门狗会重启客户端）")
-        except Exception as exc:
-            print(f"[MapStall] 写标记失败：{exc}")
-
-    def analyze(self, context, argv):
-        try:
-            return self._run(context, argv)
-        except Exception as exc:
-            print(f"[MapStall] 看门狗自身异常（忽略）：{exc}")
-        return None
-
-    def _run(self, context, argv):
-        now = time.time()
-        if now - _map_stall["last_call"] < self.CHECK_GAP:
-            return None
-        # 上一次调用是很久以前 = 中间离开过地图（去打了一场）→ 当新会话，别拿旧计时误判
-        if _map_stall["last_call"] and now - _map_stall["last_call"] > 60:
-            _map_stall["stage"] = 0
-            _map_stall["prev"] = None
-            _map_progress[0] = now
-        _map_stall["last_call"] = now
-
-        img = _canvas(getattr(argv, "image", None))
-        if img is None:
-            return None
-        # 只有地图页才有左侧「当前挑战：N层」，战斗/结算/弹窗一律不算空转
-        if _read_floor_cached(context, ttl=20) is None:
-            return None
-        if not _map_progress[0]:
-            _map_progress[0] = now
-
-        x0, y0, w, h = MAP_AREA
-        sub = img[y0:y0 + h, x0:x0 + w]
-        if sub.size == 0:
-            return None
-        small = cv2.resize(cv2.cvtColor(sub, cv2.COLOR_BGR2GRAY), (64, 64),
-                           interpolation=cv2.INTER_AREA).astype(np.float32)
-        prev = _map_stall["prev"]
-        if prev is None or prev.shape != small.shape:
-            _map_stall["prev"], _map_stall["last_change"] = small, now
-            return None
-        mad = float(np.abs(small - prev).mean())
-        _map_stall["prev"] = small
-        if mad >= 2.0:
-            _map_stall["last_change"] = now
-
-        static = now - _map_stall["last_change"]
-        idle = now - _map_progress[0]
-        # 心跳：每 5 分钟报一次，证明看门狗真的在跑（不然它静默工作，出问题看不出是不是它没加载）
-        if idle >= 300 and now - _map_stall.get("beat", 0.0) >= 300:
-            _map_stall["beat"] = now
-            print(f"[MapStall] 在线：地图已 {int(idle)}s 没有实质动作（画面 {int(static)}s 没变）")
-        if not ((static >= self.STATIC_SEC and idle >= self.NO_POKE_SEC) or idle >= self.HARD_SEC):
-            return None
-
-        _map_stall["stage"] += 1
-        stage = _map_stall["stage"]
-        _map_progress[0] = now
-        _map_stall["last_change"] = now
-        self._save(img, f"stage{stage}")
-
-        # ① 一律先清掉「人像拉黑 + 节点冷却」：13:00 那次就是这两样把路全堵死的
-        with _map_event_lock:
-            n_try, n_ban = len(_map_event_tries), len(_map_event_ban_at)
-            _map_event_tries.clear()
-            _map_event_ban_at.clear()
-        n_cool = 0
-        for st in MapNodeGuard._state.values():
-            if st.get("cool", 0.0) > now:
-                st["cool"], st["hits"] = 0.0, 0
-                n_cool += 1
-        print(f"[MapStall] ⚠ 地图空转 {int(idle)}s（画面 {int(static)}s 没变，第 {stage} 次）"
-              f"→ 清掉人像拉黑 {n_try}/{n_ban}、节点冷却 {n_cool}，重新探路")
-
-        # ② 两次都没救回来 → 大概率是客户端本身不接受触摸（13:00 那种），交给外部看门狗
-        if stage >= 2 or idle >= self.MARKER_SEC:
-            self._marker(idle)
         return None
 
 
@@ -8721,7 +8570,9 @@ class PickMapBattlePoint(CustomRecognition):
             cands = _map_battle_candidates(img, MAP_BATTLE_ROI_DEFAULT)
             good = [c for c in cands
                     if not _caocao_point_is_banned(
-                        cur_floor, c[0] + c[2] / 2.0, c[1] + c[3] / 2.0 + MAP_BATTLE_CLICK_DY)]
+                        cur_floor, c[0] + c[2] / 2.0, c[1] + c[3] / 2.0 + MAP_BATTLE_CLICK_DY)
+                    and not _node_banned(int(c[0] + c[2] / 2),
+                                         int(c[1] + c[3] / 2 + MAP_BATTLE_CLICK_DY))]
 
             if not good and (_caocao_banned_points.get(cur_floor if cur_floor is not None else -1)
                              or _caocao_banned_points.get(-1)):
@@ -8729,13 +8580,15 @@ class PickMapBattlePoint(CustomRecognition):
                 wide = _map_battle_candidates(img, MAP_BATTLE_ROI_WIDE)
                 good = [c for c in wide
                         if not _caocao_point_is_banned(
-                            cur_floor, c[0] + c[2] / 2.0, c[1] + c[3] / 2.0 + MAP_BATTLE_CLICK_DY)]
+                            cur_floor, c[0] + c[2] / 2.0, c[1] + c[3] / 2.0 + MAP_BATTLE_CLICK_DY)
+                        and not _node_banned(int(c[0] + c[2] / 2),
+                                             int(c[1] + c[3] / 2 + MAP_BATTLE_CLICK_DY))]
 
             if not good:
                 now = time.time()
                 if cands and now - _pick_battle_log_at["t"] > 8.0:
                     _pick_battle_log_at["t"] = now
-                    print(f"[PickBattle] 第{cur_floor}层当前可见的 {len(cands)} 个战斗图标点位均已因曹操/虞姬/高速拉黑，"
+                    print(f"[PickBattle] 第{cur_floor}层当前可见的 {len(cands)} 个战斗图标点位均已因曹操/虞姬/高速/战斗黑名单拉黑，"
                           f"不再重复点同一战斗点位，交回其它节点")
                 return None
 
@@ -8743,6 +8596,12 @@ class PickMapBattlePoint(CustomRecognition):
             cx, cy = int(bx + tw / 2), int(by + th / 2 + MAP_BATTLE_CLICK_DY)
             _recent_battle_point_picks.append({"cx": cx, "cy": cy, "floor": cur_floor, "ts": time.time()})
             del _recent_battle_point_picks[:-10]
+            # 同步给对方的战斗黑名单/节点记录：命中黑名单点「再想一想」时按这个坐标拉黑节点
+            try:
+                _battle_block_last[0], _battle_block_last[1] = cx, cy
+                _map_event_last[0], _map_event_last[1] = cx, cy
+            except Exception:
+                pass
             print(f"[PickBattle] 选择战斗点位 ({cx},{cy}) [模板分 {score}]"
                   f"（本层已拉黑 {len(_caocao_banned_points.get(cur_floor if cur_floor is not None else -1) or [])} 个曹操/虞姬/高速点位）")
             return (int(bx), int(by), int(tw), int(th))
@@ -9467,12 +9326,23 @@ class HandleMysteriousWoman(CustomAction):
                                   cat1_raw=cat1_raw, cat2_raw=cat2_raw)
 
 
+# 点开后按标题权重分判断：
+#   对应 5 类人事件在权重面板 node_* 分值 >= 0 → 参与；< 0 → 有「再想一想」就跳过并拉黑该人像位置。
+#   若全层人像都因负分被跳过拉黑，按各自权重分从高到低（负得最少优先）兜底选一个，防卡死。
+# 仍在白名单的只有事件里能拿到的正面技能（制造面板万一已进、退不出去时的保底取舍）
+EVENT_JOIN_KEYS = ("何以家为", "奇画策算")
 _map_event_tries = {}
-_map_event_ban_at = {}       # {格子: 拉黑时间}，超过 MAP_EVENT_BAN_TTL 自动解封（v3.0.9）
+_map_event_seen = {}         # 本层点开过的负面节点：key -> (优先级序号, cx, cy)
+_map_event_fallback_used = [False]  # 本层是否已经用过「避不开兜底」，防同层反复兜底
+_map_event_fb_ts = [0.0]            # 上次执行兜底的时间戳：用 90s 冷却代替一次性死锁，允许失败重试
 _map_event_lock = threading.Lock()
 _map_event_last = [0, 0]     # 最近点开的人像节点位置，「跳过」两次后必须硬着头皮选
 _me_log_at = [0.0]           # 圆候选调试日志的节流时间戳（识别每帧都跑，不打节流会刷屏）
 _me_beat_at = [0.0]          # 「识别被调用」心跳的节流时间戳
+_kaka_log = []               # [(时间, 选项名)] 小狗挡道已经选过几次，防止无限花碎银
+_battle_block_seen = {}      # 本层因战斗黑名单跳过的节点：key -> (名单序号, cx, cy, 名单名, 识别名)
+_battle_block_force = [False, ""]  # 全节点命中黑名单时，按名单顺序强制开打 [标志, 名单名]
+_battle_block_last = [0, 0]  # 最近点开的地图战斗节点坐标，供「开始对局」入口命中黑名单时拉黑
 
 
 def _me_key(cx, cy):
@@ -9504,29 +9374,29 @@ def _me_sync_map(img):
     if time.time() - _me_clear_at[0] < 3:
         return
     _map_sig[0] = small
+    _reset_node_records("换了一张地图")
+
+
+def _reset_node_records(reason="换地图"):
+    """清空节点尝试/拉黑/强制开打记录（换图、换层、新一轮都调它）。"""
     with _map_event_lock:
         _map_event_tries.clear()
-        _map_event_ban_at.clear()
+        _map_event_seen.clear()
+        _battle_block_seen.clear()
+    _battle_block_force[0], _battle_block_force[1] = False, ""
+    _battle_block_last[0], _battle_block_last[1] = 0, 0
+    _map_event_fallback_used[0] = False
+    _map_event_fb_ts[0] = 0.0
     _me_clear_at[0] = time.time()
-    print("[MapEvent] 换了一张地图，节点尝试记录清零")
+    print(f"[MapEvent] {reason}，节点尝试记录清零")
 
 
 def _me_tries(cx, cy):
     with _map_event_lock:
-        k = _me_key(cx, cy)
-        n = _map_event_tries.get(k, 0)
-        # v3.0.9：拉黑过期自动解封，别让一次误判把整层地图永久废掉
-        if n >= MAP_EVENT_MAX_TRY and time.time() - _map_event_ban_at.get(k, 0.0) > MAP_EVENT_BAN_TTL:
-            _map_event_tries.pop(k, None)
-            _map_event_ban_at.pop(k, None)
-            return 0
-        return n
+        return _map_event_tries.get(_me_key(cx, cy), 0)
 
 
 def _me_bump(cx, cy):
-    # v3.0.13：这里**不再**算「地图有实质动作」。点空、点不开的节点每 1 秒也会走这里，
-    # 一算动作 `map_stall` 的 idle 就被永久刷新 → 12-14 那种「原地疯狂点人像」能空转 8 小时没人发现。
-    # 真正的进展在弹窗确认那一步再记（见 run() 里的 _map_poke("event")）。
     with _map_event_lock:
         k = _me_key(cx, cy)
         _map_event_tries[k] = _map_event_tries.get(k, 0) + 1
@@ -9534,16 +9404,21 @@ def _me_bump(cx, cy):
 
 def _me_ban(cx, cy):
     """点空了（这位置根本不弹窗）就当场拉黑，别再拿它浪费次数去点。
-    霍夫圆会把起点旗、塔、云认成节点，老逻辑要白点 3 次才放弃。
-
-    v3.0.9：拉黑**带过期时间**（MAP_EVENT_BAN_TTL）。2026-12-13 13:00 实机：
-    地图刚加载的一两秒内点节点是点不开的（画面还没接管触摸），4 个节点 15 秒内
-    全被拉黑 → 只剩「商店门限」在原地空转 20 分钟 → 5 次重启都救不回来。
-    """
+    霍夫圆会把起点旗、塔、云认成节点，老逻辑要白点 3 次才放弃。"""
     with _map_event_lock:
-        k = _me_key(cx, cy)
-        _map_event_tries[k] = MAP_EVENT_MAX_TRY
-        _map_event_ban_at[k] = time.time()
+        _map_event_tries[_me_key(cx, cy)] = MAP_EVENT_MAX_TRY
+
+
+def _node_banned(cx, cy):
+    """节点是否已被拉黑：次数用满，或离「因战斗黑名单跳过」的节点 ≤60px
+    （点击点和霍夫圆圆心可能差几像素，量化格子不能保证对齐）。"""
+    if _me_tries(cx, cy) >= MAP_EVENT_MAX_TRY:
+        return True
+    with _map_event_lock:
+        for _r, sx, sy, _b, _n in _battle_block_seen.values():
+            if abs(sx - cx) <= 60 and abs(sy - cy) <= 60:
+                return True
+    return False
 
 
 def _is_settle_page(img):
@@ -9612,48 +9487,6 @@ def _map_event_circles(img):
     return sorted(out, key=lambda c: c[1])
 
 
-# 2026-12-25 用户口径：「小狗挡道」不参与，且该事件并不固定出现在同一点位，
-# 拉黑点位没用 → 用原地图模板 狗卡.png 做图片识别，命中即跳过该事件本身（不点开）。
-KAKA_TPL = "狗卡.png"
-KAKA_MATCH_THRESHOLD = 0.55
-KAKA_ORANGE_MIN = 0.18   # 狗卡模板橙色占比 ~0.325，地图云/沙地误报 ~0.002
-
-
-def _is_kaka_node(img, cx, cy, r):
-    """判断地图人像圆是否为「小狗挡道/狗卡」节点：模板匹配 + 橙色特征双重确认。"""
-    tpl = _tpl(KAKA_TPL)
-    if img is None or tpl is None:
-        return False
-    pad = 6
-    x1, y1 = max(0, cx - r - pad), max(0, cy - r - pad)
-    x2, y2 = min(img.shape[1], cx + r + pad), min(img.shape[0], cy + r + pad)
-    sub = img[y1:y2, x1:x2]
-    if sub.shape[0] < tpl.shape[0] or sub.shape[1] < tpl.shape[1]:
-        return False
-    res = cv2.matchTemplate(sub, tpl, cv2.TM_CCOEFF_NORMED)
-    _, mx, _, ml = cv2.minMaxLoc(res)
-    if mx < KAKA_MATCH_THRESHOLD:
-        return False
-    m = sub[ml[1]:ml[1] + tpl.shape[0], ml[0]:ml[0] + tpl.shape[1]]
-    hsv = cv2.cvtColor(m, cv2.COLOR_BGR2HSV)
-    orange = float(((hsv[:, :, 0] >= 8) & (hsv[:, :, 0] <= 28)
-                    & (hsv[:, :, 1] >= 100) & (hsv[:, :, 2] >= 120)).mean())
-    return orange >= KAKA_ORANGE_MIN
-
-
-def _filter_kaka_circles(img, circles):
-    """按图片识别剔除「小狗挡道/狗卡」人像节点，返回 (保留列表, 剔除数)。"""
-    kept = []
-    skipped = 0
-    for c in circles:
-        if _is_kaka_node(img, c[0], c[1], c[2]):
-            skipped += 1
-            print(f"[MapEvent] 图片识别到「小狗挡道/狗卡」节点 ({c[0]},{c[1]}) → 跳过该事件，不点开")
-            continue
-        kept.append(c)
-    return kept, skipped
-
-
 def _me_click(context, x, y):
     context.tasker.controller.post_click(*_jitter_pt((x, y))).wait()
     time.sleep(_jitter(1.4))
@@ -9667,6 +9500,540 @@ def _me_snap(context):
         return None
 
 
+def _map_battle_start(img):
+    # 战斗预览与事件共用「再想一想」，左键却是「开始对局」。
+    start = _match(img, "map_start_battle.png", (362, 570, 220, 84), .80)
+    if start and _match(img, "map_rethink.png", (703, 570, 218, 84), .78):
+        return start[0]
+
+
+# 2026-12-24 用户口径：战斗阵容预览页三张敌方卡的竖排名。
+# 竖排白字在红底条上，直接 OCR 读不出；按字数均分竖条、切片横排拼接放大 4 倍后
+# 「刘备 / 孙尚香 / 诸葛亮」实测均可读。坐标从 1280x720 实机预览图量得。
+# 2026-12-24 23:5x 复盘：旧左卡 ROI x=88 起，实测名字白字在 x 76~97，
+# 只框到右半 → 第 1 张卡（2字名如 关羽/子婴/刘备）总读成「贝/小/习/者自」。
+# 2026-12-25 实机发现预览有**三种排版**（卡牌数量不同，位置随之变化）：
+#   3 卡「帝国余晖」：名条 x≈76 / 469 / 862
+#   2 卡「借荆州」  ：名条 x≈271 / 664（如 刘备 + 孙权）
+#   1 卡「古城相会」：名条 x≈469（与 3 卡中卡同位置）
+# 统一按 5 个候选槽位扫描；槽位里有属性文字等杂物时读出来也对不上名册 → 只保留
+# 能在名册/黑名单里对上的名字。
+PREVIEW_SLOTS = (
+    (64, 155, 44, 95),     # 3 卡左
+    (252, 155, 50, 95),    # 2 卡左
+    (456, 155, 52, 95),    # 3 卡中 / 1 卡
+    (654, 155, 50, 95),    # 2 卡右
+    (850, 155, 50, 95),    # 3 卡右
+)
+PREVIEW_RETHINK_ROI = (600, 560, 320, 100)   # 战斗预览「再想一想」按钮（实机按钮 box≈742,595,136,35）
+
+
+# 2026-12-24 21:3x 复盘：竖排名字 OCR 常读错 1 个字（孙尚香→孙同香、貂蝉→貂弹、
+# 吕布→品布、项羽→大习/页习），根因是竖条按字数均分切片时字形高低不一、边界切到
+# 笔画，加上艺术字/压缩；而且旧逻辑先试 2 段切，OCR 只要吐出 2~4 字就 break，3 字名
+# 永远走错切法。改进：
+#   ① 2 字 / 3 字两种切法都试，分界优先取白字行投影的谷底；
+#   ② 用人工核对过的武将名池（信物归属/驰援表）+ 战斗黑名单做编辑距离 1 纠错；
+#   ③ 每个敌将都给出明确判定，查无此人的标注「疑似 OCR 读错」，不再静默略过。
+_BATTLE_ROSTER_CACHE = {"names": None}
+
+# 2026-12-25 14:24 实机纠错：竖排名「季布」的禾字头在切片/压缩后常被吞，OCR 只读成
+# 「子布」。旧逻辑只按编辑距离1找名册候选，子布同时等距命中 吕布/子婴/季布/英布，
+# 最后按字典序误选成吕布，漏掉黑名单里的季布。这里是经实机确认的竖排名误读，
+# 仅用于战斗预览，不混用赠礼标题的字号别名（赠礼里的子布是张昭）。
+_PREVIEW_OCR_VISUAL_FIXES = {
+    "子布": "季布",       # 禾字头被切掉；实际竖排名是季布
+    "品布": "吕布",       # 实机竖排名误读，旧逻辑曾在吕布/季布同距时被黑名单偏向季布
+    "龙目": "龙且",       # 末字日被读成目
+    "张部": "张郃",       # 郃被读成部（与 tools/pick_ocr.py 实测表同源）
+    "张邻": "张郃",
+    "融夫人": "祝融夫人",  # 首字「祝」被切片吃掉，旧日志实测
+    "防胜": "陈胜",
+    "口雉": "吕雉",
+    "羋八子": "芈八子",   # 首字异体/误识，目录标准名是芈八子
+    "华八子": "芈八子",   # 竖排首字被读成华，旧日志多次出现
+}
+
+# 2026-12-25 17:03 用户提醒：千里战斗里会出现少量不在「武将目录」里的专属/彩蛋敌将。
+# 这些名字不能从可选武将名单里删掉，也不能被相近的目录武将冒名顶替。
+# 已确认的五关六将（今日日志也实际读到了孔秀、秦琪、卞喜）：
+_SPECIAL_ENEMY_NAMES = ("孔秀", "韩福", "孟坦", "卞喜", "王植", "秦琪")
+
+
+def _battle_roster():
+    """战斗预览用的人工核对名池：可选武将、信物归属、黑名单以及非目录的特殊敌将。"""
+    if _BATTLE_ROSTER_CACHE["names"] is not None:
+        return _BATTLE_ROSTER_CACHE["names"]
+    names = set()
+    for n in (list(CHIYUAN_TIER.keys()) + list(XINWU_OWNER.values()) + list(HERO_ALIAS.keys())
+              + list(_SPECIAL_ENEMY_NAMES)):
+        n = _norm_hero(n)
+        if isinstance(n, str) and 2 <= len(n) <= 4:
+            names.add(n)
+    _BATTLE_ROSTER_CACHE["names"] = sorted(names)
+    return _BATTLE_ROSTER_CACHE["names"]
+
+
+def _lev1(a, b):
+    """编辑距离（只看 ≤1，超过一律返回 2）。"""
+    if a == b:
+        return 0
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 1:
+        return 2
+    if la == lb:
+        diff = sum(1 for x, y in zip(a, b) if x != y)
+        return 2 if diff > 1 else diff
+    if la > lb:
+        a, b, la, lb = b, a, lb, la
+    i = j = gap = 0
+    while i < la and j < lb:
+        if a[i] == b[j]:
+            i += 1
+            j += 1
+        else:
+            gap += 1
+            if gap > 1:
+                return 2
+            j += 1
+    return 2 if gap + (lb - j) > 1 else gap + (lb - j)
+
+
+def _align_roster_name(txt, extra=()):
+    """把 OCR 读到的名字对齐到名册/黑名单：返回 (标准名, 原名, 是否纠错, 是否可信)。"""
+    raw = _norm_hero(txt)
+    if not raw:
+        return "", "", False, False
+    catalog = _pick_known_heroes()
+    # raw 本身就是完整真实武将名（哪怕不在精简的赠礼/黑名单池里）就按真名信，
+    # 不要把它当另一个人的错字。例如黑名单只收了吕布、而 OCR 正确读到吕雉时，
+    # 不能因为这张精简池里没有吕雉，就把它纠成另一个候选人。
+    if raw in catalog:
+        return raw, raw, False, True
+    pool = []
+    for n in list(extra) + _battle_roster() + list(catalog):
+        n = _norm_hero(n)
+        if isinstance(n, str) and 2 <= len(n) <= 4 and n not in pool:
+            pool.append(n)
+    if raw in pool:
+        return raw, raw, False, True
+    known = _PREVIEW_OCR_VISUAL_FIXES.get(raw)
+    if known and known in pool:
+        return known, raw, True, True
+    cands = []
+    for n in pool:
+        d = _lev1(raw, n)
+        if d <= 1:
+            sim = difflib.SequenceMatcher(None, raw, n).ratio()
+            cands.append((d, -sim, n))
+    if cands:
+        cands.sort()
+        best_d = cands[0][0]
+        tied = [c for c in cands if c[0] == best_d]
+        # 非目录的专属敌将和用户黑名单都是权威名字；同距优先它们。
+        authoritative = {_norm_hero(n) for n in list(extra) + list(_SPECIAL_ENEMY_NAMES)
+                         if isinstance(_norm_hero(n), str)}
+        if len(tied) > 1:
+            # 同分姓名只差一个字，不能靠 Unicode 顺序猜；只有唯一黑名单/特殊敌将可保守采用。
+            flagged = [c for c in tied if c[2] in authoritative]
+            if len(flagged) == 1:
+                return flagged[0][2], raw, True, True
+            return raw, raw, False, False
+        candidate = tied[0][2]
+        # 武将目录不完整（有卞喜等专属敌将）。两字短名若不在目录/黑名单/特殊名里，
+        # 单字差异不足以证明是某位目录武将的错字，宁可标不可信也不再硬套。
+        if len(raw) <= 2 and candidate in catalog and candidate not in authoritative:
+            return raw, raw, False, False
+        return candidate, raw, True, True
+    return raw, raw, False, False
+
+
+def _preview_strip(crop, n):
+    """竖排名切成 n 个字横排：先按白字行投影找出文字块上下沿，再在块内按 n 等分（分界取谷底）。"""
+    h, w = crop.shape[:2]
+    if n <= 1 or h < n:
+        return None
+    b = crop[:, :, 0].astype(int)
+    g = crop[:, :, 1].astype(int)
+    r = crop[:, :, 2].astype(int)
+    mask = (r > 190) & (g > 180) & (b > 160)
+    proj = mask.astype(int).sum(axis=1).astype(float)
+    rows = [i for i, v in enumerate(proj) if v >= 3]
+    if len(rows) < n * 4:
+        return None
+    top, bot = rows[0], rows[-1] + 1
+    th = bot - top
+    if th < n * 4:
+        return None
+    cuts = []
+    for k in range(1, n):
+        exp = top + th * k / n
+        half = max(2, int(th / (2 * n)))
+        lo, hi = max(top + 1, int(exp) - half), min(bot - 1, int(exp) + half)
+        if hi <= lo:
+            cuts.append(int(exp))
+        else:
+            cuts.append(min(range(lo, hi + 1), key=lambda j: (proj[j], abs(j - exp))))
+    bounds = [top] + cuts + [bot]
+    parts = [crop[bounds[i]:bounds[i + 1], :] for i in range(n)]
+    if any(p.size == 0 for p in parts):
+        return None
+    maxh = max(p.shape[0] for p in parts)
+    parts = [cv2.resize(p, (p.shape[1], maxh)) for p in parts]
+    return cv2.hconcat(parts)
+
+
+def _ocr_preview_text(context, strip):
+    up = cv2.resize(strip, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
+    try:
+        detail = context.run_recognition_direct(
+            JRecognitionType.OCR,
+            JOCR(roi=[0, 0, up.shape[1], up.shape[0]], expected=[]),
+            up,
+        )
+    except Exception as e:
+        print(f"[BattleBlock] OCR 异常: {e}")
+        return ""
+    txt = ""
+    if detail and detail.hit:
+        for r in detail.all_results or []:
+            txt += (getattr(r, "text", "") or "").strip()
+    return re.sub(r"[^\u4e00-\u9fa5]", "", txt)
+
+
+def _preview_enemy_details(context, img=None, extra_names=()):
+    """战斗阵容预览页：读三张敌方卡竖排名字。
+
+    返回 [(标准名, 原名, 是否纠错, 是否可信), ...]；读不到名字返回空。
+    """
+    try:
+        img = img if img is not None else _canvas(context.tasker.controller.cached_image)
+    except RuntimeError:
+        return []
+    if img is None:
+        return []
+    out = []
+    problems = []
+    for x, y, w, h in PREVIEW_SLOTS:
+        crop = img[y:y + h, x:x + w]
+        if crop.size == 0:
+            continue
+        best = None  # (score, 标准名, 原名, 是否纠错, 是否可信)
+        seen = set()
+        tries = []
+        for n in (2, 3):
+            strip = _preview_strip(crop, n)
+            if strip is None:
+                continue
+            txt = _ocr_preview_text(context, strip)
+            tries.append(f"{n}字切={txt or '空'}")
+            if not (2 <= len(txt) <= 4) or txt in seen:
+                continue
+            seen.add(txt)
+            fixed, raw, corrected, trusted = _align_roster_name(txt, extra_names)
+            score = 3.0 if (trusted and not corrected) else (2.0 if trusted else 1.0)
+            if len(txt) == n:
+                score += 0.5
+            if best is None or score > best[0]:
+                best = (score, fixed, raw, corrected, trusted)
+        if best:
+            out.append((best[1], best[2], best[3], best[4]))
+            if not best[4]:
+                problems.append(f"槽位(x={x}) 读到「{best[2]}」（不在名册/黑名单，不参与判定）")
+    print(f"[BattleBlock] 预览共读到 {len(out)} 个敌将名"
+          + (f"，其余槽位无名字" if not problems else ""))
+    for p in problems:
+        print(f"[BattleBlock] {p}")
+    if problems:
+        _save_preview_dbg(img)
+    return out
+
+
+def _save_preview_dbg(img):
+    """预览判定不完整时存原图，供事后核对 ROI / OCR 切法。"""
+    if img is None:
+        return ""
+    try:
+        d = os.path.join(os.path.dirname(CONFIG_DIR), "tools", "tmp", "preview_dbg")
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, "preview_%s.png" % datetime.now().strftime("%Y%m%d_%H%M%S"))
+        cv2.imencode(".png", img)[1].tofile(path)
+        print(f"[BattleBlock] 识别不完整 → 已存预览调试图 {path}")
+        return path
+    except Exception as e:  # noqa: BLE001
+        print(f"[BattleBlock] 存预览调试图失败 {e}")
+        return ""
+
+
+def _preview_enemy_names(context, img=None, extra_names=()):
+    """兼容旧接口：只返回标准名列表。"""
+    return [d[0] for d in _preview_enemy_details(context, img, extra_names)]
+
+
+def _hit_battle_block(names, block_str):
+    """预览武将名与逗号分隔黑名单互相包含即命中（兼容 OCR 多认/少认一个字）。
+
+    按黑名单书写顺序优先匹配，返回 (名单序号, 名单名, 识别名)，序号越小越靠前。
+    """
+    block = [_norm_hero(x) for x in (block_str or "").split(",") if x.strip()]
+    names = [_norm_hero(x) for x in (names or [])]
+    for rank, b in enumerate(block):
+        if len(b) < 2:
+            continue
+        for n in names:
+            if b in n or n in b:
+                return rank, b, n
+    return None
+
+
+def _battle_block_force_best():
+    """本层节点全命中黑名单 → 按名单顺序选最前那个解除拉黑、强制开打。
+
+    2026-12-26 03:59 复盘：这段原先只写在 _battle_gate_apply 的「再想一想回地图」
+    分支里，ClickDefaultBattle 走不到 → 零识别过渡帧时无限点同一坐标 1400+ 次。
+    下沉成共用函数，两条分支都能触发用户的全命中兜底。
+    """
+    if not _battle_block_seen:
+        return False
+    best = min(_battle_block_seen.values(), key=lambda x: x[0])
+    _rank, bx, by, bb, _bn = best
+    _battle_block_force[0], _battle_block_force[1] = True, bb
+    with _map_event_lock:
+        _map_event_tries[_me_key(bx, by)] = 0
+        _battle_block_seen.pop(_me_key(bx, by), None)
+    print(f"[BattleBlock] 本层节点全命中黑名单"
+          f"→ 按名单顺序选最前「{bb}」({bx},{by}) 强制开打")
+    return True
+
+
+@AgentServer.custom_action("click_default_battle")
+class ClickDefaultBattle(CustomAction):
+    """点地图上的普通战斗节点，并记下坐标供战斗黑名单跳过时拉黑该节点。
+
+    2026-12-25 00:17 复盘：避让点完「再想一想」回到地图后，默认战斗又匹配到
+    同一个（已拉黑的）战斗节点、再次点开同一场。已拉黑的节点改为点地图上其他
+    可选节点，真正实现「换节点」；全命中走共用兜底按名单顺序最前开打。
+    2026-12-26 03:59 复盘：点满 MAP_EVENT_MAX_TRY=3 次仍零识别（过渡帧/非地图页）
+    时绝不再交回原节点空点，直接返回 False 触发 on_error → 智能重启（3 秒）。
+    """
+
+    def run(self, context, argv):
+        snap = _me_snap(context)
+        hit = _match(snap, "战斗.png", (398, 203, 390, 349), .80) if snap is not None else None
+        if not hit:
+            return True
+        x, y, w, h = hit[0]
+        cx, cy = x + w // 2, y + h // 2 - 20
+        if _node_banned(cx, cy):
+            circles = _map_event_circles(snap)
+            live = [c for c in circles if not _node_banned(c[0], c[1])]
+            if live:
+                nx, ny, _r, _std = live[0]
+                _me_bump(nx, ny)
+                _map_event_last[0], _map_event_last[1] = nx, ny
+                # 2026-12-25 01:14 复盘：改点新节点后忘了同步 _battle_block_last，
+                # 下一场再命中黑名单时把老的（已拉黑）坐标又记了一遍，
+                # 新节点永远不被拉黑 → 来回点同一个关羽节点死循环。
+                _battle_block_last[0], _battle_block_last[1] = nx, ny
+                print(f"[BattleBlock] 战斗节点 ({cx},{cy}) 已避让 → 改点其他节点 ({nx},{ny})")
+                if not _stopping():
+                    _me_click(context, nx, ny)
+                return True
+            if circles and not _battle_block_force[0] and _battle_block_force_best():
+                _battle_block_last[0], _battle_block_last[1] = cx, cy
+                if not _stopping():
+                    _me_click(context, cx, cy)
+                return True
+            print(f"[BattleBlock] 战斗节点 ({cx},{cy}) 点满 {MAP_EVENT_MAX_TRY} 次仍未离开"
+                  f"（识别到 {len(circles)} 个节点）→ 返回失败交回流程重启，不再原地空点")
+            return False
+        # 2026-12-25 14:05 复盘：战斗.png 只有 14x11，会误命中普通人像脸的纹理。
+        # 若点到不可点/不是战斗的节点，画面不变，下一帧又命中同一位置 → 每2~3秒
+        # 点一次卡到手动停止。以前这里从不计尝试次数，_node_banned 永远是 False。
+        # 现在每次实际点击前先记一次；满 MAP_EVENT_MAX_TRY 次仍没离开这张图，
+        # 上面的已避让分支会挑地图上其他可用人像节点，不再原地空点。
+        _me_bump(cx, cy)
+        tries = _me_tries(cx, cy)
+        print(f"[Battle] 点地图战斗节点 ({cx},{cy}) 第 {tries}/{MAP_EVENT_MAX_TRY} 次")
+        _battle_block_last[0], _battle_block_last[1] = cx, cy
+        if not _stopping():
+            _me_click(context, cx, cy)
+        return True
+
+
+def _battle_gate_apply(context, block_str, start_box=None):
+    """战斗预览页战斗黑名单判定（pipeline「开始对局」与 HandleMapEvent 共用一套）。
+
+    只读 block_str（来自 block_battle_heroes），与信物/驰援/资助名单互不引用。
+    命中 → 点「再想一想」回地图、拉黑该节点，返回 True（已避让，调用方勿再点开始）。
+    未命中 / 未配置 / 全节点命中强制开打 → 点「开始对局」，返回 False（已点）。
+    """
+    snap = _me_snap(context)
+    start = start_box
+    if start is None and snap is not None:
+        m = _match(snap, "map_start_battle.png", (362, 570, 220, 84), .80)
+        start = m[0] if m else None
+    if start is None:
+        for t, box in _all_ocr(context, (350, 560, 250, 100)):
+            if "开始对局" in t:
+                start = box
+                break
+    sx = start[0] + start[2] // 2 if start else 470
+    sy = start[1] + start[3] // 2 if start else 611
+
+    def _go_battle():
+        if not _stopping():
+            _me_click(context, sx, sy)
+        return False
+
+    block_str = (block_str or "").strip()
+    if _battle_block_force[0]:
+        name = _battle_block_force[1]
+        _battle_block_force[0], _battle_block_force[1] = False, ""
+        print(f"[BattleBlock] 本层节点全命中黑名单 → 按名单顺序选「{name}」开打")
+        return _go_battle()
+
+    if not block_str:
+        return _go_battle()
+
+    block_list = [_norm_hero(x) for x in block_str.split(",") if x.strip()]
+    details = _preview_enemy_details(context, snap, block_list)
+    names = [d[0] for d in details]
+    hit = _hit_battle_block(names, block_str) if names else None
+    if details:
+        print(f"[BattleBlock] 预览敌将：{','.join(names)}；战斗黑名单：{block_str}")
+        for fixed, raw_name, corrected, trusted in details:
+            label = fixed if not corrected else f"{raw_name}→{fixed}"
+            rank_i = next((i for i, b in enumerate(block_list)
+                           if len(b) >= 2 and (b in fixed or fixed in b)), None)
+            if rank_i is not None:
+                print(f"[BattleBlock] 判定「{label}」→ 命中黑名单第 {rank_i + 1} 位「{block_list[rank_i]}」，准备避开")
+            elif not trusted:
+                print(f"[BattleBlock] 判定「{label}」→ 名册查无此人（疑似 OCR 读错，按未命中处理）")
+            else:
+                print(f"[BattleBlock] 判定「{label}」→ 不在黑名单")
+    else:
+        print("[BattleBlock] 预览页没有可判定的敌将名 → 按未命中处理，正常开打")
+        _save_preview_dbg(snap)
+    if not hit:
+        return _go_battle()
+
+    rank, b, n = hit
+    cx = _battle_block_last[0] or _map_event_last[0]
+    cy = _battle_block_last[1] or _map_event_last[1]
+    print(f"[BattleBlock] 战斗预览含避让武将「{n}」（名单第 {rank + 1} 位「{b}」）"
+          f"→ 点「再想一想」回地图换节点")
+    if cx:
+        _me_ban(cx, cy)
+        with _map_event_lock:
+            _battle_block_seen[_me_key(cx, cy)] = (rank, cx, cy, b, n)
+    m = _match(snap, "map_rethink.png", PREVIEW_RETHINK_ROI, .75) if snap is not None else None
+    rethink = m[0] if m else None
+    rx, ry = ((rethink[0] + rethink[2] // 2, rethink[1] + rethink[3] // 2)
+              if rethink else EVENT_SKIP_BTN)
+
+    # 2026-12-25 01:05 再复盘：回到地图的过渡帧里人像节点是**逐个淡入**的，
+    # 旧逻辑只要圆检测非空就 break → 只捕到 1 个圆（正好是被避让的那个）→
+    # 其余节点还没画出来 → 又误判「本层节点全命中」→ 原地强制开打。
+    # 改成：只有「连续两次读到 ≥2 个节点且位置一致」才认为地图稳定；
+    # 只要「再想一想」按钮还在就重点它（最多 3 次），绝不在已回到地图时乱点坐标
+    # （防止点到地图上的「结束挑战」或别的节点）。
+    circles = []
+    back = None
+    cur = []
+    clicks = 0
+    prev = None
+    for _i in range(26):                    # 约 12~15 秒
+        if _stopping():
+            return True
+        back = _me_snap(context)
+        if back is None:
+            time.sleep(0.35)
+            continue
+        mm = _match(back, "map_rethink.png", PREVIEW_RETHINK_ROI, .75)
+        if mm:
+            rb = mm[0]
+            rx, ry = rb[0] + rb[2] // 2, rb[1] + rb[3] // 2
+            prev = None
+            cur = []
+            if clicks < 3:
+                _me_click(context, rx, ry)          # 内含 ~1.4s 等待
+                clicks += 1
+            else:
+                time.sleep(0.6)
+            continue
+        cur = _map_event_circles(back)
+        if cur:
+            pts = [(c[0], c[1]) for c in cur]
+            if (prev is not None and len(cur) >= 2 and len(cur) == len(prev)
+                    and all(abs(a[0] - b[0]) <= 20 and abs(a[1] - b[1]) <= 20
+                            for a, b in zip(cur, prev))):
+                circles = cur
+                break
+            prev = pts
+        else:
+            prev = None
+            # 模板失配兜底：OCR 认出「再想一想」也算还在预览页 → 点它
+            if clicks < 3:
+                for t, box in _all_ocr(context, PREVIEW_RETHINK_ROI):
+                    if "再想" in t or "想一想" in t:
+                        rx, ry = box[0] + box[2] // 2, box[1] + box[3] // 2
+                        _me_click(context, rx, ry)
+                        clicks += 1
+                        break
+        time.sleep(0.55)
+    if circles:
+        print(f"[BattleBlock] 回到地图稳定识别：{[ (c[0], c[1]) for c in circles ]}")
+
+    live = [c for c in circles if not _node_banned(c[0], c[1])]
+    if circles and not live and _battle_block_force_best():
+        # 确认地图上眼前全是已拉黑节点 → 走共用兜底，按名单顺序选最前那个强制开打
+        pass
+    elif circles:
+        print(f"[BattleBlock] 已回到地图：共 {len(circles)} 个节点，"
+              f"{len(live)} 个可换 → 重新选另一个节点")
+    elif _battle_block_seen:
+        print("[BattleBlock] 点「再想一想」后没识别到地图节点 → 不强制开打，交回流程换节点")
+    return True
+
+
+@AgentServer.custom_action("battle_block_gate")
+class BattleBlockGate(CustomAction):
+    """pipeline「开始对局」入口：委托 _battle_gate_apply 按战斗黑名单过滤。
+
+    只读 block_battle_heroes 一个参数，与信物/驰援/资助等名单互不引用。
+    三节点全命中时解除名单最前那一项的拉黑并强制开打，防死循环。
+    """
+
+    def run(self, context, argv):
+        _param = (
+            argv.custom_action_param
+            if isinstance(argv.custom_action_param, dict)
+            else (json.loads(argv.custom_action_param)
+                  if isinstance(argv.custom_action_param, str) and argv.custom_action_param.strip()
+                  else {})
+        ) or {}
+        raw = str(_param.get("block_battle_heroes") or "")
+        block_str = "" if ("{" in raw or "}" in raw) else raw.strip()
+        _battle_gate_apply(context, block_str)
+        return True
+
+
+def _is_astro_text(text):
+    """占星术士「卜卦」面板（2026-12-24 08:09 实机卡死复盘）：
+    全程没有「选择事件 / 再想一想」，分两个阶段：
+      1) 抽卦阶段：底部提示「请点击卡牌完成卜卦」，点中间卡堆 (922,352) 依次亮出上卦、下卦；
+      2) 结果阶段：亮出卦名与绿字增益（如「巽为风 / 摸牌数+6」），底部变「请点击继续」。
+    旧逻辑既不在戏法/墨家白名单里，又被圆检测当成地图人像乱点，最后落进「临时战斗」白等 40 秒超时。
+    """
+    if "完成卜卦" in text or ("点击卡牌" in text and "卦" in text):
+        return True
+    if ("上卦" in text and "下卦" in text and
+            ("请点击继续" in text or "继续" in text or "占星术士" in text or "卜卦" in text)):
+        return True
+    return False
+
+
 @AgentServer.custom_recognition("map_event")
 class MapEventNode(CustomRecognition):
     """回答「现在有没有武将/事件要处理」：地图上还有没试过的人像节点，或者已经弹着窗"""
@@ -9675,13 +10042,23 @@ class MapEventNode(CustomRecognition):
         if os.environ.get("MJS_SHOT") and time.time() - _me_beat_at[0] > 3:
             _me_beat_at[0] = time.time()
             print("[MapEvent] 识别被调用")
-        items = _all_ocr(context)
+        incoming = getattr(argv, "image", None)
+        items = _all_ocr(context, image=incoming)
         text = " ".join(t for t, _ in items)
-        img = _canvas(getattr(argv, "image", None))
+        img = _canvas(incoming)
         if img is None:
             img = _me_snap(context)
         if img is None:
             return None
+        # 重启接管时可能已经停在小铺子里（甚至盖着资源更新弹窗）。启动链
+        # 到不了正常买信物动作，旧逻辑一路落到临时战斗空等40秒→重启→再空等。
+        # 交给 HandleMapEvent 走商店恢复：先关提示，再正常退出回地图继续挑战。
+        if _has_popup(items) or any(w in text for w in ("小铺子", "信物专区", "武将牌专区")):
+            print("[Shop] 检测到当前停在商店/更新提示 → 交给启动恢复关闭回地图")
+            return (380, 180, 500, 300)
+        battle = _map_battle_start(img)
+        if battle:
+            return battle
         # 2026-11-07 23:22 实机：战后「胜利 / 阵容」页上有 4 个圆形武将头像，
         # 被 _map_event_circles 当成人像节点 → 在这里反复「点开没弹窗」空转，
         # 每 12 秒一轮，整轮停摆 2 小时。结算页底部有金色大按钮（金色占比 >12%，
@@ -9711,13 +10088,19 @@ class MapEventNode(CustomRecognition):
         if any(w in text for w in HALL_MARKS):
             print("[MapEvent] 这是主城/战役/煮酒大厅，不是地图，让给 pipeline")
             return None
-        if "再想一想" in text and ("选择武将" in text or "选择事件" in text):
+        if "再想一想" in text and any(b in text for b in HandleMapEvent.JOIN_BTNS):
             print("[MapEvent] 已经有武将/事件弹窗开着，直接处理")
             return (EVENT_JOIN_BTN[0] - 120, EVENT_JOIN_BTN[1] - 40, 480, 80)
 
-        # 戏法三选一 / 墨家制造三选一这类面板既没有「选择事件」也没有「再想一想」，
+        # 戏法三选一 / 墨家制造三选一 / 小狗挡道这类面板既没有「选择事件」也没有「再想一想」，
         # 以前会掉进「去地图上找圆」的分支，在面板上瞎点；现在直接交给 action 处理
-        if ("戏法" in text
+        if _is_feifei_panel(context, img, text):
+            print("[MapEvent] 停在朏朏三选一，交给偶遇朏朏逻辑")
+            return (400, 120, 600, 400)
+        if _is_astro_text(text):
+            print("[MapEvent] 停在占星术士卜卦面板，交给 action 抽卦")
+            return (400, 120, 600, 400)
+        if ("戏法" in text or "被卡卡拦住" in text
                 or any(k in text for k in HandleMapEvent.MANU_KEYS)
                 or any(k in text for k in HandleMapEvent.CAMP_KEYS)):
             print("[MapEvent] 还停在事件选择面板上，直接交给 action")
@@ -9727,6 +10110,12 @@ class MapEventNode(CustomRecognition):
         # 这一行以前写成 `_canvas(...) or _me_snap(...)`，识别每次都在这里炸掉，
         # 表现就是「地图上没有人像节点可点」——人像节点其实一个都没被真正扫描过。
         # img 已在上面（结算页判定）取过，这里直接用。
+        # 记录当前层数（半小时截图汇报用）：能走到这里且不是战斗/结算/大厅，基本就是地图页
+        if time.time() - _floor_map_read["t"] > 3:
+            _floor_map_read["t"] = time.time()
+            f = _read_floor(context, image=img)
+            if f is not None:
+                _record_floor_state(f)
         circles = _map_event_circles(img)
         # 2026-11-19（游戏更新后）：地图上**已通关**的节点也是圆形人像，并且带红色
         # 「已通关」印章。以前会把它们当武将节点反复去点，点开没弹窗 → 拉黑 → 换下一个，
@@ -9743,17 +10132,42 @@ class MapEventNode(CustomRecognition):
             if len(kept) != len(circles):
                 print(f"[MapEvent] 排掉 {len(circles) - len(kept)} 个「已通关」节点，剩 {len(kept)} 个可点")
             circles = kept
-        circles, _kaka_n = _filter_kaka_circles(img, circles)
+        # 朏朏已独立成权重候选（初次/之后两项权重），它的圆不再交给通用人像扫描去点
+        try:
+            fh = _match(img, "朏朏.png", _FEIFEI_NODE_ROI, _FEIFEI_NODE_THRESHOLD)
+            if fh:
+                fx = fh[0][0] + fh[0][2] / 2.0
+                fy = fh[0][1] + fh[0][3] / 2.0
+                circles = [c for c in circles
+                           if not (abs(c[0] - fx) <= 55 and abs(c[1] - fy) <= 55)]
+        except Exception:  # noqa: BLE001
+            pass
         _me_sync_map(img)
         if os.environ.get("MJS_SHOT") and time.time() - _me_log_at[0] > 3:
             _me_log_at[0] = time.time()
             print("[MapEvent] 圆候选: " + (", ".join(
                 f"({c[0]},{c[1]})r{c[2]}细节{c[3]}" for c in circles[:6]) or "一个都没有"))
-        live = [c for c in circles if _me_tries(c[0], c[1]) < MAP_EVENT_MAX_TRY]
-        if not live:
+        live = [c for c in circles if not _node_banned(c[0], c[1])]
+        w = _load_weights()
+        dec = _pick_special_location(context, img, w, circles=live)
+        if dec and dec.get("kind") == "icon":
+            # 统一池里图标与人像同池比分，图标分更高则本轮人像让位（图标节点在 next 里自会处理）
             return None
-        cx, cy, r, std = live[0]
-        print(f"[MapEvent] 地图上还有 {len(live)} 个人像节点，先试 ({cx},{cy}) 细节 {std}")
+        if not live:
+            # 本层圆全被跳过拉黑：从已记录的历史候选里按权重从高到低兜底强开，防卡死
+            with _map_event_lock:
+                seen = sorted(_map_event_seen.values(), key=lambda x: -x[0])
+            if seen and time.time() - _map_event_fb_ts[0] > 90:
+                sc0, cx, cy, label0 = seen[0]
+                _node_wlog(f"[MapEvent] 候选全被跳过拉黑 → 按权重从高到低兜底选「{label0}」(权重{sc0}) ({cx},{cy})", 60)
+                return (cx - 25, cy - 25, 50, 50)
+            return None
+        if dec and dec.get("kind") == "portrait":
+            dx, dy = dec["cx"], dec["cy"]
+            cx, cy, r, std = min(live, key=lambda c: abs(c[0] - dx) + abs(c[1] - dy))
+            _node_wlog(f"[MapEvent] 特殊地点池选中人像（{dec['label']}），点开 ({cx},{cy})", 20)
+        else:
+            cx, cy, r, std = live[0]
         return (cx - r, cy - r, 2 * r, 2 * r)
 
 
@@ -9761,7 +10175,7 @@ class MapEventNode(CustomRecognition):
 class HandleMapEvent(CustomAction):
     """点开人像节点 → 读标题 → 参与或跳过 → 回地图。永远返回 True，失败交给 pipeline 兜底。"""
 
-    JOIN_BTNS = ("选择武将", "选择事件")
+    JOIN_BTNS = ("选择武将", "选择事件", "开始对局")
     SKIP_BTNS = ("再想一想",)
     # 「疯疯老道」= 左慈的戏法：界面只有「请选择一种戏法」三选一，
     # 既没有「选择事件」也没有「再想一想」，老逻辑把它当成"点开没弹窗"，反复空点到超时。
@@ -9774,6 +10188,24 @@ class HandleMapEvent(CustomAction):
     DISH_FIRST_Y = 200        # 第一行标题中心（1280 画布），行距约 122
     DISH_LAST_Y = 200         # 上次点中的 y，方便日志里对坐标
 
+    # 「小狗挡道 / 卡卡」这类界面是**竖向**三选一（三行，不是三列），每行写成
+    # 「拒绝投喂-消耗0碎银」这种标题 + 两行效果说明，底部那句「被卡卡拦住了，要帮助他吗？」
+    # 只是提示、不是按钮。这里既没有「选择事件」也没有「再想一想」，老逻辑会去点 (812,607)
+    # 那个空位置，每隔几秒点一次、点到整条任务超时中止（实测连挂 5 次重启）。
+    KAKA_MARK = "被卡卡拦住了"
+    KAKA_ROI = (300, 120, 700, 400)
+    KAKA_MAX = 3          # 最多花碎银 3 次（「慷慨解囊」有 60% 概率让界面再开一次）
+    # 优先级：绝不选「拒绝投喂」（50% 概率随机删掉牌堆一半的牌，能把好局直接打废）；
+    # 「慷慨解囊」只花 100 碎银、60% 还能再抽一次，性价比最好；碎银真不够再退到「出手阔绰」。
+    KAKA_ORDER = ("慷慨解囊", "出手阔绰", "拒绝投喂")
+    # 2026-11-08 13:33 实机：面板换了套说法，三行标题变成
+    #   贪心一爪-消耗0碎银（100% 随机删牌堆 2 张）
+    #   随便给点-消耗10碎银（50% 回1体力 / 50% 得小百菜，30% 再选一次）
+    #   随便给点-消耗5碎银 （50% 加2张牌 / 50% 无事，20% 再选一次）
+    # 老 KAKA_ORDER 一个都匹配不到 → 「三行都没认出来，不动」→ 每 2 秒空转死循环。
+    # 改成按「消耗N碎银」里的数字排：愿意花钱的先选（10 > 5），0 碎银的删牌留到最后。
+    KAKA_COST_RE = re.compile(r"消耗\s*(\d+)\s*碎银")
+
     # 「墨家巨子」点进去是「请选择一种制造」的竖向三选一（2026-11-05 22:40 实机卡死 5 次才发现）：
     #   制造一：战法增伤-1，获得技能【何以家为】
     #   制造二：杀的伤害-3，获得技能【苦肉计】
@@ -9783,14 +10215,20 @@ class HandleMapEvent(CustomAction):
     MANU_KEYS = ("选择一种制造", "一种制造", "墨子的制造")
     MANU_ROI = (330, 130, 640, 330)     # 三行标题 + 效果说明
     MANU_PREFER = ("何以家为", "奇画策算")   # 优先级：先制造一，再制造三
+    MANU_BLOCK_DEFAULT = (
+        "乐不思蜀", "太平要术", "飞升太虚", "美人", "运筹帷幄", "末代秦王",
+        "山有扶苏", "路转峰回", "色变振恐", "耆年韧甲", "姗姗来迟", "凤落金牢", "苦肉计",
+    )  # 绝对不能选的技能；界面 block_manu_skills 可随时增删
+    MANU_BLOCK_SCORE = -1000000             # 黑名单扣分，确保只要还有非黑名单项就绝不会选到
     MANU_FIRST_Y = 200                  # 第一行标题中心（1280 画布），行距约 122
+
 
     # 「安营驻寨」（营帐休息）是**横排**三选一，2026-11-13 07:40 实机卡在「⏳ 等界面加载」：
     #   【广纳贤才】失去 8 枚太平百钱，随机添加 1 张武将牌至牌堆
     #   【固本培元】将体力上限变为当前体力值两倍
     #   【养精蓄锐】回复 4 点体力
-    # 既没有「选择事件」也没有「再想一想」 →
-    # 不在 dish / manu 任一分支 → 分派到「临时战斗」后一个节点都不命中，白等。
+    # 既没有「选择事件」也没有「再想一想」，也没有「消耗N碎银」字样 →
+    # 不在 dish / manu / kaka 任一分支 → 分派到「临时战斗」后一个节点都不命中，白等。
     # 取舍：这个全屏场景把左侧武将卡盖住了，**读不到当前体力**。
     # 「固本培元」满血时是上限翻倍（9/9→18）很赚，但半血时（10/22→上限砍到 20）是亏的，
     # 读不到就不赌 —— 固定拿【养精蓄锐】(+4 体力)，任何状态下都不亏。
@@ -9817,8 +10255,8 @@ class HandleMapEvent(CustomAction):
                 break
         for attempt in (1, 2):
             if hit:
-                cx = max(20, min(1260, hit[1][0] + hit[1][2] // 2))
-                cy = max(20, min(690, hit[1][1] + hit[1][3] // 2 + 28))
+                cx = hit[1][0] + hit[1][2] // 2
+                cy = hit[1][1] + hit[1][3] // 2 + 28
                 print(f"[MapEvent] 点安营选项 ({cx},{cy})（第 {attempt} 次）")
             else:
                 cx, cy = self.CAMP_FALLBACK
@@ -9836,6 +10274,57 @@ class HandleMapEvent(CustomAction):
                 if hit:
                     break
         print("[MapEvent] 安营驻寨面板两次都没点掉，交给 pipeline 兜底")
+        return True
+
+    def _is_kaka(self, text):
+        return self.KAKA_MARK in text or text.count("消耗") >= 2
+
+    def _pick_kaka(self, context):
+        """竖向三选一：优先认老词（慷慨解囊/出手阔绰/拒绝投喂），
+        认不到就按「消耗N碎银」的数字挑（花钱多 = 收益好，0 碎银是删牌，垫最后）。"""
+        rows = _all_ocr(context, self.KAKA_ROI)
+        pos = {}
+        costs = []          # [(碎银, 行中心 y)]
+        for t, box in rows:
+            for name in self.KAKA_ORDER:
+                if name in t and name not in pos:
+                    pos[name] = box[1] + box[3] // 2
+            m = self.KAKA_COST_RE.search(str(t).replace(" ", ""))
+            if m:
+                costs.append((int(m.group(1)), box[1] + box[3] // 2))
+        if not pos and not costs:
+            # 一行都没认出来说明已经不在这个界面了，别再拿固定坐标乱点（那是之前卡死的原因）
+            print("[MapEvent] 三行选项一个都没认出来，应该已经离开这个界面，不动")
+            return True
+        now = time.time()
+        recent = [x for x in _kaka_log if now - x[0] < 180]
+        over = len(recent) >= self.KAKA_MAX
+        target, label = None, ""
+        if over:
+            # 花够次数了：挑最便宜的一行（新版面板就是 0 碎银的「贪心一爪」）
+            if costs:
+                _c, target = min(costs, key=lambda x: x[0])
+                label = f"消耗{_c}碎银（次数已用尽，选最低档）"
+            else:
+                print(f"[MapEvent] 小狗挡道已经选过 {len(recent)} 次，改走「拒绝投喂」")
+        if target is None and pos:
+            for name in self.KAKA_ORDER:
+                if name in pos:
+                    target, label = pos[name], name
+                    break
+        if target is None and costs:
+            paid = [c for c in costs if c[0] > 0]
+            _c, target = max(paid, key=lambda x: x[0]) if paid else costs[0]
+            label = f"消耗{_c}碎银"
+        if target is None:
+            print("[MapEvent] 想要的那几行都没认出来，不动")
+            return True
+        print("[MapEvent] 小狗挡道三行选项：" + " / ".join(
+            [f"{n}(y={y})" for n, y in pos.items()] + [f"消耗{c}碎银(y={y})" for c, y in costs]))
+        recent.append((now, label))
+        _kaka_log[:] = recent
+        print(f"[MapEvent] 小狗挡道 → 选「{label}」@(640,{target})")
+        _me_click(context, 640, target)
         return True
 
     def _is_dish(self, text):
@@ -9884,177 +10373,309 @@ class HandleMapEvent(CustomAction):
     def _is_manu(self, text):
         return any(k in text for k in self.MANU_KEYS)
 
-    def _pick_manu(self, context):
-        """墨家巨子三选一：按「何以家为 → 奇画策算」挑一行，永远不碰「苦肉计」。
+    @classmethod
+    def _manu_block_list(cls, argv=None):
+        """读技能黑名单：优先界面参数 block_manu_skills，没传则读 profile.json，再退回默认值。"""
+        raw = ""
+        try:
+            raw = str(_param_dict(argv).get("block_manu_skills") or "")
+        except Exception:
+            pass
+        if "{" in raw or "}" in raw or not raw.strip():
+            try:
+                profile = os.path.join(os.path.dirname(CONFIG_DIR), "studio", "profile.json")
+                with open(profile, encoding="utf-8-sig") as f:
+                    vals = (json.load(f) or {}).get("values") or {}
+                raw = str((vals.get("无尽千里单骑") or {}).get("block_manu_skills") or "")
+            except Exception:
+                raw = ""
+        return [x.strip() for x in raw.replace("，", ",").split(",") if x.strip()] or list(cls.MANU_BLOCK_DEFAULT)
 
-        MANU_PREFER 里两个技能都是用户点名可拿的；制造二给的是【苦肉计】，
-        代价「杀的伤害-3」，不在白名单里，所以只在两个都没认出来时按几何点第一行。
+    def _pick_manu(self, context, argv=None):
+        """墨家巨子三选一：逐行高倍 OCR 读出「制造X + 负面属性 + 技能名」，
+        统一送进 _option_score 评分选最高分，并强制排除技能黑名单里的选项。
+
+        只要还有非黑名单项就绝不点黑名单；三行全命中黑名单时（无法跳过面板）
+        退而选属性惩罚最轻的一行，避免卡死。
         """
-        rows = _ocr_up(context, self.MANU_ROI)
-        names = [t for t, _b in rows if any(k in t for k in
-                                           ("何以家为", "奇画策算", "苦肉计", "制造"))]
-        if names:
-            print("[MapEvent] 墨家制造三选一：" + " / ".join(names))
-        hit = None
-        for want in self.MANU_PREFER:
-            hit = next(((t, b) for t, b in rows if want in t), None)
-            if hit:
-                print(f"[MapEvent] 墨家制造 → 拿「{want}」")
-                break
+        blocked = self._manu_block_list(argv)
+        try:
+            context.tasker.controller.post_screencap().wait()
+            img = context.tasker.controller.cached_image
+        except RuntimeError:
+            img = None
+
+        def _read_rows():
+            rows = _ocr_up_on(context, img, self.MANU_ROI) if img is not None else []
+            names = [t for t, _b in rows if any(k in t for k in
+                                               ("何以家为", "奇画策算", "苦肉计", "制造"))]
+            if names:
+                print("[MapEvent] 墨家制造三选一：" + " / ".join(names))
+            scored = []
+            for idx in range(3):
+                y0 = self.MANU_ROI[1] + idx * 122
+                sub = (_ocr_up_on(context, img, (self.MANU_ROI[0], y0, self.MANU_ROI[2], 112))
+                       if img is not None else [])
+                text = " ".join(t for t, _b in sub)
+                label = next((b for t, b in sub if "制造" in t), None)
+                cy = label[1] + label[3] // 2 if label else y0 + 70
+                score = _option_score(text)
+                hit = next((b for b in blocked if b in text), None)
+                if hit:
+                    print(f"[MapEvent] 制造{idx + 1} 命中技能黑名单「{hit}」→ 排除")
+                    score = self.MANU_BLOCK_SCORE
+                scored.append((score, text, cy))
+            return scored
+
         for attempt in (1, 2):
-            if hit:
-                y = hit[1][1] + hit[1][3] // 2
-                print(f"[MapEvent] 点制造选项 (600,{y})（第 {attempt} 次）")
-                _me_click(context, 600, y)
+            scored = _read_rows()
+            for idx, (score, text, _y) in enumerate(scored, 1):
+                print(f"[MapEvent] 制造{idx} 得分 {score} | {text[:60]}")
+            all_blocked = all(s[0] == self.MANU_BLOCK_SCORE for s in scored)
+            if all_blocked:
+                print("[MapEvent] 三行全是黑名单技能，面板不能跳过 → 退选属性惩罚最轻的一行")
+                best = max(range(3), key=lambda i: _option_score(scored[i][1]))
             else:
-                print(f"[MapEvent] 三个技能都没认出来，按几何点第一行 (600,{self.MANU_FIRST_Y})（第 {attempt} 次）")
-                _me_click(context, 600, self.MANU_FIRST_Y)
+                best = max(range(3), key=lambda i: scored[i][0])
+                if len({s[0] for s in scored}) == 1:
+                    for want in self.MANU_PREFER:
+                        hit_i = next((i for i, s in enumerate(scored)
+                                      if want in s[1] and s[0] != self.MANU_BLOCK_SCORE), None)
+                        if hit_i is not None:
+                            best = hit_i
+                            break
+            score, text, y = scored[best]
+            print(f"[MapEvent] 墨家制造 → 选制造{best + 1}（得分 {score}）点 (600,{y})（第 {attempt} 次）")
+            _me_click(context, 600, y)
             time.sleep(_jitter(1.2))
             left = " ".join(t for t, _ in _all_ocr(context))
             if not self._is_manu(left):
                 print("[MapEvent] 墨家制造面板已关闭")
                 return True
             print("[MapEvent] 制造面板还在，重新读一遍再点")
-            rows = _ocr_up(context, self.MANU_ROI)
-            hit = None
-            for want in self.MANU_PREFER:
-                hit = next(((t, b) for t, b in rows if want in t), None)
-                if hit:
-                    break
+            try:
+                context.tasker.controller.post_screencap().wait()
+                img = context.tasker.controller.cached_image
+            except RuntimeError:
+                pass
         print("[MapEvent] 墨家制造面板两次都没点掉，交给 pipeline 兜底")
         return True
 
-    # v3.0.13（2026-12-14 10:22~18:37 实机）：从「进入普通战斗」失败重启后画面停在**竞技场**，
-    # 这里把「开始匹配」当成事件三选一选项一路乱点 8 小时，之后又飘到「个人中心」；
-    # 人像节点全点不开、全被拉黑 —— 而 `map_stall` 要求能读到「当前挑战：N层」，非地图页它完全看不见。
-    # 千里面地图才有必要点人像：认到竞技场/个人中心就点右上回旋标退回上一层，交给 pipeline 重走入。
-    OFF_MAP_MARKS = (
-        ("竞技场", ("开始匹配", "创建队伍", "巅峰竞技场", "竞技商店")),
-        ("个人中心", ("个人中心", "收藏进度")),
-    )
+    def _is_astro(self, text):
+        return _is_astro_text(text)
 
-    def _off_map(self, text):
-        for page, keys in self.OFF_MAP_MARKS:
-            if any(k in text for k in keys):
-                return page
-        return ""
+    def _pick_astro(self, context):
+        """占星术士卜卦：抽卦阶段点中间卡堆两次，结果阶段点底部「请点击继续」(640,628) 关面板。
+        结果阶段绝不再点中间卡位 (922,352)，避免面板关闭后误点到地图上的武将卡打开详情页。
+        """
+        for step in range(1, 7):
+            if _stopping():
+                return True
+            text = " ".join(t for t, _ in _all_ocr(context))
+            if "完成卜卦" in text or ("点击卡牌" in text and "卦" in text):
+                print(f"[Astro] 卜卦抽卡阶段 → 点中间卡堆 (922,352)（第 {step} 步）")
+                _me_click(context, 922, 352)
+                time.sleep(_jitter(0.8))
+                continue
+            if self._is_astro(text) or "请点击继续" in text and "上卦" in text:
+                # 点底部提示文字区域，不碰上方卡牌与中间卦象区
+                pt = None
+                for t, b in _all_ocr(context, (420, 590, 440, 80)):
+                    if "继续" in t or "卜卦" in t:
+                        pt = (b[0] + b[2] // 2, b[1] + b[3] // 2)
+                        break
+                x, y = pt or (640, 628)
+                print(f"[Astro] 卜卦结果已出 → 点「请点击继续」({x},{y}) 关闭面板（第 {step} 步）")
+                _me_click(context, x, y)
+                time.sleep(_jitter(0.8))
+                left = " ".join(t for t, _ in _all_ocr(context))
+                if not self._is_astro(left) and not ("上卦" in left and "下卦" in left):
+                    print("[Astro] 卜卦面板已关闭，交回地图流程")
+                    return True
+                continue
+            print("[Astro] 卜卦面板已关闭，交回正常流程")
+            return True
+        print("[Astro] 卜卦面板连点仍未关闭，交回 pipeline 兜底")
+        return True
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
         items = _all_ocr(context)
         text = " ".join(t for t, _ in items)
-        page = self._off_map(text)
-        if page:
-            print(f"[MapEvent] 这是「{page}」页，不是千里面地图 → 点右上回旋标退回，不在这里点")
-            _me_click(context, *DP_QIANLI_BACK)
-            time.sleep(1.4)
+        if _has_popup(items):
+            print("[Shop] 启动恢复：先关闭挡住界面的资源更新提示")
+            items = _shop_clear_update_popup(context, items)
+            text = " ".join(t for t, _ in items)
+        if any(w in text for w in ("小铺子", "信物专区", "武将牌专区")):
+            print("[Shop] 启动恢复：检测到已在小铺子 → 走正常关店流程回地图")
+            _shop_exit_to_map(context)
             return True
+        if _is_feifei_panel(context, _me_snap(context), text):
+            print("[MapEvent] 识别到朏朏三选一，转交朏朏专用选择")
+            return FeifeiPick().run(context, argv)
         if self._is_dish(text):
             return self._pick_dish(context)
         if self._is_manu(text):
-            return self._pick_manu(context)
+            return self._pick_manu(context, argv)
         if self._is_camp(text):
             return self._pick_camp(context)
-        popped = any(b in text for b in self.SKIP_BTNS)
+        if self._is_astro(text):
+            return self._pick_astro(context)
+        if self._is_kaka(text):
+            print("[MapEvent] 这是竖向三选一（小狗挡道），按优先级选一行")
+            return self._pick_kaka(context)
+        popped = any(b in text for b in self.SKIP_BTNS + self.JOIN_BTNS) or _map_battle_start(_me_snap(context))
+        force_take = False
 
         if popped:
             # 弹窗已经开着（可能是上一个动作点开的，也可能是任务启动时就停在这）
             print("[MapEvent] 弹窗已经开着，不再点地图")
         else:
             img = _me_snap(context)
-            circles, _kaka_n = _filter_kaka_circles(img, _map_event_circles(img))
-            live = [c for c in circles if _me_tries(c[0], c[1]) < MAP_EVENT_MAX_TRY]
+            live = [c for c in _map_event_circles(img) if not _node_banned(c[0], c[1])]
             if not live:
-                print("[MapEvent] 地图上没有人像节点可点（可能已经进事件了）")
-                return True
-            cx, cy, r, std = live[0]
-            _me_bump(cx, cy)
-            _map_event_last[0], _map_event_last[1] = cx, cy
-            print(f"[MapEvent] 点开 ({cx},{cy}) 第 {_me_tries(cx, cy)} 次")
-            _me_click(context, cx, cy)
-            items = _all_ocr(context)
-            text = " ".join(t for t, _ in items)
+                # 本层候选节点全被拉黑 = 全负分避让 → 按权重从高到低兜底选一个
+                with _map_event_lock:
+                    seen = sorted(_map_event_seen.values(), key=lambda x: -x[0])
+                if seen and time.time() - _map_event_fb_ts[0] > 90:
+                    sc0, cx, cy, label0 = seen[0]
+                    _map_event_fb_ts[0] = time.time()
+                    with _map_event_lock:
+                        _map_event_tries[_me_key(cx, cy)] = MAP_EVENT_MAX_TRY
+                    _map_event_last[0], _map_event_last[1] = cx, cy
+                    opened = False
+                    for tries in range(1, 4):
+                        print(f"[MapEvent] 本层节点全为负分避让，避不开 → 按权重从高到低选「{label0}」(权重{sc0}) ({cx},{cy}) 第{tries}/3次")
+                        _me_click(context, cx, cy)
+                        time.sleep(_jitter(0.8))
+                        items = _all_ocr(context)
+                        text = " ".join(t for t, _ in items)
+                        if (any(b in text for b in self.JOIN_BTNS + self.SKIP_BTNS)
+                                or self._is_dish(text) or self._is_astro(text) or self._is_kaka(text)):
+                            opened = True
+                            break
+                    if opened:
+                        _map_event_fallback_used[0] = True
+                        force_take = True
+                    else:
+                        print(f"[MapEvent] 兜底点「{label0}」3次仍未弹窗，20s 后允许再试")
+                        _map_event_fb_ts[0] = time.time() - 70
+                        return True
+                else:
+                    print("[MapEvent] 地图上没有人像节点可点（可能已经进事件了）")
+                    return True
+            else:
+                cx, cy, r, std = live[0]
+                _me_bump(cx, cy)
+                _map_event_last[0], _map_event_last[1] = cx, cy
+                print(f"[MapEvent] 点开 ({cx},{cy}) 第 {_me_tries(cx, cy)} 次")
+                _me_click(context, cx, cy)
+                items = _all_ocr(context)
+                text = " ".join(t for t, _ in items)
 
         if self._is_dish(text):
             return self._pick_dish(context)
         if self._is_manu(text):
-            return self._pick_manu(context)
+            return self._pick_manu(context, argv)
         if self._is_camp(text):
             return self._pick_camp(context)
+        if self._is_astro(text):
+            return self._pick_astro(context)
+        if self._is_kaka(text):
+            print("[MapEvent] 这是竖向三选一（小狗挡道），按优先级选一行")
+            return self._pick_kaka(context)
+        snap = _me_snap(context)
+        battle = _map_battle_start(snap)
+        if battle:
+            # 2026-12-24 23:5x 修复：预览页由 HandleMapEvent 直接点「开始对局」，
+            # 绕过了 pipeline「开始对局」节点的 battle_block_gate，黑名单一直不触发。
+            # 现在两条入口都走 _battle_gate_apply，只认 block_battle_heroes。
+            _p = argv.custom_action_param
+            if not isinstance(_p, dict):
+                try:
+                    _p = json.loads(_p) if isinstance(_p, str) and _p.strip() else {}
+                except Exception:
+                    _p = {}
+            raw = str((_p or {}).get("block_battle_heroes") or "")
+            block_str = "" if ("{" in raw or "}" in raw) else raw.strip()
+            if block_str or _battle_block_force[0]:
+                print("[MapEvent] 战斗阵容预览 → 战斗黑名单判定")
+                _battle_gate_apply(context, block_str, battle)
+                return True
+            x, y, w, h = battle
+            if not _stopping():
+                print("[MapEvent] 战斗阵容预览 → 开始对局")
+                _me_click(context, x + w//2, y + h//2)
+            return True
         has_join = any(b in text for b in self.JOIN_BTNS)
 
         has_skip = any(b in text for b in self.SKIP_BTNS)
         if not (has_join or has_skip) and not (
-                self._is_dish(text) or self._is_manu(text) or self._is_camp(text)):
-            # v3.0.9（2026-12-13 13:00 实机）：地图刚加载/刚换图的一两秒内点节点是
-            # 点不动的（触摸还没被游戏接管），当场拉黑会把一层地图的节点 15 秒内全拉黑，
-            # 之后只剩「商店门限」空转 20 分钟。这里给一次 1.5 秒的复查。
-            time.sleep(1.5)
-            text2 = " ".join(t for t, _ in _all_ocr(context))
-            if self._is_dish(text2):
-                print("[MapEvent] 等 1.5 秒后出现戏法面板 → 接着处理")
-                return self._pick_dish(context)
-            if self._is_manu(text2):
-                print("[MapEvent] 等 1.5 秒后出现墨家制造面板 → 接着处理")
-                return self._pick_manu(context)
-            if self._is_camp(text2):
-                print("[MapEvent] 等 1.5 秒后出现安营驻寨面板 → 接着处理")
-                return self._pick_camp(context)
-            if any(b in text2 for b in self.JOIN_BTNS) or any(b in text2 for b in self.SKIP_BTNS):
-                print("[MapEvent] 等 1.5 秒弹窗才开 → 接着处理")
-                text = text2
-                has_join = any(b in text for b in self.JOIN_BTNS)
-                has_skip = any(b in text for b in self.SKIP_BTNS)
-            else:
-                print("[MapEvent] 点开没有弹窗（点空了或这个节点不可选），这个位置拉黑，换下一个")
-                if _map_event_last[0]:
-                    _me_ban(*_map_event_last)
-                return True
+                self._is_dish(text) or self._is_manu(text)
+                or self._is_camp(text)):
+            print("[MapEvent] 点开没有弹窗（点空了或这个节点不可选），这个位置拉黑，换下一个")
+            if _map_event_last[0]:
+                _me_ban(*_map_event_last)
+            return True
 
-        _map_poke("event")          # 真的弹出了事件面板 = 地图上确有进展（v3.0.13 从 _me_bump 挪来）
         title = ""
         for t, _box in _all_ocr(context, EVENT_TITLE_ROI):
             if 2 <= len(t) <= 8 and not re.fullmatch(r"[0-9+\-/%]+", t):
                 title = t
                 break
         print(f"[MapEvent] 弹窗标题「{title or '没认出来'}」")
+        if "神秘修仙女" in title:
+            # 被动抓图留存画面的同时，把面板文字直接落日志，方便核对全部选项
+            try:
+                words = [t.strip() for t, _b in _all_ocr(context, (0, 0, 1280, 720)) if t.strip()]
+                print(f"[MapEvent] 神秘修仙女面板文字：{' | '.join(words[:40])}")
+            except Exception:
+                pass
         if os.environ.get("MJS_SHOT"):
             _shot_probe(context, "event_probe", items)
 
-        # 「小狗挡道」已按用户口径从选项/节点中删除，且该事件不固定在同一点位（拉黑点位无效）。
-        # 若图片识别漏网或弹窗已被别处点开，这里按标题/提示行再拦一次：绝不点任何选项或按钮。
-        page_kaka = " ".join(t for t, _ in items)
-        if "小狗挡道" in title or "被卡卡拦住" in page_kaka:
-            print("[MapEvent] 「小狗挡道」已拉黑该事件（按图片/标题识别，不依赖点位）→ 不点任何选项/按钮")
-            return True
-
-        skip = any(k in title for k in EVENT_SKIP_KEYS)
+        # 2026-12-26 用户口径：5 类人事件不再按写死名单跳过，改按权重面板对应项分数：
+        #   score >= 0 → 参与（值越大越优先去开人像）；score < 0 → 点「再想一想」跳过并拉黑位置。
+        #   全层都负分被跳过时，在 _map_event_seen 里按分数从高到低（负得最少优先）兜底。
+        w = _load_weights()
+        cat_key, cat_label = _event_node_cat(title)
+        if cat_key is not None:
+            sc = int(w.get(cat_key, 0))
+            skip = sc < 0
+            if skip and _map_event_last[0]:
+                with _map_event_lock:
+                    _map_event_seen[_me_key(*_map_event_last)] = (
+                        sc, _map_event_last[0], _map_event_last[1], cat_label)
+        else:
+            # 不在 5 类权重项里的普通人像事件：不做名单跳过，正常按参与处理
+            sc, cat_label = None, None
+            skip = False
         join = any(k in title for k in EVENT_JOIN_KEYS)
-        # 同一个位置第二次点开还跳过，说明这层没别的能走了，再跳就永远推不动
-        tries_now = _me_tries(*_map_event_last) if _map_event_last[0] else 1
-
-        if skip:
-            # 用户口径（11-04 11:04）：左慈（疯疯老道）这类纯负面的一律不选，能跳就跳，
-            # 不再「这层只剩它了 → 硬着头皮选」。跳过的同时把该节点拉黑，别同层反复点开空转。
+        if skip and not force_take:
             if has_skip:
-                print(f"[MapEvent] 「{title}」负面事件 → 不选，点「再想一想」跳过")
+                print(f"[MapEvent] 「{title}」({cat_label}) 权重={sc} < 0 → 不选，点「再想一想」跳过")
                 if _map_event_last[0]:
                     _me_ban(*_map_event_last)
                 _me_click(context, *EVENT_SKIP_BTN)
                 return True
-            # 已经进了戏法三选一（面板没有返回按钮、也没有「再想一想」），退不出去只能选最稳的
-            print(f"[MapEvent] 「{title}」已进戏法面板，退不出去，只能选最稳的那项")
+            print(f"[MapEvent] 「{title}」权重={sc} 但无返回键，只能按稳妥规则处理")
+        elif skip:
+            print(f"[MapEvent] 「{title}」({cat_label}) 权重={sc} 为负，但其余节点均已避让 → 按权重兜底选它")
+        elif not has_join:
+            print(f"[MapEvent] 「{title}」只认到再想一想，返回地图")
+        elif "开始对局" in text:
+            print(f"[MapEvent] 「{title}」→ 开始对局")
+        elif cat_key is not None:
+            print(f"[MapEvent] 「{title}」({cat_label}) 权重={sc} ≥ 0 → 参与")
         elif join:
             print(f"[MapEvent] 「{title}」值得选（有收益）→ 参与")
         else:
-            print(f"[MapEvent] 「{title}」没见过，按参与处理")
+            print(f"[MapEvent] 「{title}」按左侧选择按钮参与")
 
         if has_join:
             _me_click(context, *EVENT_JOIN_BTN)
-        elif has_skip:
+        else:
             # 只有「再想一想」说明是纯展示界面，点它回地图
             _me_click(context, *EVENT_SKIP_BTN)
-        else:
-            print("[MapEvent] 既没有「选择事件」也没有「再想一想」，不点任何位置，交给后续节点")
         return True
 
 
@@ -10067,7 +10688,10 @@ EVENT_EFFECT_Y = (583, 626)         # 效果说明那一行，判色只看它
 EVENT_TAP_Y = 588                   # 点选项时用的纵坐标（框内中线）
 EVENT_GREEN = 15                    # G-R 大于它算绿：实测绿 +49 / 红 -118，中间空得很
 # 这些字样只在战斗界面出现。战斗底部手牌区同样是「三段都有字」，不排除会把手牌当选项点
-EVENT_NOT_THREE = ("离开中", "托管", "结束回合", "本回合", "投降", "手牌")
+EVENT_NOT_THREE = ("离开中", "托管", "结束回合", "本回合", "投降", "手牌", "下一步", "温馨提示")
+# 2026-12-26 06:17 复盘：刚进对局那一两秒手牌/HUD 还没渲染全，底部只有「B / 温馨提示：装备轩辕剑，在打出 / 0」，
+# EVENT_NOT_THREE 一个都没命中，整屏被当成三选一，乱点左列 (213,588)。真实事件三选一的标题
+# 一律带【】括号（历史日志里 40 多个事件标题全如此），据此再加一道结构校验。
 # 主城底部同样是「三段都有字」（好友/伙伴/武将/任务 + 公会聊天），实测整页被当成三选一，
 # 反复点中部四张卡（竞技/房间/战役/煮酒），2026-11-14 08:47 就这么空转 164 秒起不了千里。
 # 主城专属词命中 2 个以上就判定为主城、不参与三选一。
@@ -10080,13 +10704,262 @@ EVENT_BAD = (
     ("删除", 22), ("失去", 12), ("减少", 15), ("降低", 15),
     ("无法", 60), ("不能", 40),
 )
-# 绿字识别受光线/动画影响偶尔判 0 时，用明确的正面效果词兜底，
-# 避免「该拿的增益项」和「纯空选项」同分后误点左边第一个。
-EVENT_GOOD = (
-    ("获得技能", 18), ("体力上限+", 16), ("体力上限＋", 16),
-    ("回复", 12), ("恢复", 12), ("伤害+", 12), ("伤害＋", 12),
-    ("手牌上限+", 10), ("太平百钱+", 10), ("摸牌+", 8),
+
+# 2026-12-24 用户口径（事件选项 / 火堆选项通用）：
+# 优先选「增加杀的伤害」，坚决避开「减少杀的伤害」或「减少出杀次数」。
+OPTION_SHA_ADD_RE = re.compile(
+    r"(?:【?杀】?[的时]?伤害|出杀伤害|「杀」伤害)\s*(?:\+\s*\d+|增加|提升|提高)"
+    r"|(?<!出)杀\s*\+\s*\d+"
 )
+OPTION_SHA_SUB_RE = re.compile(
+    r"(?:【?杀】?[的时]?伤害|出杀伤害|「杀」伤害)\s*(?:[-－−—]\s*\d+|减少|降低|下降)"
+    r"|(?<!出)杀\s*[-－−—]\s*\d+"
+    r"|(?:出杀次数|出杀)\s*(?:[-－−—]\s*\d+|减少|降低|限制)"
+    r"|(?:减少|降低|限制)\s*出杀"
+    r"|将【?杀】?的伤害全部转移至战法伤害"
+    r"|(?:无法|不能|禁止)\s*出杀"
+)
+OPTION_SHA_BONUS = 1000       # 加杀伤害：压过一切绿字/小代价
+OPTION_SHA_PENALTY = -1000    # 减杀伤害/出杀次数：一票否决
+
+# 2026-12-26 05:25 用户口径：
+#   - 减少初始手牌和减少杀的伤害一样不可接受（同样 -1000 否决）；
+#   - 增加初始手牌权重仅次于出杀次数、杀的伤害（+800，低于出杀次数900/杀伤害1000）；
+#   - 获得武将牌得分为 -100（尽量少拿额外武将牌）。
+OPTION_ATTACK_ADD_BONUS = 900
+OPTION_HAND_ADD_BONUS = 800
+OPTION_HERO_CARD_SCORE = -100
+# 2026-12-26 06:41 用户口径：墨家巨子「选择技能/制造」附带的负面属性也按权重评估
+# （战法增伤-1 / 摸牌-2 / 杀的伤害-3 统一送进 _option_score）。
+# 「杀的伤害-N」已有 OPTION_SHA_SUB_RE 一票否决 -1000；战法增伤与摸牌按每点扣 200，
+# 三项都有代价时量化比较，避免只靠硬编码技能白名单。
+OPTION_ATTR_MINUS_UNIT = 200
+OPTION_ZHANFA_SUB_RE = re.compile(
+    r"(?:战法增伤|战法伤害|增伤)\s*(?:[-－−—]\s*(\d+)|减少|降低|下降)"
+)
+OPTION_DRAW_SUB_RE = re.compile(
+    r"(?:每回合)?摸牌(?:数)?\s*(?:[-－−—]\s*(\d+)|减少|降低|下降)"
+)
+
+
+# 2026-12-26 11:25 用户口径：按「武将信息」面板的 8 项战役属性逐个分开计分
+# （速度 / 初始手牌 / 摸牌 / 手牌上限 / 体力上限 / 杀的伤害 / 战法增伤 / 出杀次数），
+# 每项增、减各一档；往牌堆加牌按 战法 / 行动 / 装备 分开，行动里的 杀 / 易 单独列出。
+_ATTR_SUFFIX_ADD = r"(?:\s*[+＋]\s*\d+|\s*加\s*\d+|增加|提升|提高)"
+_ATTR_SUFFIX_SUB = r"(?:\s*[-－−—]\s*\d+|\s*减\s*\d+|减少|降低|下降|削减|限制|降为)"
+_ATTR_PREFIX_ADD = r"(?:增加|提升|提高)\s*(?:\d+\s*[张枚次点]?\s*)?"
+_ATTR_PREFIX_SUB = r"(?:减少|降低|下降|削减|限制)\s*(?:\d+\s*[张枚次点]?\s*)?"
+_ATTR_WORDS = {
+    "speed": r"速度",
+    "hand": r"初始手牌",
+    "draw": r"(?:每回合)?摸牌(?:数)?",
+    "handlimit": r"手牌上限",
+    "hplimit": r"体力上限",
+    "sha_damage": r"(?:【?杀】?[的时]?伤害|出杀伤害|「杀」伤害|(?<!出)杀(?=\s*[+＋\-－−—]))",
+    "zhanfa_damage": r"(?:战法增伤|战法伤害|增伤)",
+    "sha_count": r"(?:每回合)?出杀次数|出杀",
+}
+_ATTR_RE_ADD = {
+    k: re.compile(r"(?:" + w + r")\s*" + _ATTR_SUFFIX_ADD + r"|" + _ATTR_PREFIX_ADD + w)
+    for k, w in _ATTR_WORDS.items()
+}
+_ATTR_RE_SUB = {
+    k: re.compile(r"(?:" + w + r")\s*" + _ATTR_SUFFIX_SUB + r"|" + _ATTR_PREFIX_SUB + w
+                  + (r"|(?:无法|不能|禁止)\s*出杀" if k == "sha_count" else ""))
+    for k, w in _ATTR_WORDS.items()
+}
+
+
+def _matched_num(text):
+    m = re.search(r"\d+", str(text or ""))
+    return int(m.group(0)) if m else 1
+
+
+def _attr_add_score(text, W):
+    """逐项统计 8 项战役属性增加带来的加分。"""
+    return sum(W[f"attr_{k}_add"] for k, rx in _ATTR_RE_ADD.items() if rx.search(text))
+
+
+def _attr_sub_penalty(text, W):
+    """返回 (扣分正数, 否决分或 None)。
+
+    权重 0（或正数）不扣；负数按每点扣分（最多 4 点）；≤-1000 固定视为一票否决。
+    否决线固定 -1000，不随 option_veto_score 默认值变化（避免减少权重默认 0 时把负数全判成否决）。
+    """
+    pen = 0
+    for k, rx in _ATTR_RE_SUB.items():
+        m = rx.search(text)
+        if not m:
+            continue
+        val = W[f"attr_{k}_sub"]
+        if val >= 0:
+            continue
+        if val <= -1000:
+            return 0, val      # 一票否决：不乘点数、不叠加其它加分
+        pen += (-val) * max(1, min(_matched_num(m.group(0)), 4))
+    return pen, None
+OPTION_HAND_ADD_RE = re.compile(
+    r"初始手牌\s*(?:[+＋]\s*\d+|增加|提升|提高)"
+    r"|(?:增加|提升|提高)\s*(?:\d+\s*[张枚]?\s*)?初始手牌"
+)
+OPTION_HAND_SUB_RE = re.compile(
+    r"初始手牌\s*(?:[-－−—]\s*\d+|减少|降低|下降|削减)"
+    r"|(?:减少|降低|下降|削减)\s*(?:\d+\s*[张枚]?\s*)?初始手牌"
+)
+OPTION_ATTACK_ADD_RE = re.compile(
+    r"(?:每回合)?出杀次数\s*(?:[+＋]\s*\d+|增加|提升|提高)"
+    r"|(?:增加|提升|提高)\s*(?:\d+\s*次?\s*)?(?:每回合)?出杀次数"
+)
+OPTION_HERO_CARD_RE = re.compile(
+    r"(?:获得|添加|得到|加入|赠送|给予)\s*.{0,10}?武将牌"
+    r"|武将牌\s*(?:加入|进入|放进)\s*牌堆"
+)
+
+# 2026-12-26 09:32 用户口径：往牌堆添加「战法 / 杀 / 易」以外的牌，选项权重变 -60
+# （装备牌、武将牌、行动牌、桃、酒、符水、随机牌等一律扣分；
+#   识破、狐鸣、烈火焚城、七星祭风、夺粮劫营都是战法牌，与杀、易一样不受影响）
+OPTION_DECK_ADD_SCORE = -60
+OPTION_DECK_ADD_CLAUSE_RE = re.compile(
+    r"(?:添加|加入|放进|放入|置入)\s*(?:[\d一二三四五六七八九十]+\s*张\s*)?"
+    r"([^，。；、]{0,24}?)\s*(?:至|进|入|到)\s*(?:你与敌方|敌方|自己|己方)?牌堆"
+)
+OPTION_DECK_COPY_RE = re.compile(
+    r"复制\s*(?:并添加\s*)?牌堆中(?:的)?\s*[\d一二三四五六七八九十]*\s*张?\s*([^，。；、]{0,16})"
+)
+OPTION_DECK_ADD_ALLOW = ("战法", "杀", "易", "识破", "烈火焚城", "七星祭风", "夺粮劫营", "狐鸣",
+                         "太公六韬")   # 2026-12-26 用户确认：张良的太公六韬也是战法牌
+OPTION_DECK_ADD_BAD = ("装备", "武器", "防具", "武将", "行动", "桃", "酒",
+                       "符水", "闪", "无类型")
+
+
+_DECK_ZHANFA_NAMES = ("识破", "烈火焚城", "七星祭风", "夺粮劫营", "狐鸣", "太公六韬")
+
+
+def _card_category(card):
+    """往牌堆加牌的类别：战法 / 装备 / 杀 / 易 / 行动（含桃、酒、符水、闪等未分类牌）。"""
+    c = str(card or "").replace(" ", "")
+    if not c:
+        return "xingdong"
+    if "战法" in c or any(w in c for w in _DECK_ZHANFA_NAMES):
+        return "zhanfa"
+    if any(w in c for w in ("装备", "武器", "防具")):
+        return "equip"
+    has_sha = "杀" in c
+    has_yi = "易" in c
+    if has_sha and not has_yi:
+        return "sha"
+    if has_yi and not has_sha:
+        return "yi"
+    return "xingdong"
+
+
+def _deck_add_score(text, W):
+    """按牌类别累加往牌堆加牌的权重（含复制牌堆里的牌）。"""
+    t = str(text or "").replace(" ", "")
+    clauses = list(OPTION_DECK_ADD_CLAUSE_RE.finditer(t))
+    if not clauses:
+        clauses = list(OPTION_DECK_COPY_RE.finditer(t))
+    return sum(W["deck_" + _card_category(m.group(1)) + "_score"] for m in clauses)
+
+# 2026-12-25 16:18 用户口径（通用三选一 + 火堆共用）：
+#   +战役属性（速度/初始手牌/手牌上限/体力上限/摸牌数/出杀次数/增伤/伤害等）+100分；
+#   「转移属性」不吃这项奖励，反而按硬否决处理（哪怕游戏标了绿字也不选）。
+OPTION_CAMPAIGN_BONUS = 100
+OPTION_ATTR_TRANSFER_PENALTY = -1000
+_ATTR_WORD = (r"(?:(?<![火水木金土雷风冰毒光暗])属性|速度|初始手牌|手牌上限|体力上限|"
+              r"每回合摸牌数|摸牌数|每回合出杀次数|出杀次数|战法增伤|"
+              r"杀的伤害|出杀伤害|战法伤害|伤害)")
+OPTION_CAMPAIGN_ADD_RE = re.compile(
+    r"(?:" + _ATTR_WORD + r")\s*(?:[+＋]\s*\d+|增加|提升|提高)"
+)
+_ATTR_MOVE_WORD = r"(?:转移|转给|转至|转成|转换成|交换|重新分配|随机分配)"
+OPTION_ATTR_TRANSFER_RE = re.compile(
+    r"(?:" + _ATTR_MOVE_WORD + r").{0,12}" + _ATTR_WORD
+    + r"|" + _ATTR_WORD + r".{0,12}(?:" + _ATTR_MOVE_WORD + r")"
+)
+
+# 2026-12-26 11:31 用户口径：去掉「奸雄相邀」的特殊性，不再对「获得30太平百钱」单独加分，所有事件统一按属性/牌堆/绿字评分。
+
+# 2026-12-26 用户口径：获得/失去太平百钱按每枚权重计分，权重在面板可调：
+#   option_money_gain（默认+10/枚）：获得X太平百钱 / 太平百钱+X → +X×gain
+#   option_money_loss（默认-10/枚）：失去X太平百钱 / 太平百钱-X → +X×loss（负数即扣分）
+#   带「持续Y场」时失去总额再乘 Y（如失去5持续3场、loss=-10 → 5×3×(-10)=-150）。
+# 「失去全部/失去一半太平百钱」无具体枚数，不套此规则，仍按 EVENT_BAD 原扣分。
+COIN_LOSS_RE = re.compile(r"失去(\d+)枚?太平百钱|太平百钱[-－−](\d+)")
+COIN_GAIN_RE = re.compile(r"获得(\d+)枚?太平百钱|太平百钱[+＋](\d+)")
+COIN_ROUNDS_RE = re.compile(r"持续(\d+)场")
+MONEY_ALL_LOSS_RE = re.compile(r"失去全部太平百钱")
+MONEY_HALF_LOSS_RE = re.compile(r"失去一半太平百钱")
+MONEY_DOUBLE_RE = re.compile(
+    r"(?:太平百钱|百钱)[^，。；]{0,8}(?:翻倍|双倍)|(?:翻倍|双倍)[^，。；]{0,8}(?:太平百钱|百钱)"
+)
+
+
+def _money_score_delta(t, w):
+    """太平百钱净增减分（正加负扣）、明细列表、需从 EVENT_BAD 剔除的重复扣分词。t 需已去空格。"""
+    delta = 0
+    details = []
+    skip_bad = set()
+    gain_w = w.get("option_money_gain", 10)
+    loss_w = w.get("option_money_loss", -10)
+    for m in COIN_GAIN_RE.finditer(t):
+        n = int(m.group(1) or m.group(2))
+        pts = n * gain_w
+        delta += pts
+        details.append(f"得{n}×{gain_w}={pts:+d}")
+    for m in COIN_LOSS_RE.finditer(t):
+        n = int(m.group(1) or m.group(2))
+        tail = t[m.end():m.end() + 20]
+        rm = COIN_ROUNDS_RE.search(tail)
+        rounds = int(rm.group(1)) if rm else 1
+        pts = n * rounds * loss_w
+        delta += pts
+        details.append(f"失{n}×{rounds}场×{loss_w}={pts:+d}")
+        if loss_w < 0:
+            skip_bad.add("失去")
+    if MONEY_ALL_LOSS_RE.search(t):
+        v = w.get("option_money_all_loss", -70)
+        delta += v
+        details.append(f"失去全部{v:+d}")
+        skip_bad.update(("失去全部", "失去"))
+    if MONEY_HALF_LOSS_RE.search(t):
+        v = w.get("option_money_half_loss", -45)
+        delta += v
+        details.append(f"失去一半{v:+d}")
+        skip_bad.update(("失去一半", "失去"))
+    if MONEY_DOUBLE_RE.search(t):
+        v = w.get("option_money_double", 100)
+        delta += v
+        details.append(f"百钱翻倍{v:+d}")
+    return delta, details, skip_bad
+
+
+def _option_score(text, green=False):
+    """选项综合得分（各项权重来自 studio/weights.json，改完即时生效）。
+
+    8 项战役属性（速度/初始手牌/摸牌/手牌上限/体力上限/杀的伤害/战法增伤/出杀次数）
+    增、减各按独立权重计分；减分权重 <0 按点扣分，≤-1000 时一票否决；
+    往牌堆加牌按 战法 / 杀 / 易 / 行动 / 装备 分类计分；
+    另有 绿字、获得武将牌、转移属性、获得/失去太平百钱（每枚权重×场数）与 EVENT_BAD 代价扣分。
+    """
+    t = str(text).replace(" ", "")
+    w = _load_weights(verbose=True)
+    green_bonus = w["option_green_bonus"] if green else 0
+    if OPTION_ATTR_TRANSFER_RE.search(t):
+        return w["option_veto_score"] + green_bonus
+    sub_pen, veto = _attr_sub_penalty(t, w)
+    if veto is not None:
+        return veto + green_bonus
+    if OPTION_HERO_CARD_RE.search(t):
+        return w["option_hero_card_score"]
+    # 往牌堆加装备/行动等负分牌时直接返回该分类分（不吃绿字），沿用既有抑制口径
+    deck = _deck_add_score(t, w)
+    if deck < 0:
+        return deck
+    money_delta, _md, skip_bad = _money_score_delta(t, w)
+    # 已按独立百钱权重计分的项，不再重复吃 EVENT_BAD 里的「失去/失去全部/失去一半」
+    bad = max([s for w_, s in EVENT_BAD if w_ in t and w_ not in skip_bad] or [0])
+    return _attr_add_score(t, w) + deck + money_delta + green_bonus - bad - sub_pen
 
 
 def _event_color(img, x1, x2):
@@ -10102,44 +10975,53 @@ def _event_color(img, x1, x2):
     return float(px[:, 1].astype(int).mean() - px[:, 2].astype(int).mean())
 
 
-def _event_three_visible(context):
-    """底部三选一面板是否还在（识别与点击后复核共用同一把尺子）"""
-    page = _all_ocr(context)
-    if not page:
-        return False
-    text = " ".join(t for t, _ in page)
-    # 战斗界面底部也是「三段都有字」的手牌区，不排除的话会疯狂点手牌，
-    # 实测能连点一分多钟把整场战斗卡死
-    if any(k in text for k in EVENT_NOT_THREE):
-        return False
-    if sum(1 for k in CITY_KEYS if k in text) >= 2:
-        return False
-    y1, y2 = EVENT_BAR[1], EVENT_BAR[1] + EVENT_BAR[3]
-    width = 1280
-    hit = [0, 0, 0]
-    for _t, box in page:
-        if not (y1 <= box[1] + box[3] // 2 <= y2):
-            continue
-        cx = box[0] + box[2] // 2
-        hit[min(2, max(0, int(cx * 3 // width)))] += 1
-    # 以前要求三段全有字，但 OCR 偶尔漏掉一整段 → 识别直接判"不是三选一"、
-    # 动作层却允许两段，结果两边不一致掉进"流程未走通"。这里统一成 ≥2 段。
-    return sum(1 for n in hit if n) >= 2
-
-
 @AgentServer.custom_recognition("event_three")
 class EventThree(CustomRecognition):
-    """底部三等分的三个选项框：至少两段有字就算三选一"""
+    """底部三等分的三个选项框：三段各自都有字才算三选一"""
 
     def analyze(self, context, argv):
-        if not _event_three_visible(context):
+        incoming = getattr(argv, "image", None)
+        page = _all_ocr(context, image=incoming)
+        if not page:
             return None
+        text = " ".join(t for t, _ in page)
+        # 2026-12-24 09:12 实机：伙伴（宠物）界面底部按钮 + 右栏「技能触发概率提升3%」被当成三选一乱点，
+        # 地图页底部按钮也有同样风险；这两类界面一律不当事件三选一。
+        top_left = "".join(t for t, _ in _all_ocr(context, (40, 40, 240, 60), image=incoming))
+        is_guo = "治国之道" in text
+        if "伙伴" in top_left or "技能触发概率" in text or (
+                not is_guo and ("当前挑战" in text or "千里单骑" in text)):
+            return None
+        if _is_feifei_panel(context, _canvas(incoming), text):
+            return None     # 朏朏三选一交给专门的「偶遇朏朏」，不抢
+        # 战斗界面底部也是「三段都有字」的手牌区，不排除的话会疯狂点手牌，
+        # 实测能连点一分多钟把整场战斗卡死
+        if not is_guo and not any("坚持留下" in t for t, _ in page) and any(k in text for k in EVENT_NOT_THREE):
+            return None
+        if sum(1 for k in CITY_KEYS if k in text) >= 2:
+            return None
+        y1, y2 = EVENT_BAR[1], EVENT_BAR[1] + EVENT_BAR[3]
+        width = 1280
+        hit = [0, 0, 0]
+        titles = [0, 0, 0]
+        for _t, box in page:
+            if not (y1 <= box[1] + box[3] // 2 <= y2):
+                continue
+            cx = box[0] + box[2] // 2
+            b = min(2, max(0, int(cx * 3 // width)))
+            hit[b] += 1
+            if "【" in _t and "】" in _t:
+                titles[b] += 1
+        if sum(1 for n in hit if n) < 3:
+            return None
+        if sum(1 for n in titles if n) < 2 and not any("坚持留下" in t for t, _ in page):
+            return None     # 至少两个选项带【】标题才算真事件（项羽事件等无括号选项除外），排除战斗 HUD/提示条
         return (EVENT_BAR[0], EVENT_BAR[1], EVENT_BAR[2], EVENT_BAR[3])
 
 
 @AgentServer.custom_action("event_choice")
 class EventChoice(CustomAction):
-    """底部三选一：绿字优先，绿字之间挑代价最小、收益最大的"""
+    """底部三选一：绿字优先，绿字之间挑代价最小的"""
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
         img = _me_snap(context)
@@ -10148,7 +11030,13 @@ class EventChoice(CustomAction):
             print("[Event] 底部没读到文字，交给后续节点")
             return True
         page_text = " ".join(t for t, _ in _all_ocr(context))
-        if any(k in page_text for k in EVENT_NOT_THREE):
+        top_left = "".join(t for t, _ in _all_ocr(context, (40, 40, 240, 60)))
+        is_guo = "治国之道" in page_text
+        if "伙伴" in top_left or "技能触发概率" in page_text or (
+                not is_guo and ("当前挑战" in page_text or "千里单骑" in page_text)):
+            print("[Event] 这是伙伴/地图界面，不当三选一处理")
+            return True
+        if not is_guo and not any("坚持留下" in t for t, _ in items) and any(k in page_text for k in EVENT_NOT_THREE):
             print("[Event] 这是战斗界面（底部是手牌区），不当三选一处理")
             return True
         if sum(1 for k in CITY_KEYS if k in page_text) >= 2:
@@ -10164,978 +11052,173 @@ class EventChoice(CustomAction):
         if len(filled) < 2:
             print(f"[Event] 只读到 {len(filled)} 个选项框，不像三选一，跳过")
             return True
+        if (sum(1 for i in filled if any("【" in t and "】" in t for _y, t in buckets[i])) < 2
+                and not any("坚持留下" in t for t, _ in items)):
+            print("[Event] 选项标题没有【】括号（不是真事件三选一），跳过，不点屏幕")
+            return True
 
         mark = ("①", "②", "③")
         names = {}
         scores = {}
+        best = None
         print("[Event] 事件三选一，三个选项：")
         for i in range(3):
             if not buckets[i]:
                 continue
-            # 每列里 y 最小的那条是标题，其余是效果说明
+            # 每列里 y 最小的那条是标题，其余是效果说明（评分用全文，别截断漏掉杀伤害描述）
             rows = sorted(buckets[i])
-            title = rows[0][1][:14]
-            desc = "".join(t for _y, t in rows[1:])[:30]
-            names[i] = title
+            title = rows[0][1]
+            desc = "".join(t for _y, t in rows[1:])
+            names[i] = title[:14]
             joined = title + desc
             x1 = int(i * width / 3) + 8
             x2 = int((i + 1) * width / 3) - 8
             gr = _event_color(img, x1, x2) if img is not None else 0.0
             green = gr > EVENT_GREEN
-            pen = max([s for w, s in EVENT_BAD if w in joined] or [0])
-            bonus = max([s for w, s in EVENT_GOOD if w in joined] or [0])
-            score = (60 if green else 0) + bonus - pen
+            w_ev = _load_weights()
+            jt_clean = joined.replace(" ", "")
+            money_delta, coin_desc, skip_bad = _money_score_delta(jt_clean, w_ev)
+            pen = max([s for w, s in EVENT_BAD if w in joined and w not in skip_bad] or [0]) + max(0, -money_delta)
+            score = _option_score(joined, green)
             scores[i] = score
-            print(f"[Event]   {mark[i]} {'绿' if green else '红'} G-R={gr:+.0f} 收益+{bonus}"
-                  f" 代价扣{pen} 得分{score}"
-                  f" | {title}" + (f"：{desc}" if desc else ""))
+            tag = ""
+            jt = joined.replace(" ", "")
+            w = _load_weights()
+            if OPTION_SHA_ADD_RE.search(jt):
+                tag = " ★加杀伤害"
+            elif OPTION_HAND_SUB_RE.search(jt) or OPTION_SHA_SUB_RE.search(jt):
+                tag = " ✘减初始手牌" if OPTION_HAND_SUB_RE.search(jt) else " ✘减杀伤害/出杀次数"
+            elif OPTION_HERO_CARD_RE.search(jt):
+                tag = " ✘武将牌"
+            elif OPTION_HAND_ADD_RE.search(jt):
+                tag = " ★加初始手牌"
+            elif OPTION_ATTACK_ADD_RE.search(jt):
+                tag = " ★加出杀次数"
+            coin_log = f"（百钱{money_delta:+d}:{'+'.join(coin_desc)}）" if coin_desc else ""
+            print(f"[Event]   {mark[i]} {'绿' if green else '红'} G-R={gr:+.0f} 代价扣{pen}{coin_log} 得分{score}{tag}"
+                  f" | {title[:14]}" + (f"：{desc[:30]}" if desc else ""))
+            if best is None or score > best[0]:
+                best = (score, i, joined)
 
-        ranked = sorted(scores, key=lambda i: scores[i], reverse=True)
-        idx = ranked[0]
+        score, idx, text = best
         others = " / ".join(f"{mark[i]}{names[i]}" for i in range(3) if i != idx and i in names)
-        print(f"[Event] → 选 {mark[idx]}「{names[idx]}」（得分 {scores[idx]}）"
+        print(f"[Event] → 选 {mark[idx]}「{names[idx]}」（得分 {score}）"
               + (f"，另两个是 {others}" if others else ""))
-        # 点完必须复核面板有没有关：动画吞掉一次点击时改点次优，别原地死循环
-        for attempt, pick in enumerate(ranked[:2]):
-            if attempt:
-                print(f"[Event] 三选一面板还在，改点次优 {mark[pick]}「{names.get(pick, '')}」")
-            _me_click(context, int((pick + 0.5) * width / 3), EVENT_TAP_Y)
-            time.sleep(_jitter(0.8))
-            if not _event_three_visible(context):
-                print("[Event] 三选一面板已关闭")
-                return True
-        print("[Event] 两次都没点掉，交给 pipeline 兜底")
-        return True
-
-
-# ==================== 火堆休息：三选一，按九项候选池优先级挑 ====================
-# 实际面板是三选一：系统从下面九个候选里随机抽三个展示。
-# 旧「火堆选择」是 OCR(expected=["以逸待劳","稳中求进","固本培元","劫营速战"],
-# order_by="Expected") + Click：ROI 只盖 [85,533,519,44]（左半屏），右半选项根本读不到；
-# 而且 order_by=Expected 永远点列表第一个，认不到就点空、面板留着直到 3 秒超时。
-# 现在全宽放大 OCR 认出当前抽到的三项，按九项全局优先级从这三项里挑最高的一项，
-# 点完复查面板有没有关。
-# 用户口径（2026-12-23）：九项候选池优先级固定为
-# 秣马厉兵 > 劫营速战 > 以逸待劳 > 固本培元 > 稳中求进 > 养精蓄锐 > 积草屯粮 > 研读兵法 > 广纳贤才
-FIRE_OPTIONS = (
-    "秣马厉兵", "劫营速战", "以逸待劳", "固本培元", "稳中求进",
-    "养精蓄锐", "积草屯粮", "研读兵法", "广纳贤才",
-)
-FIRE_ROI = (0, 510, 1280, 170)      # 底部三张选项卡（标题 + 效果说明）
-FIRE_FALLBACK = (190, 588)          # OCR 全丢时点第一张卡中心
-
-
-def _fire_rows(context):
-    """火堆面板上认得出的选项 [(选项名, 标题框)]，按画布 x 从左到右。"""
-    found = []
-    seen = set()
-    for t, box in _ocr_up(context, FIRE_ROI, zoom_h=420):
-        for name in FIRE_OPTIONS:
-            if name in t and name not in seen:
-                seen.add(name)
-                found.append((name, box))
-                break
-    return sorted(found, key=lambda x: x[1][0])
-
-
-@AgentServer.custom_recognition("fire_panel")
-class FirePanel(CustomRecognition):
-    """火堆三选一面板：认到至少两个选项名才算，避免在主城/地图上误触发"""
-
-    def analyze(self, context, argv):
-        rows = _fire_rows(context)
-        if len(rows) < 2:
-            return None
-        return (FIRE_ROI[0], FIRE_ROI[1], FIRE_ROI[2], FIRE_ROI[3])
-
-
-@AgentServer.custom_action("handle_fire_choice")
-class FireChoice(CustomAction):
-    """火堆三选一：从抽到的三项里按 FIRE_OPTIONS 九项优先级挑最高，点完复核面板是否关闭。"""
-
-    def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
-        rows = _fire_rows(context)
-        if not rows:
-            print("[Fire] 火堆选项一个都没认出来，按几何点第一张卡")
-            _me_click(context, *FIRE_FALLBACK)
-            return True
-        print("[Fire] 火堆三选一：" + " / ".join(f"{n}@x={b[0]}" for n, b in rows))
-        ordered = [n for n in FIRE_OPTIONS if any(n == r[0] for r in rows)]
-        print("[Fire] 按九项优先级排序：" + " > ".join(ordered))
-        tried = set()
-        for attempt in range(min(3, max(1, len(ordered)))):
-            rows = _fire_rows(context)
-            pick = next((n for n in ordered if n not in tried and any(r[0] == n for r in rows)), None)
-            if pick is None:
-                break
-            tried.add(pick)
-            box = next(b for n, b in rows if n == pick)
-            cx = box[0] + box[2] // 2
-            cy = box[1] + box[3] // 2
-            rank = FIRE_OPTIONS.index(pick) + 1
-            print(f"[Fire] 火堆 → 选「{pick}」（候选池第 {rank}/9 位）({cx},{cy})（第 {attempt + 1} 次）")
-            _me_click(context, cx, cy)
-            time.sleep(_jitter(0.8))
-            rest = _fire_rows(context)
-            if len(rest) < 2:
-                print("[Fire] 火堆面板已关闭")
-                return True
-            print("[Fire] 火堆面板还在，换下一项再点一次")
-        print("[Fire] 几次都没点掉，交给 pipeline 兜底")
-        return True
-
-
-# ==================== 福袋分支：三组旧事件 + 九组新事件 + 2026-12-24 新增十六组 ====================
-# 用户 2026-12-23 提供的事件分支。福袋点开后按 pipeline 的福袋.next 依次试探；
-# 命中后由 handle_fubai_event 逐级读屏，按下面的分数挑当层收益最高的一项，
-# 点完复核画面是否推进。**分数越低越优先（与赠礼一致）**：10 最高、20 次选、30 兜底……同分同档。
-# 分数只在同一层内比较（不同层的选项不会同时出现在屏幕上），要改偏好直接调数字即可，不必动逻辑。
-FUBAI_EVENTS = {
-    "蜀汉二杰": {
-        # 注意：「张飞」现属于「战前痛饮」，不能放在这里当标题词，否则会抢流程
-        "titles": ("蜀汉二杰", "蜀汉双杰"),
-        # 2026-12-24 用户实测的完整选项树与出现顺序（分数按层级递增，不同分支不会同屏）：
-        # 第1层：还是走吧 / 看看热闹 / 上前调解
-        #   选「还是走吧」→ 第2层A：连夜抓紧赶路 / 找个客栈休息(-5钱,体+2) / 去喝一杯再说(-5钱,添3张酒)
-        #     选「连夜抓紧赶路」→ 第3层A：给钱 / 硬刚 / 装疯
-        #     选「找个客栈休息」→ 第3层B：质问 / 佯装睡着 / 求饶
-        #     选「去喝一杯再说」→ 事件结束
-        #   选「看看热闹」(速度-1,添2牌) → 第2层C：说走就走(添2酒) / 着急赶路(速度+2,体-1) / 不会喝酒(删5张【杀】)
-        #     选「说走就走」→ 第3层C：猪肉 / 绿豆 / 都好吃（任选其一后结束）
-        #     选「着急赶路」或「不会喝酒」→ 事件结束
-        #   选「上前调解」(速度-2) → 第2层D：溜之大吉 / 苦口婆心 / 严厉斥责（任选其一后结束）
-        "pick": {
-            # ---- 第1层（初始三选一）----
-            "还是走吧": 10,        # 速度+1，删 1 青龙偃月刀 + 1 丈八蛇矛
-            "看看热闹": 20,        # 速度-1，随机添 2 张牌
-            "上前调解": 30,        # 速度-2
-            # ---- 第2层A（选「还是走吧」后）----
-            "连夜抓紧赶路": 40,    # → 第3层A（给钱 / 硬刚 / 装疯）
-            "找个客栈休息": 50,    # -5 钱，体+2；→ 第3层B（质问 / 佯装睡着 / 求饶）
-            "去喝一杯再说": 60,    # -5 钱，添 3 张酒；结束
-            # ---- 第2层C（选「看看热闹」后）----
-            "说走就走": 70,        # 添 2 酒；→ 第3层C（猪肉 / 绿豆 / 都好吃）
-            "着急赶路": 80,        # 速度+2，体力-1；结束
-            "不会喝酒": 90,        # 删 5 张【杀】；结束
-            # ---- 第3层A（选「连夜抓紧赶路」后）----
-            "给钱": 100,           # 速度+10，失去全部钱
-            "硬刚": 110,           # 【杀】伤害+2
-            "装疯": 120,           # 行动牌转随机战法牌，战法伤害转移至【杀】伤害
-            # ---- 第3层B（选「找个客栈休息」后）----
-            "质问": 130,           # 【杀】伤害+2
-            "佯装睡着": 140,       # 战法伤害+4，失全部钱
-            "求饶": 150,           # 【杀】伤害随机转其他属性，失一半钱
-            # ---- 第3层C（选「说走就走」后）----
-            "猪肉": 160,           # 战法增伤-1，得张飞信物
-            "绿豆": 170,           # 得关羽信物
-            "都好吃": 180,         # 随机添武将牌
-            # ---- 第2层D（选「上前调解」后）----
-            "溜之大吉": 190,       # 得 1 行囊
-            "苦口婆心": 200,       # 战法增伤+2
-            "严厉斥责": 210,       # 初始手牌+2
-        },
-    },
-    "仙人来访": {
-        "titles": ("仙人来访",),
-        # 用户口径：只走「不予搭理 → 径直离去」（速度+1+2，之后两战每战结束再+1），
-        # 其余分支（含原次选「帮他办事 → 上前阻拦」）全部删除，不参与识别与点击。
-        "pick": {
-            "不予搭理": 10,       # 速度+1
-            "径直离去": 20,       # 速度+2，之后 2 战每战结束速度+1
-        },
-    },
-    "汉家集市": {
-        "titles": ("汉家集市", "刘邦", "刘备"),
-        # 用户口径：主选「买一双鞋」，备选「还是走吧」；其余分支删除。
-        # 保留「一双草鞋」作入口词：第一层若先显示它，点开后才会出现买一双鞋/还是走吧。
-        "pick": {
-            "买一双鞋": 10,       # 主选项：-8 钱，速度+3
-            "还是走吧": 20,       # 备选：速度+1
-            "一双草鞋": 30,       # 入口：添 1 张【杀】
-        },
-    },
-    # ---------- 以下九组为用户新增的福袋事件 ----------
-    "造船大业": {
-        "titles": ("造船大业", "甘宁"),
-        # 2026-12-25 按真实采集【】标题校正键名与分值（效果与原口径一一对应）
-        "pick": {
-            "出钱": 10,           # 太平百钱-15，速度+4
-            "出力": 20,           # 之后 3 战每战结束 -1 体，之后速度+4
-            "不关我事": 30,       # 速度+2（原键「无视」与真实标题不符）
-        },
-    },
-    "盗贼作祟": {
-        "titles": ("盗贼作祟", "蔡文姬"),
-        "pick": {
-            "无视": 10,           # 速度+4，之后 3 战每战失 5 钱（用户指定：最高优先）
-            "帮忙追捕": 20,       # -2 体，得蔡文姬武将牌
-            "帮忙报官": 30,       # 速度-2，战法伤害+1
-        },
-    },
-    "琴弦裂帛": {
-        "titles": ("琴弦裂帛", "周瑜"),
-        "pick": {
-            "假意应允": 10,       # 速度+4，删 8 张火属性牌
-            "渡江送信": 20,       # 速度+2，-10 钱
-            "拆信偷看": 30,       # 速度-1，添 2 张「易」
-        },
-    },
-    "世子之争": {
-        "titles": ("世子之争", "扶苏"),
-        "pick": {
-            "静待时机": 10,       # 默认首选：每战结束若体力>15 与赵高战，胜后全属性+1
-            "远逃海外": 20,       # 速度+4，【杀】伤-2，战法伤+1
-            "兴兵夺权": 30,       # 默认末选（高风险）；主页缓存血量>15 时在动作里动态提到第一
-        },
-    },
-    "鸿门执剑": {
-        "titles": ("鸿门执剑", "范增"),
-        "pick": {
-            "赶紧溜走": 10,       # 速度+3，3 战后与项羽范增战（用户指定：最高优先）
-            "啊？我？": 20,       # 战法增伤+2，随机删 6 张行动牌
-            "啊我": 20,           # OCR 漏标点时的别名
-            "说干就干": 30,       # 增强 6 张装备，与刘邦樊哙战
-        },
-    },
-    "余音绕梁": {
-        "titles": ("余音绕梁", "韩娥"),
-        # 2026-12-25 按真实采集【】标题校正键名与分值（效果与原口径一一对应）
-        "pick": {
-            "另寻他法": 10,       # 失一半钱，速度+3
-            "恳请放歌退敌": 20,   # 【杀】伤+2，之后 3 战行动后弃 2 牌
-            "献己为质保她平安": 30, # 体力上限-3，3 战后韩娥入队（原键「以身担保」）
-        },
-    },
-    "醉酒奉孝": {
-        "titles": ("醉酒奉孝", "郭嘉"),
-        # 用户指定：一口回绝 > 表示质疑（兜底）> 请他喝酒（也可以选，优先度最低）
-        "pick": {
-            "一口回绝": 10,       # 速度+2（首选）
-            "表示质疑": 20,       # 2 张战法牌转行动牌（次选/兜底）
-            "请他喝酒": 30,       # -8 钱，添郭嘉武将牌（最低优先，前两项都没认到/没点动时才选）
-        },
-    },
-    "长坂孤灯": {
-        "titles": ("长坂孤灯", "赵云"),
-        # 2026-12-25 按真实采集【】标题校正键名与分值（效果与原口径一一对应）
-        "pick": {
-            "从密道撤离": 10,     # 速度+2
-            "捂住他的嘴": 20,     # 速度+1，3 战后得赵云武将牌（原键「封口」）
-            "引开追兵": 30,       # 与曹操张郃战，胜利得赵云信物
-        },
-    },
-    "战前痛饮": {
-        "titles": ("战前痛饮", "张飞"),
-        "pick": {
-            "痛饮": 10,           # 默认首选：回 1 体，之后 2 战每战结束速度+1
-            "规劝": 20,           # 默认次选：删 2 张【闪】，得张飞武将牌
-            "连夜离开": 30,       # 默认末选：得行囊；主页缓存背包满(N==M)时动态提到第一（8/8→8/9）
-        },
-    },
-    # ---------- 2026-12-24 用户新增十六组福袋事件（王异·复仇烛火内容相同只配一份） ----------
-    # titles 只放四字专属事件名，不放人名：人名（如曹操/甘宁）会出现在别的事件选项说明里，避免抢识别。
-    "治国之道": {
-        "titles": ("治国之道",),
-        # pick 的键对应【武】【仁】【法】标签字（匹配逻辑见 _fubai_options 治国之道专支）
-        "pick": {
-            "武": 10,            # 【杀】伤+2，之后 3 战手牌上限-1（延续原治国之道选武口径）
-            "仁": 20,            # 【杀】伤害全部转战法伤害
-            "法": 30,            # 李斯入队
-        },
-    },
-    "篝火狐鸣": {
-        "titles": ("篝火狐鸣",),
-        "pick": {
-            "大声恐吓": 10,      # 战法增伤-1，【杀】伤+1（用户指定：最高优先）
-            "悄悄靠近": 20,      # 添2张「狐鸣」，得30钱
-            "继续休息": 30,      # 随机删2牌，回1体
-        },
-    },
-    "遭遇黥布": {
-        "titles": ("遭遇黥布",),
-        # 2026-12-25 按真实采集【】标题校正键名与分值（效果与原口径一一对应）
-        "pick": {
-            "正面交锋": 10,      # 【杀】伤+1，与强化英布战（用户指定：最高优先）
-            "交个朋友": 20,      # 删全部休养生息，英布并肩作战
-            "躲在暗处": 30,      # 战法增伤+1
-        },
-    },
-    "垓下去留": {
-        "titles": ("垓下去留",),
-        # 2026-12-25 按真实采集【】标题校正键名与分值（效果与原口径一一对应）
-        "pick": {
-            "坚持留下": 10,      # 【杀】伤+1，与强化刘邦战（用户指定：最高优先）
-            "答应离开": 20,      # 【杀】伤害翻倍并随机转移至其他属性
-            "再等等看": 30,      # 速度随机转移至其他属性
-        },
-    },
-    "奸雄相邀": {
-        "titles": ("奸雄相邀",),
-        "pick": {
-            "谈谈条件": 10,      # 得30钱，8战后失30钱并战曹操
-            "一口答应": 20,      # 得曹操信物，8战后失去，对战强化曹操
-            "婉拒": 30,          # 连续3战每战添武将牌，之后战强化曹操
-        },
-    },
-    "重金买计": {
-        "titles": ("重金买计",),
-        # 2026-12-25 按真实采集【】标题校正键名与分值（效果与原口径一一对应）
-        "pick": {
-            "另寻他人": 10,      # 2战后得张良太公六韬（原键「换人」）
-            "讨价还价": 20,      # 连续6战每战添1陈平战法并-5钱（原键「砍价」）
-            "忍痛散财": 30,      # -40钱，添陈平6专属战法牌（原键「散财」）
-        },
-    },
-    "复仇烛火": {
-        "titles": ("复仇烛火",),
-        "pick": {
-            "承诺完成": 10,      # 复制全部行动牌加入牌堆
-            "向官府告发": 20,    # 随机删8张牌
-            "从长计议": 30,      # 连续10战每战添1张【杀】
-        },
-    },
-    "铜雀春深": {
-        "titles": ("铜雀春深",),
-        "pick": {
-            "英雄救美": 10,      # 得半数水属性牌数的钱，战曹操
-            "告知曹操": 20,      # 【杀】伤-1，添大乔武将牌
-            "旁观": 30,          # 随机删8张水属性牌
-        },
-    },
-    "虎符在手": {
-        "titles": ("虎符在手",),
-        "pick": {
-            "杀帅夺军": 10,      # -2体，复制8张装备牌
-            "威逼利诱": 20,      # 50%消耗6钱，50%失2点随机属性，复制8张行动牌
-            "晓之以理": 30,      # 速度-2，复制8张战法牌
-        },
-    },
-    "辕门射戟": {
-        "titles": ("辕门射戟",),
-        "pick": {
-            "同意赌约": 10,      # 随机2个战役属性+1（用户指定：最高优先）
-            "拒绝": 20,          # 战吕布，胜利得吕布武将牌
-            "干扰": 30,          # 战张辽，胜利得张辽武将牌
-        },
-    },
-    "窃符事泄": {
-        "titles": ("窃符事泄",),
-        "pick": {
-            "放她离开": 10,      # 3战后如姬入队
-            "夺兵符": 20,        # 战如姬信陵君，胜利得魏虎符
-            "揭发": 30,          # 添魏虎符，2战后删虎符及2张随机牌
-        },
-    },
-    "天公作法": {
-        "titles": ("天公作法",),
-        # 2026-12-25 按真实采集【】标题校正键名与分值（效果与原口径一一对应）
-        "pick": {
-            "拒绝迷信": 10,      # 无类型牌全转行动牌（用户指定：最高优先）
-            "欣然接受": 20,      # 双方各添2张符水，回2体
-            "报告朝廷": 30,      # 战三兄弟，胜利得三人武将牌（原键「上报朝廷」）
-        },
-    },
-    "锦帆夜渡": {
-        "titles": ("锦帆夜渡",),
-        "pick": {
-            "隐瞒消息": 10,      # 战法伤+1，下场战后-2体
-            "搜查船只": 20,      # 删2防具，增强4装备
-            "引开敌船": 30,      # 战曹操，胜利得甘宁武将牌
-        },
-    },
-    "老将之忧": {
-        "titles": ("老将之忧",),
-        # 2026-12-24 用户指定：上书绝对不选（pick 里保留仅供事件识别计数，动作中强制剔除、重试也不碰）
-        "pick": {
-            "吃喝": 10,          # 添2桃2酒（首选）
-            "披甲": 20,          # 随机添4装备（次选）
-            "上书": 30,          # 得40钱，【杀】伤-1（绝不选！仅用于识别占位）
-        },
-    },
-    "三顾茅庐": {
-        "titles": ("三顾茅庐",),
-        # 2026-12-24 用户指定：只能选「叫醒」并多次点，绝不去选另两项（另两项仅留作识别占位）
-        "pick": {
-            "叫醒": 10,          # 随机删2战法牌，得诸葛亮武将牌（唯一会点的选项）
-            "另寻他人": 20,      # 速度-2，得陈宫武将牌（绝不点，仅识别占位）
-            "等待": 30,          # 速度-4，得诸葛亮信物（绝不点，仅识别占位）
-        },
-    },
-    "火噬连营": {
-        "titles": ("火噬连营",),
-        # 2026-12-24 用户指定：删除「点火」选项（不再进候选），只留 换计策 > 逆风突袭
-        "pick": {
-            "换计策": 10,        # 添1张「七星祭风」（首选）
-            "逆风突袭": 20,      # 删4张火属性牌，添2张「夺粮劫营」（次选）
-        },
-    },
-}
-# 「无视」在造船大业与盗贼作祟里都存在；「拒绝」在辕门射戟与天公作法、
-# 「等待」在垓下去留与三顾茅庐、「离开」也可能是「放她离开」的子串，单凭一个词不能判定事件
-FUBAI_SHARED_OPTIONS = frozenset(("无视", "拒绝", "等待", "离开"))
-
-_FUBAI_STUCK_MAX = 4                 # 同一层连点几次没推进就停手，交给兜底
-# 2026-12-24 严格禁选事件：候选过滤后只点允许项，绝不回退到禁选项
-#   老将之忧：只点 吃喝/披甲（上书绝对不选）
-#   三顾茅庐：只点 叫醒，允许多次重复点（另寻他人/等待 绝不点）
-#   火噬连营：点火已删除（只点 换计策/逆风突袭）
-FUBAI_STRICT_ONLY = ("老将之忧", "三顾茅庐", "火噬连营")
-_fubai_strict_wait = {"log_ts": 0.0}  # 允许项暂时未 OCR 到时的节流日志时间戳
-
-
-def _fubai_strict_filter(event, opts):
-    if event == "三顾茅庐":
-        return [o for o in opts if o[1] == "叫醒"]
-    if event == "老将之忧":
-        return [o for o in opts if o[1] != "上书"]
-    if event == "火噬连营":
-        return [o for o in opts if o[1] != "点火"]
-    return list(opts)
-_fubai_stuck = [0, ""]               # [次数, 上次选项签名]
-# 2026-12-24 23:28 用户口径：蜀汉二杰固定走速度路线「还是走吧 → 连夜抓紧赶路 → 给钱」，
-# 不按太平百钱分叉（≥60 也不改选「硬刚」），由 FUBAI_EVENTS["蜀汉二杰"]["pick"] 静态分数直接决定。
-# 2026-12-24 23:25 用户口径：解除「蜀汉二杰」命中即停，改由 handle_fubai_event
-# 按已核对的完整选项树自动选点；保留下面 fail-fast 异常停任务作为安全网
-# （识别/点击/异常 bug 仍立即停止，保留现场与日志，不静默交给兜底继续跑）。
-# agent 与 studio 是父子进程，用 stdout 哨兵行通知 studio 调 stop_task()；
-# 每个任务周期只触发一次，停止标志存在时重新武装，避免刷屏或重复停。
-FUBAI_STOP_EVENTS = ()
-_fubai_stop_armed = [True]
-
-
-def _fubai_stop_now(reason):
-    """请求 studio 立即停止任务；返回本次是否真的发出停止请求。"""
-    if _stopping():
-        _fubai_stop_armed[0] = True
-        return False
-    if not _fubai_stop_armed[0]:
-        return False
-    _fubai_stop_armed[0] = False
-    print(f"[STOP_BY_EVENT] {reason}，已停止任务，请查看日志与画面", flush=True)
-    time.sleep(1.0)
-    return True
-
-
-def _fubai_stop_once(event):
-    if event not in FUBAI_STOP_EVENTS:
-        return False
-    return _fubai_stop_now(f"遇到{event}，请手动处理")
-
-
-def _fubai_bug_stop(event, reason):
-    """新功能测试期 fail-fast：识别/点击/异常出 bug 就停任务，保留现场。"""
-    _fubai_stop_now(f"新功能异常 [{event}] {reason}")
-
-
-# ==================== 地图主页血量 / 背包自动缓存（弹窗遮挡主页时供福袋事件查询） ====================
-# 2026-12-24 用户口径：「打开弹窗时是无法在主页识别的，自动记录血量和背包数据」。
-# 左卡绿色竖排三行「当前体力 / 上限」的第一行数字用 ROI [264, 430, 28, 26]（实机离线 MAA OCR 验证只出当前体力），
-# 左下第一行「背包 N/M」用 [180, 544, 88, 30]（排除下一行仓库 N/99）。
-# 采样挂在 MapNodeGuard.analyze（地图主循环每轮必扫，且点福袋图标前刚扫过），2 秒节流、直接用当前帧零额外截屏。
-MAP_HP_ROI = (263, 428, 30, 19)   # 只框第一行体力数字(y432~446)，下沿447避开下方'/'符号(y448起)，与数字颜色无关
-MAP_BAG_ROI = (180, 544, 88, 30)
-VITALS_CACHE_MAX_AGE = 1800.0     # 缓存最长有效 30 分钟（正常回地图后 2 秒内就会刷新）
-FUBAI_HP_CHOOSE_XINGBING = 15     # 世子之争：主页缓存血量 > 15 时选「兴兵夺权」
-_map_vitals = {
-    "hp": None, "bag_used": None, "bag_cap": None,
-    "ts": 0.0, "last_try": 0.0,
-}
-
-
-def _ocr_crop_on_frame(context, img, roi, zoom_h=120):
-    """在已有 1280×720 帧上裁小框放大做 OCR（不重新截屏），返回 [(文本, box_逻辑坐标)]。"""
-    x, y, w, h = [int(v) for v in roi]
-    crop = img[max(0, y):y + h, max(0, x):x + w]
-    if crop.size == 0:
-        return []
-    scale = float(zoom_h) / crop.shape[0]
-    up = cv2.resize(crop, (max(1, int(crop.shape[1] * scale)), int(zoom_h)),
-                    interpolation=cv2.INTER_CUBIC)
-    detail = context.run_recognition_direct(
-        JRecognitionType.OCR,
-        JOCR(roi=[0, 0, up.shape[1], up.shape[0]], expected=[]),
-        up,
-    )
-    out = []
-    if detail and detail.hit:
-        for r in detail.all_results or []:
-            t = (getattr(r, "text", "") or "").strip().replace(" ", "")
-            if t:
-                bx, by, bw, bh = r.box
-                out.append((t, (int(bx / scale) + x, int(by / scale) + y,
-                                int(bw / scale), int(bh / scale))))
-    return out
-
-
-def _sample_map_vitals(context, img):
-    """只在主页「当前体力」和「背包 N/M」同时清晰读到时才更新缓存（防弹窗半遮挡污染数据）。"""
-    now = time.time()
-    if now - _map_vitals["last_try"] < 2.0:
-        return
-    _map_vitals["last_try"] = now
-    try:
-        if img is None or img.shape[0] != 720 or img.shape[1] != 1280:
-            return
-        hp = None
-        hp_nums = []
-        for t, b in _ocr_crop_on_frame(context, img, MAP_HP_ROI, zoom_h=120):
-            if str(t).isdigit():
-                v = int(t)
-                cy = b[1] + b[3] / 2.0
-                # 不依赖绿字颜色（血量变色后白/红/黄字同样识别），只卡像素框位置：必须在第一行数字带内
-                if 0 <= v <= 99 and 428 <= cy <= 444:
-                    hp_nums.append((b[1], v))
-        if hp_nums:
-            hp_nums.sort()
-            hp = hp_nums[0][1]
-
-        bag_used = bag_cap = None
-        bag_hits = []
-        for t, b in _ocr_crop_on_frame(context, img, MAP_BAG_ROI, zoom_h=120):
-            s = str(t).replace(" ", "")
-            if "仓" in s or "库" in s:
-                continue
-            m = re.search(r"(\d{1,3})\s*[/|｜]\s*(\d{1,3})", s)
-            if m:
-                u, c = int(m.group(1)), int(m.group(2))
-                if 0 <= u <= c and 1 <= c <= 200:
-                    bag_hits.append((b[1], u, c))
-        if bag_hits:
-            bag_hits.sort()
-            _, bag_used, bag_cap = bag_hits[0]
-
-        if hp is not None and bag_used is not None:
-            changed = (hp != _map_vitals["hp"] or bag_used != _map_vitals["bag_used"]
-                       or bag_cap != _map_vitals["bag_cap"])
-            _map_vitals.update({
-                "hp": hp, "bag_used": bag_used, "bag_cap": bag_cap, "ts": now,
-            })
-            # 注：背包内移出信物时左下角「背包 N/M」会模糊不可读，不用 N/M 变化检测背包减少；
-            # 改由 StashXinwu 的「吕布保 3 格」实际挪出信物后触发（见 StashXinwu.run 末尾）。
-            if changed:
-                print(f"[MapVitals] 主页缓存更新：当前体力={hp}，背包={bag_used}/{bag_cap}")
-    except Exception as exc:
-        print(f"[MapVitals] 采样异常（忽略，不影响地图流程）：{exc}")
-
-
-def _cached_hp():
-    """返回 (当前体力, 缓存多少秒前记录的)；没有新鲜缓存返回 (None, 0.0)。"""
-    if _map_vitals["hp"] is None or not _map_vitals["ts"]:
-        return None, 0.0
-    age = time.time() - _map_vitals["ts"]
-    if age > VITALS_CACHE_MAX_AGE:
-        return None, age
-    return _map_vitals["hp"], age
-
-
-def _cached_bag():
-    """返回 (已用格数, 总容量, 缓存多少秒前记录的)；没有新鲜缓存返回 (None, None, 0.0)。"""
-    if _map_vitals["bag_used"] is None or _map_vitals["bag_cap"] is None or not _map_vitals["ts"]:
-        return None, None, 0.0
-    age = time.time() - _map_vitals["ts"]
-    if age > VITALS_CACHE_MAX_AGE:
-        return None, None, age
-    return _map_vitals["bag_used"], _map_vitals["bag_cap"], age
-
-
-def _boost_fubai_option(opts, key):
-    """把指定选项提到当前层第一位（分数给 0 = 最小最优先；只调当前可见 opts，不改全局静态配置）。"""
-    boosted = [(0 if o[1] == key else o[0], o[1], o[2], o[3]) for o in opts]
-    return sorted(boosted, key=lambda x: (x[0], len(x[3])))
-
-
-# ========== 福袋事件全屏 OCR 采集（只读，不改识别/点击逻辑） ==========
-# 2026-12-25：重金买计事故暴露出 pick 词表用的是用户给的简称（换人/砍价/散财），
-# 与实机选项标题（如【忍痛散财】）对不上；只修一个事件不够，需要把所有 28 个事件
-# 的真实选项页 OCR 全量留档，再逐事件核对补正 pick 键与优先级。
-# 每次 _fubai_options 拿到的全屏 OCR 都会按「当前画面命中标题」归档并去重落盘。
-FUBAI_OCR_CAPTURE_FILE = os.path.normpath(os.path.join(CONFIG_DIR, "..", "resource", "fubai_option_ocr.jsonl"))
-_fubai_capture_seen = set()
-_fubai_capture_lock = threading.Lock()
-
-
-def _fubai_capture_progress():
-    """返回 (已采到选项页的事件数, 总事件数, 是否 28 个全采齐)。
-
-    选项页必须无「确认」按钮且有效行里出现【】选项标题；结果页/无【】弹窗不算完成。
-    """
-    try:
-        done = set()
-        if os.path.exists(FUBAI_OCR_CAPTURE_FILE):
-            for line in open(FUBAI_OCR_CAPTURE_FILE, encoding="utf-8"):
-                if not line.strip():
-                    continue
-                rec = json.loads(line)
-                if not rec.get("has_confirm") and _fubai_has_bracket_line(rec.get("lines", [])):
-                    done.add(rec.get("event"))
-        total = len(FUBAI_EVENTS)
-        return len(done & set(FUBAI_EVENTS)), total, set(FUBAI_EVENTS) <= done
-    except Exception:
-        return 0, len(FUBAI_EVENTS), False
-
-
-def _fubai_has_bracket_line(lines):
-    """有效行（或传入字典列表的 ok 行）里是否出现【】/[] 标签。"""
-    for l in lines:
-        if isinstance(l, dict) and not l.get("ok", True):
-            continue
-        s = l["t"] if isinstance(l, dict) else str(l[0])
-        if ("【" in s and "】" in s) or ("[" in s and "]" in s):
-            return True
-    return False
-
-
-def _fubai_capture_page(page, probe_event):
-    """把福袋事件选项页/结果页的全屏 OCR 原文（文本+box+过滤标记）去重落盘。
-
-    无「确认」按钮的画面必须出现【】选项标签才按选项页采集（挡掉换手牌弹窗、
-    技能面板等无【】的误命中）；事件标题也只在 ok 有效行内匹配。
-    只读旁路：不返回任何值、不影响识别结果和点击动作；采集失败也不抛异常。
-    """
-    try:
-        if not page:
-            return
-        flat = [(str(t).replace(" ", "").replace("\u3000", ""), box) for t, box in page]
-        lines = []
-        sig_parts = []
-        for s, box in flat:
-            x, y, w, h = (int(v) for v in box)
-            cx, cy = x + w // 2, y + h // 2
-            ok = (len(s) <= 40 and 90 <= cy <= 650
-                  and not (cx > 985 and cy < 570) and not (cx < 125 and cy < 520))
-            lines.append({"t": s, "box": [x, y, w, h], "c": [cx, cy], "ok": ok, "len": len(s)})
-            if ok:
-                sig_parts.append(f"{s}@{x},{y}")
-        has_confirm = any(l["t"] == "确认" for l in lines)
-        if not has_confirm and not _fubai_has_bracket_line(lines):
-            return
-        ok_flat = [(l["t"], l["box"]) for l in lines if l["ok"]]
-        # 从有效行文字判定画面实际属于哪个事件（28 个事件标题互查，不依赖当前 pipeline 探针）
-        hits = []
-        for ev, conf in FUBAI_EVENTS.items():
-            for title in conf["titles"]:
-                if any(title in s for s, _ in ok_flat):
-                    hits.append((len(title), ev, title))
-                    break
-        if not hits:
-            return
-        hits.sort(reverse=True)
-        actual = hits[0][1]
-        sig = actual + "|" + "|".join(sig_parts)
-        with _fubai_capture_lock:
-            if sig in _fubai_capture_seen:
-                return
-            _fubai_capture_seen.add(sig)
-            os.makedirs(os.path.dirname(FUBAI_OCR_CAPTURE_FILE), exist_ok=True)
-            rec = {
-                "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "event": actual,
-                "titles": sorted({h[2] for h in hits}),
-                "probe_event": probe_event,
-                "has_confirm": has_confirm,
-                "lines": lines,
-            }
-            with open(FUBAI_OCR_CAPTURE_FILE, "a", encoding="utf-8") as f:
-                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            print(f"[FubaiCapture] 采集 {actual} 全屏OCR {len(lines)} 行"
-                  f"（{'结果页' if rec['has_confirm'] else '选项页'}，探针={probe_event}）")
-    except Exception as exc:
-        print(f"[FubaiCapture] 采集异常（不影响识别）: {type(exc).__name__}: {exc}")
-
-
-def _fubai_norm_text(s):
-    """福袋 OCR 文本归一化：去空白 + 形近缺笔字归位（□/囗 → 口，如「【一□答应】」=「一口答应」）。"""
-    return str(s).replace(" ", "").replace("\u3000", "").replace("□", "口").replace("囗", "口")
-
-
-_FUBAI_EFFECT_WORDS = ("速度", "删除", "添加", "失去", "获得", "太平百钱", "牌堆",
-                       "体力", "伤害", "战法", "回合", "信物", "武将牌", "每场",
-                       "之后", "随机", "持续", "与更强")
-
-
-def _fubai_title_line(s):
-    """是不是带【】的选项标题行（如【还是走吧】）；含标点或效果说明词的副作用行不算。"""
-    if not (("【" in s and "】" in s) or ("[" in s and "]" in s)):
-        return False
-    if len(s) > 16 or any(w in s for w in _FUBAI_EFFECT_WORDS):
-        return False
-    return not any(ch in s for ch in ("，", ",", "。", "：", ":"))
-
-
-_page_ocr_cache = {"ts": 0.0, "data": None}
-
-
-def _page_ocr(context, img=None, ttl=0.65):
-    """给同一轮 pipeline 的多个福袋识别节点共享的「短时效整屏 OCR」。
-
-    28 个福袋事件节点在同一轮 next 扫描里画面相同，以前每个节点各自截屏 + 全屏 OCR 2~3 次，
-    一轮下来 50~80 次 OCR 要 14~17 秒；现在 0.65 秒窗口内只截屏+OCR 一次，其余节点纯字符串匹配。
-    优先复用框架识别时传进来的 argv.image 当前帧（零额外 ADB 截图）。
-    仅用于 FubaiEvent.analyze 识别；点击后的复核仍由 handle_fubai_event 走 _all_ocr 现截现认。
-    """
-    now = time.time()
-    if _page_ocr_cache["data"] is not None and now - _page_ocr_cache["ts"] < ttl:
-        return _page_ocr_cache["data"]
-    try:
-        if img is None:
-            context.tasker.controller.post_screencap().wait()
-            raw = context.tasker.controller.cached_image
-        else:
-            raw = img
-        canvas = _canvas(raw)
-        detail = context.run_recognition_direct(
-            JRecognitionType.OCR, JOCR(roi=[0, 0, 1280, 720], expected=[]), canvas
-        )
-    except Exception as e:
-        print(f"[FubaiOCR] 整屏 OCR 异常: {e}")
-        return []
-    out = []
-    if detail and detail.hit:
-        for r in detail.all_results or []:
-            text = (getattr(r, "text", "") or "").strip().replace(" ", "")
-            if text:
-                out.append((text, tuple(r.box)))
-    _page_ocr_cache["ts"] = time.time()
-    _page_ocr_cache["data"] = out
-    return out
-
-
-def _fubai_options(context, event, page=None):
-    """当前屏幕上属于该事件的可见选项 [(分数, 名称, box, 原文)]，按分数升序（分越低越优先）。"""
-    conf = FUBAI_EVENTS.get(event)
-    if not conf:
-        return []
-    found = {}
-    title_found = {}
-    plain_found = {}
-    # 分数低的词排前面（分越低越优先）：一条 OCR 长句若同时含多个选项词，优先认低分那个
-    picks = sorted(conf["pick"].items(), key=lambda kv: kv[1])
-    if page is None:
-        page = _all_ocr(context)
-    # 全量留档所有福袋事件的选项页/结果页 OCR，供后续补正 pick 词表（保留 OCR 原文）
-    _fubai_capture_page(page, event)
-    # 结果页保护：点完选项进入结果页并弹出「确认」时，说明行（如「忍痛散财，失去40太平百钱…」）
-    # 常含选项子串，不能再当可点选项反复点，返回空让 recognition 不命中，交给 next 里的「事件确认」收尾
-    if any(_fubai_norm_text(t) == "确认" for t, _ in page):
-        return []
-    for t, box in page:
-        s = _fubai_norm_text(t)
-        if event == "治国之道":
-            # 只认卡顶的【法】【仁】【武】标签（或独立短行「武：…」），防止单字「法」匹配到「战法伤害」
-            matched_key = None
-            for bare, tag in (("武", "【武】"), ("仁", "【仁】"), ("法", "【法】")):
-                if tag in s and s.find(tag) <= 4:
-                    matched_key = bare
-                    break
-                if re.match(r"^[【\[]?" + bare + r"[】\]]?[，,、：:]", s):
-                    matched_key = bare
-                    break
-            if not matched_key:
-                continue
-            score = conf["pick"][matched_key]
-            prev = found.get(matched_key)
-            if prev is None or len(s) < len(prev[3]):
-                found[matched_key] = (score, matched_key, box, s)
-            continue
-        if not s or len(s) > 40:
-            continue
-        cx, cy = box[0] + box[2] // 2, box[1] + box[3] // 2
-        # 排除顶部状态栏、右侧武将卡/装备栏、左侧导航、底部系统栏
-        if cy < 90 or cy > 650 or (cx > 985 and cy < 570) or (cx < 125 and cy < 520):
-            continue
-        bucket = title_found if _fubai_title_line(s) else plain_found
-        for key, score in picks:
-            if key in s:
-                prev = bucket.get(key)
-                # 一个词认到多条时，取最短的那条（通常就是选项标题本身）
-                if prev is None or len(s) < len(prev[3]):
-                    bucket[key] = (score, key, box, s)
-                break
-    if event != "治国之道":
-        # 带【】的标题行优先：中间层没有「确认」按钮，上一层结果说明行仍留屏且含旧选项词
-        # （如「还是走吧，速度+1，删除牌堆中1张青龙偃月刀…」），若混进候选会先误点说明行白点一次。
-        # 本层读到标题行就只用标题行；一个都没读到时才回退普通行，防止 OCR 漏读【】。
-        ignored = [k for k in plain_found if k not in title_found]
-        if title_found and ignored:
-            print(f"[Fubai] 优先带【】标题行，忽略说明行误命中：{'、'.join(ignored)}")
-        found = title_found or plain_found
-    return sorted(found.values(), key=lambda x: (x[0], len(x[3])))
-
-
-def _fubai_title(context, event, page=None):
-    conf = FUBAI_EVENTS.get(event)
-    if not conf:
-        return False
-    if page is None:
-        page = _all_ocr(context)
-    text = " ".join(_fubai_norm_text(t) for t, _ in page)
-    return any(k in text for k in conf["titles"])
-
-
-def _fubai_sig(opts):
-    return "|".join(sorted(o[1] for o in opts))
-
-
-def _fubai_frame_diff(a, b):
-    if a is None or b is None or a.shape != b.shape:
-        return 999.0
-    try:
-        ga = cv2.resize(cv2.cvtColor(a, cv2.COLOR_BGR2GRAY), (32, 18)).astype("int16")
-        gb = cv2.resize(cv2.cvtColor(b, cv2.COLOR_BGR2GRAY), (32, 18)).astype("int16")
-        return float(np.abs(ga - gb).mean())
-    except Exception:
-        return 999.0
-
-
-@AgentServer.custom_recognition("fubai_event")
-class FubaiEvent(CustomRecognition):
-    """福袋点开后的三类事件：认到事件标题或本事件至少两个选项词才命中"""
-
-    def analyze(self, context, argv):
-        event = _param_dict(argv).get("event", "")
-        if event not in FUBAI_EVENTS:
-            return None
-        try:
-            page = _page_ocr(context, img=getattr(argv, "image", None))
-            text = " ".join(t for t, _ in page)
-            # 治国之道的【武】效果说明自带「手牌上限-1」，不能拿「手牌」当战斗页特征把它排掉
-            not_three = tuple(k for k in EVENT_NOT_THREE
-                              if not (event == "治国之道" and k == "手牌"))
-            if any(k in text for k in not_three):
-                return None
-            if sum(1 for k in CITY_KEYS if k in text) >= 2:
-                return None
-            opts = _fubai_options(context, event, page=page)
-            if not opts:
-                return None
-            if event == "仙人来访":
-                # 「径直离去」原在汉家集市也有，不能仅凭它抢先命中；
-                # 要么看到「不予搭理」，要么看到本事件标题且当层确有可点项
-                hit = any(o[1] == "不予搭理" for o in opts) or _fubai_title(context, event, page=page)
-            else:
-                # 汉家集市只剩 3 个专属选项词，认到 1 个即可命中（标题漏读也不卡）；
-                # 其余事件需标题或 ≥2 个选项词，避免「无视」这类共用词误抢流程
-                need = 1 if event == "汉家集市" else 2
-                if all(o[1] in FUBAI_SHARED_OPTIONS for o in opts):
-                    return None
-                hit = _fubai_title(context, event, page=page) or len(opts) >= need
-            if not hit:
-                return None
-            # 命中 FUBAI_STOP_EVENTS 中的事件时先请求停止、不返回识别框，避免停止生效前误点任何选项
-            if _fubai_stop_once(event):
-                return None
-            return (0, 90, 1280, 580)
-        except Exception as exc:
-            _fubai_bug_stop(event, f"识别异常 {type(exc).__name__}: {exc}")
-            return None
-
-
-@AgentServer.custom_action("handle_fubai_event")
-class HandleFubaiEvent(CustomAction):
-    """多级选项树：每帧只点当前层分数最低（最优先）的一项，点完复核画面是否变化"""
-
-    def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
-        event = _param_dict(argv).get("event", "")
-        try:
-            return self._run_event(context, event)
-        except Exception as exc:
-            _fubai_bug_stop(event, f"动作异常 {type(exc).__name__}: {exc}")
-            return True
-
-    def _run_event(self, context: Context, event: str) -> bool:
-        opts = _fubai_options(context, event)
-        if not opts:
-            print(f"[Fubai] {event} 识别命中却没读到选项")
-            _fubai_bug_stop(event, "本层没读到选项（OCR/排版疑似变化）")
-            return True
-        if event == "蜀汉二杰":
-            # 固定速度路线：还是走吧(10) → 连夜抓紧赶路(40) → 给钱(100)，不读钱数、不切硬刚
-            print(f"[Fubai] 蜀汉二杰 固定速度路线 → 本层优先「{opts[0][1]}」")
-
-        # ---------- 2026-12-24 用户定制福袋特殊规则 ----------
-        # （醉酒奉孝已按 一口回绝10 > 表示质疑20 > 请他喝酒30 静态分数排好（越低越优先），直接走默认逻辑即可）
-        if event == "世子之争":
-            # 血量 > 15 时选「兴兵夺权」；弹窗里主页血条被盖，用主页循环自动缓存的当前体力
-            hp, age = _cached_hp()
-            if hp is not None and hp > FUBAI_HP_CHOOSE_XINGBING:
-                opts = _boost_fubai_option(opts, "兴兵夺权")
-                print(f"[Fubai] 世子之争 主页缓存血量={hp}（>{FUBAI_HP_CHOOSE_XINGBING}，{age:.0f}秒前记录）"
-                      f" → 优先选「兴兵夺权」")
-            elif hp is not None:
-                print(f"[Fubai] 世子之争 主页缓存血量={hp}（≤{FUBAI_HP_CHOOSE_XINGBING}，{age:.0f}秒前记录）"
-                      f" → 按默认顺序 静待时机>远逃海外>兴兵夺权")
-            else:
-                print("[Fubai] 世子之争 暂无有效主页血量缓存 → 保守按默认顺序（不赌兴兵夺权）")
-        elif event == "战前痛饮":
-            # 背包满（已用 == 容量，如 8/8）选「连夜离开」拿新行囊扩格（变成 8/9）
-            used, cap, age = _cached_bag()
-            if used is not None and cap is not None and used >= cap:
-                opts = _boost_fubai_option(opts, "连夜离开")
-                print(f"[Fubai] 战前痛饮 主页缓存背包已满 {used}/{cap}（{age:.0f}秒前记录）"
-                      f" → 优先选「连夜离开」拿新行囊扩格")
-            elif used is not None and cap is not None:
-                print(f"[Fubai] 战前痛饮 主页缓存背包未满 {used}/{cap}（{age:.0f}秒前记录）"
-                      f" → 按默认顺序 痛饮>规劝>连夜离开")
-            else:
-                print("[Fubai] 战前痛饮 暂无有效主页背包缓存 → 保守按默认顺序")
-
-        # ---------- 2026-12-24 严格禁选规则（候选先过滤干净，连「点不动换下一项」也不会碰禁用项） ----------
-        # 老将之忧：上书绝对不选（只在 吃喝 / 披甲 里选）
-        # 火噬连营：点火已删除不选（只在 换计策 / 逆风突袭 里选）
-        # 三顾茅庐：只能选「叫醒」，允许多次重复点，另寻他人/等待 绝不点
-        strict_ev = event in FUBAI_STRICT_ONLY
-        if strict_ev:
-            raw_opts = opts
-            opts = _fubai_strict_filter(event, opts)
-            if not opts:
-                # 允许项暂时一个都没 OCR 到（或首选还没刷出来）：原地重读，绝不拿禁用项凑数、也不立即停任务
-                now_w = time.time()
-                if now_w - _fubai_strict_wait.get("log_ts", 0.0) > 8.0:
-                    _fubai_strict_wait["log_ts"] = now_w
-                    print(f"[Fubai] {event} 当前可见「{', '.join(o[1] for o in raw_opts)}」"
-                          f"里没有允许点的选项，严格不乱点，原地等下一轮重读")
-                return True
-            _fubai_strict_wait["log_ts"] = 0.0
-            dropped = [o[1] for o in raw_opts if o not in opts]
-            if dropped:
-                print(f"[Fubai] {event} 严格规则已剔除禁选项 {dropped}，本次只在 {[o[1] for o in opts]} 中选择")
-
-        _map_poke("fubai")
-        print(f"[Fubai] {event} 可见选项：" + " / ".join(f"{o[1]}({o[0]})" for o in opts))
-        sig = _fubai_sig(opts)
-        if _fubai_stuck[1] == sig:
-            _fubai_stuck[0] += 1
-        else:
-            _fubai_stuck[0], _fubai_stuck[1] = 1, sig
-        # 三顾茅庐允许多次点「叫醒」，不受默认连点 4 次未推进就停任务的限制（放宽到 80 轮兜底防死循环）
-        stuck_max = 80 if event == "三顾茅庐" else _FUBAI_STUCK_MAX
-        if _fubai_stuck[0] > stuck_max:
-            print(f"[Fubai] 同一层「{sig}」连点 {_fubai_stuck[0]} 次没推进")
-            _fubai_bug_stop(event, f"同层连点 {_fubai_stuck[0]} 次无进展")
-            return True
-
-        before = _me_snap(context)
-        candidates = opts if strict_ev else opts[:3]
-        for score, name, box, raw in candidates:
-            cx = max(20, min(1260, box[0] + box[2] // 2))
-            cy = max(20, min(690, box[1] + box[3] // 2 + 10))
-            print(f"[Fubai] {event} → 选「{name}」({cx},{cy}) 得分 {score} | {raw}")
-            _me_click(context, cx, cy)
+        # 点击位置取该列识别框的中位中心（比固定 1/6 网格更准，兼容治国之道卡片偏中间排布）
+        col_cxs = sorted(b[0] + b[2] / 2.0 for _t, b in items
+                         if min(2, max(0, int((b[0] + b[2] // 2) * 3 // width))) == idx)
+        tap_x = int(col_cxs[len(col_cxs) // 2]) if col_cxs else int((idx + 0.5) * width / 3)
+        tap_x = max(int(idx * width / 3) + 20, min(int((idx + 1) * width / 3) - 20, tap_x))
+        _me_click(context, tap_x, EVENT_TAP_Y)
+        if is_guo:
+            # 治国之道选完卡还会翻出一个「确认」按钮，顺手点掉（pipeline「事件确认」节点作兜底）
             time.sleep(_jitter(0.9))
-            after_opts = _fubai_options(context, event)
-            if strict_ev:
-                after_opts = _fubai_strict_filter(event, after_opts)
-            after = _me_snap(context)
-            if _fubai_sig(after_opts) != sig or _fubai_frame_diff(before, after) > 6.0:
-                print(f"[Fubai] 画面已推进，{event} 本层处理完成")
-                return True
-            print(f"[Fubai] 画面没变化，" + ("保留允许项等下轮继续点" if strict_ev else "改试下一项"))
-        if strict_ev:
-            # 严格禁选事件：允许项都没点动时绝不拿禁选项兜底，交回 pipeline 下一轮继续重读/重点「叫醒」
-            print(f"[Fubai] {event} 本轮允许选项点完画面未变，保留面板等下一轮继续点允许项（不碰禁选项）")
+            for t, b in _all_ocr(context):
+                if t.strip() == "确认" and b[2] < 200:
+                    cx, cy = b[0] + b[2] // 2, b[1] + b[3] // 2
+                    print(f"[Event] 治国之道 → 点确认 ({cx},{cy})")
+                    _me_click(context, cx, cy)
+                    break
+        return True
+
+
+# ==================== 火堆三选一：按效果选，优先加杀伤害 ====================
+# 2026-12-26 13:30 实测原图修正：「安营驻寨」底部实际是【3 张】等宽横条卡片（不是 4 列！），
+# 三张卡范围约为 x=[65,465] / [465,862] / [862,1265]，标题带【】在 y≈540~566，绿色效果说明在 y≈583~605。
+# 旧代码抄了老 pipeline 偏左 ROI [85,533,519,44] 再均分 4 列 (150,280,409,539)，
+# 导致：① 第 3 张真卡（标题在 x≈882）完全没被扫到；② 第 2/3 列切在卡片缝隙里读到描述碎片「百钱V」或空。
+FIRE_TITLES = ("秣马厉兵", "劫营速战", "养精蓄锐", "研读兵法", "稳中求进",
+               "积草屯粮", "以逸待劳", "广纳贤才", "固本培元")
+FIRE_BAR_ROI = (60, 525, 1160, 105)                         # 三张横条卡片整体区域
+FIRE_CARD_X = ((65, 465), (465, 862), (862, 1265))          # 三张卡片各自 x 边界
+FIRE_TAP_Y = EVENT_TAP_Y                                    # 卡片内点击纵坐标 588
+
+
+@AgentServer.custom_recognition("fire_choice")
+class FireChoice(CustomRecognition):
+    """火堆「安营驻寨」面板识别：底部三卡区域读到任一篝火选项标题即命中"""
+
+    def analyze(self, context, argv):
+        items = _all_ocr(context, FIRE_BAR_ROI)
+        hits = sum(1 for t, _b in items if any(k in t for k in FIRE_TITLES))
+        if hits >= 1:
+            return FIRE_BAR_ROI
+        return None
+
+
+@AgentServer.custom_action("fire_pick")
+class FirePick(CustomAction):
+    """火堆三选一：逐张卡片 OCR（标题+完整说明），用 _option_score 选最优，优先杀伤害"""
+
+    def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
+        img = _me_snap(context)
+        scored = []
+        for i, (x0, x1) in enumerate(FIRE_CARD_X):
+            cx_card = (x0 + x1) // 2
+            # 整卡宽度近 400px，普通 OCR 即可完整读到标题与整行描述（不再截断/串到邻列）
+            rows = _all_ocr(context, (x0, 528, x1 - x0, 100))
+            texts = sorted(rows, key=lambda r: (r[1][1], r[1][0]))
+            full = "".join(t for t, _ in texts).replace(" ", "")
+
+            # 标题只从「已知火堆标题」或「标题行带【】」里认，绝不拿描述碎片冒充选项名
+            name = next((k for k in FIRE_TITLES if k in full), "")
+            title_box = None
+            if not name:
+                for t, b in texts:
+                    cy = b[1] + b[3] // 2
+                    if 534 <= cy <= 576 and "【" in t and "】" in t:
+                        name = t.split("【", 1)[1].split("】", 1)[0]
+                        title_box = b
+                        break
+            else:
+                for t, b in texts:
+                    if name in t and b[1] + b[3] // 2 <= 576:
+                        title_box = b
+                        break
+
+            gr = _event_color(img, x0 + 15, x1 - 15) if img is not None else 0.0
+            green = gr > EVENT_GREEN
+            if name:
+                score = _option_score(full, green)
+            else:
+                score = -99999      # 本栏没认出标题视为无效，绝不误点碎片
+            jt = full
+            tag = ""
+            money_delta, coin_desc, _sb = _money_score_delta(jt.replace(" ", ""), _load_weights())
+            if money_delta:
+                tag += f" 百钱{money_delta:+d}({'/'.join(coin_desc)})"
+            if OPTION_SHA_ADD_RE.search(jt):
+                tag = " ★加杀伤害"
+            elif OPTION_HAND_SUB_RE.search(jt) or OPTION_SHA_SUB_RE.search(jt):
+                tag = " ✘减初始手牌" if OPTION_HAND_SUB_RE.search(jt) else " ✘减杀伤害/出杀次数"
+            elif OPTION_HERO_CARD_RE.search(jt):
+                tag = " ✘武将牌"
+            elif OPTION_HAND_ADD_RE.search(jt):
+                tag = " ★加初始手牌"
+            elif OPTION_ATTACK_ADD_RE.search(jt):
+                tag = " ★加出杀次数"
+            else:
+                tag = ""
+            disp_name = name or f"未识别({full[:12] or '空'})"
+            print(f"[Fire]   {i+1}「{disp_name}」{'绿' if green else ''}得分{score}{tag} | {full[:48]}")
+            # 点击位置：优先标题文字中心（实测有效），否则卡片中线
+            if title_box is not None:
+                tap_x = int(title_box[0] + title_box[2] // 2)
+                tap_y = int(title_box[1] + title_box[3] // 2) + 28
+                tap_y = max(560, min(606, tap_y))
+            else:
+                tap_x, tap_y = cx_card, FIRE_TAP_Y
+            scored.append((score if name else -99999, -i, name, cx_card, FIRE_TAP_Y, tap_x, tap_y, disp_name))
+
+        valid = [s for s in scored if s[2]]
+        if not valid:
+            print(f"[Fire] 三张卡都没认出标题，兜底点第 1 张卡片中心 ({scored[0][3]},{FIRE_TAP_Y})")
+            _me_click(context, scored[0][3], FIRE_TAP_Y)
             return True
-        print(f"[Fubai] {event} 本层三项都没点动")
-        _fubai_bug_stop(event, "本层三项都没点动（疑似选项坐标/OCR 失效）")
+        valid.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        score, _ni, _name, _cx, _cty, tx, ty, disp_name = valid[0]
+        print(f"[Fire] → 选「{disp_name}」（得分 {score}）({tx},{ty})")
+        _me_click(context, tx, ty)
         return True
 
 
@@ -11152,6 +11235,8 @@ START_MAX_TRY = 6                        # 连续点 6 次没反应就放弃
 START_RETRY_AFTER = 300                  # 放弃后隔 5 分钟再给一次机会（别永久锁死）
 _start_tries = [0]
 _start_giveup_at = [0.0]
+_start_wait_log = [0.0]
+PICK_ENTRY_PT = (1109, 397)              # 主页右侧武将卡（空位写「选择武将」）→ 点开选将面板
 
 
 # ==================== 千里单骑：无尽模式守护 ====================
@@ -11226,48 +11311,34 @@ class StartEndlessRunNode(CustomRecognition):
 
 @AgentServer.custom_recognition("start_challenge")
 class StartChallengeNode(CustomRecognition):
-    """按钮在、而且还没认输过，才算命中"""
+    """按钮在就算命中。
+
+    2026-12-26 06:03 复盘：以前冷却期直接返回 None，结果「关掉选将」的 next
+    （开始挑战/退出选将）全不命中 → 20 秒超时「流程未走通」→ 智能重启 6 连 →
+    整套重启。冷却改由 action 原地等待，识别始终命中，流程永远有落脚点。
+    """
 
     def analyze(self, context, argv):
-        if _start_giveup_at[0]:
-            if time.time() - _start_giveup_at[0] < START_RETRY_AFTER:
-                return None
-            _start_giveup_at[0] = 0.0       # 冷却到了，再试一轮
-            _start_tries[0] = 0
         if not any("开始挑战" in t for t, _b in _all_ocr(context, START_BTN_ROI)):
             return None
         return START_BTN_ROI
 
 
-# 游戏「检测到有新资源可下载是否更新？」弹窗（2026-12-14 19:49 实机）：
-# 弹在「领取奖励」上面，`领取奖励` 节点是 OCR 命中就 Click + next 指回自己，
-# 结果每 21 秒点一次被弹窗挡住的按钮，转了 4 分钟没人管；更新本身又必须点「确定」。
-# 这里把「领取奖励」的动作换成自定义：先认更新弹窗（认到就点「确定」，等同用户口径「更新」），
-# 再点领取奖励。
-UPDATE_DLG_KEYS = ("新资源", "是否更新")
-UPDATE_OK_PT = (532, 475)        # 弹窗「确定」（1280x720 画布）
-CLAIM_REWARD_PT = (640, 627)     # 「领取奖励」按钮中心（roi 544,596,192,62 的正中）
-
-
-@AgentServer.custom_action("claim_reward")
-class ClaimReward(CustomAction):
-    def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
-        all_items = _all_ocr(context)
-        text = " ".join(t for t, _ in all_items)
-        _note_xiyuan_if_seen([t for t, _ in all_items], source="ClaimReward")
-        if all(k in text for k in UPDATE_DLG_KEYS):
-            print("[Update] 认到「检测到有新资源可下载」→ 点确定，让它更新（游戏会自己重启）")
-            context.tasker.controller.post_click(*_jitter_pt(UPDATE_OK_PT)).wait()
-            time.sleep(4.0)
-            return True
-        context.tasker.controller.post_click(*_jitter_pt(CLAIM_REWARD_PT)).wait()
-        time.sleep(_jitter(1.0))
-        return True
-
-
 @AgentServer.custom_action("click_start_challenge")
 class ClickStartChallenge(CustomAction):
     def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
+        now = time.time()
+        if _start_giveup_at[0]:
+            left_wait = START_RETRY_AFTER - (now - _start_giveup_at[0])
+            if left_wait > 0:
+                if now - _start_wait_log[0] >= 30:
+                    _start_wait_log[0] = now
+                    print(f"[Start] 冷却等待中，还有 {int(left_wait)} 秒再试（不卡流程）")
+                time.sleep(3)
+                return True
+            _start_giveup_at[0] = 0.0
+            _start_tries[0] = 0
+            print("[Start] 冷却结束，再试一次开始挑战")
         _start_tries[0] += 1
         context.tasker.controller.post_click(*_jitter_pt(START_BTN_PT)).wait()
         time.sleep(_jitter(1.8))
@@ -11281,6 +11352,15 @@ class ClickStartChallenge(CustomAction):
             # 赠礼/信物记账跨局累积 → 第二局起大量「已拿过，跳过」→ 强度崩、二三十层就完蛋。
             _reset_gift_state("开始挑战")
             _pick_panel_state[0] = False
+            return True
+
+        # 2026-12-26 05:58：按钮灰不是资源不够，是武将卡空着（弹「请先选择武将」）。
+        # 这时别再傻点，点右侧武将卡重开选将面板，交给 next 里的「自定义选将」重选。
+        if "请先选择武将" in left or "选择武将" in left:
+            print("[Start] 界面提示「请先选择武将」→ 点右侧武将卡重开选将")
+            context.tasker.controller.post_click(*_jitter_pt(PICK_ENTRY_PT)).wait()
+            time.sleep(1.3)
+            _start_tries[0] = 0
             return True
 
         cost = ""
@@ -11314,10 +11394,11 @@ class ClickStartChallenge(CustomAction):
 #   · 军需月令：活动列表随时间轮换，可能不在——文字扫描找到才领，找不到跳过
 # 所有商品购买统一走 OCR：找到商品名 → 点卡片 → 弹窗(限购:0 就取消) → 最大 → N购买 → 关获得弹窗。
 
+DP_MAIN_MARKS = ("煮酒", "竞技", "好友", "武将")     # 主城特征文字
 DP_G_EXIT = (1245, 85)
 DP_GUILD_BTN = (623, 627)
 DP_GUILD_SHOP = (72, 250)
-DP_ACT_BTN = (910, 188)   # 2026-12-18：新版主城多了「问策」图标，活动左移；改点图标下方文字中心（实测 1365,284 设备）
+DP_ACT_BTN = (943, 152)
 DP_SHOP_BTN = (1000, 152)
 DP_PAINT_BTN = (1060, 152)
 DP_CAMPAIGN_BTN = (990, 405)
@@ -11332,16 +11413,8 @@ DP_CAMPAIGN_SHOP = (67, 191)
 # 新值 = adb (45,125) 换算成画布（960→1280 是 ×4/3）。
 DP_COOK_SHOP = (66, 165)
 DP_PASS_SHOP = (50, 175)
-# —— 好友送花（2026-12-16 新增）：每天给好友（小号）送 100 朵「油菜花」（= 用户说的鲜花）——
-# 实机标定（20:xx 画布 1280x720）：主城底栏好友 (714,622) → 好友面板左栏送礼 (136,501)
-# → 右下「我的道具」：先点油菜花卡片（金框）→ 点「赠送×100」→ 把油菜花拖到好友头像 (229,235)。
-FLOWER_FRIEND_BTN = (714, 622)     # 主城底栏「好友」
-FLOWER_GIFT_BTN = (136, 501)       # 好友面板左栏「送礼」
-FLOWER_GIFT100_BTN = (1157, 628)   # 送礼面板「赠送×100」（OCR 找不到按钮时的兜底）
-FLOWER_AVATAR = (229, 235)         # 好友行头像中心；拖拽落点必须压在头像上（落名字区不算）
-FLOWER_ITEM = "油菜花"              # 鲜花道具（黄色花束，剩余 6 万+）
-FLOWER_FRIEND_DEFAULT = ""          # 好友昵称不写死在代码里；由界面「送花好友」传入（留空=不核对，送给列表第一位）
 # 商店面板标题/内容区（x 范围）。用来验证「面板真的开了」——左侧常驻入口文字不在这段里。
+DP_SHOP_AREA_X = (280, 1010)
 # 商店商品网格（画布坐标）：判断滚动是否生效的取景区
 DP_SHOP_GRID = (250, 130, 780, 420)
 # 丹青阁左下角「每日礼包」（有红点=今天可领）。2026-11-01 实机：礼包按钮在左下角 x≈45,y≈470(设备)，
@@ -11356,6 +11429,7 @@ ACT_SCROLL_FROM = (90, 600)
 ACT_SCROLL_TO = (90, 260)
 DP_POPUP_X = (1050, 139)
 DP_STORE_X = (1050, 137)        # 整屏商店弹层自己的 X（战令/公会/战役/青梅商店通用，OCR 实测 1034,121 中心）
+DP_DAILY_CLAIM = (824, 533)     # 丹青阁右下「每日领取」（旁边 68元续费 是付费键，必须避开）
 # 丹青阁「丹青月令」弹层的关闭 X。2026-11-06 实机标定：物理 (828,121) → 画布 (1104,161)。
 # 这一层盖在丹青阁主页上时，G 退出 (1245,85) 和返回键都无效，只有这个 X 能关
 # —— 昨天就是因为只点 G，6 次全失败，后面战役/煮酒/战令整段被跳过。
@@ -11363,14 +11437,6 @@ DP_MONTH_X = (1104, 161)
 DP_POPUP_MAX = (778, 444)
 DP_POPUP_BUY = (521, 496)
 DP_POPUP_CANCEL = (773, 495)
-# 通用「提示」小弹窗（标题「提示」+ 一段话 + 确定/取消）。2026-12-11 实机：
-# 黄金转盘抽到皮肤满仓会弹「…会替换成丹青券×6，是否继续？」，转盘步和回主城都不认它，
-# 整轮日常就卡在活动页（回主城连败 2 次，靠人工点掉才继续）。取消键画布 (725,476)。
-DP_PROMPT_CANCEL = (725, 476)
-# 千里单骑三个页面（地图 → 主页 → 战役大厅）右上角同一个金色回旋标，
-# 点它一层层退：地图→主页→战役大厅→主城。G 图标(1245,85) 和 X 在这三层都不管用
-# （2026-12-11 实机逐点验证过），BACK 在地图页还会「结束本局」。
-DP_QIANLI_BACK = (1231, 88)
 DP_POPUP_TITLE_ROI = (330, 240, 280, 50)   # 购买弹窗左上角商品名（画布坐标，1280x720）
 DP_POPUP_BODY_ROI = (304, 176, 676, 400)   # 购买弹窗整块面板（读里面写没写「黄金」，挡掉左栏页签）
 DP_BLANK = (400, 400)
@@ -11410,7 +11476,7 @@ DP_CLAIM_SKIP = ("请及时", "完成后", "可领取", "可获得", "每日奖�
 # 2026-12-01 事故：白名单里的「兵力」在商店「黄金页」也有同名商品（用**黄金**买），
 # _buy_item 又默认点「最大」→ 一次把 792 黄金全换成兵力。兵力从此永不入白名单，
 # 任何用黄金结算的商品也只准买 1 份、绝不点「最大」。
-DAILY_BUY_ALLOW = "军令状,名将册,灵犀宝盒,天命令,天罚令,每日招募,兵力"
+DAILY_BUY_ALLOW = "军令状,名将册,灵犀宝盒,天命令,天罚令,每日招募"
 # 战令商店（花战令币）只买军令状，宝盒一个都不买。
 PASS_SHOP_ALLOW = "军令状"
 
@@ -13914,6 +13980,81 @@ def _tf_param(argv):
 # ---------- 伙伴头像模板（resource/pet/*.png，56x56） ----------
 # 2026-11-22：绝不再「逐格盲点」。用户在面板里点一只已装备的伙伴会立刻换位/顶掉，
 # 盲扫 11 格就是「所有伙伴被取消」的元凶。改成按图找格子，找不到就不动。
+_PET_TMPL = {}
+
+
+def _tf_pet_templates():
+    if _PET_TMPL:
+        return _PET_TMPL
+    base = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "..", "resource", "pet"))
+    try:
+        files = glob.glob(os.path.join(base, "*.png"))
+    except Exception:
+        files = []
+    for f in files:
+        name = os.path.splitext(os.path.basename(f))[0]
+        try:
+            img = cv2.imdecode(np.fromfile(f, np.uint8), cv2.IMREAD_COLOR)
+            if img is not None:
+                _PET_TMPL[name] = cv2.resize(img, (56, 56))
+        except Exception as e:  # noqa: BLE001
+            print(f"[TianFa] 伙伴模板读不了 {f}: {e}")
+    return _PET_TMPL
+
+
+def _tf_ncc(a, b):
+    a = a.astype(np.float32)
+    b = b.astype(np.float32)
+    a = (a - a.mean()) / (a.std() + 1e-6)
+    b = (b - b.mean()) / (b.std() + 1e-6)
+    return float((a * b).mean())
+
+
+def _tf_find_pet(context, want, img=None):
+    """在伙伴网格里按头像找 want，返回格位坐标；找不到返回 None。
+
+    只认分数最高且领先第二名 0.1 以上的那一格，模棱两可就放弃——
+    宁可不换，也不能点错格子把别的槽位伙伴顶掉。
+    """
+    aliases = TianFa.PET_ALIAS.get(want, (want,))
+    tmpls = [t for k, t in _tf_pet_templates().items()
+             if any(a in k or k in a for a in aliases)]
+    if not tmpls:
+        return None
+    if img is None:
+        img = _grab(context)
+        if img is None:
+            return None
+    img = _canvas(img)
+    if img is None:
+        return None
+    scores = []
+    for pt in TianFa.PET_CELLS:
+        x, y = pt
+        crop = img[max(0, y - 28):y + 28, max(0, x - 28):x + 28]
+        if crop.shape[0] != 56 or crop.shape[1] != 56:
+            continue
+        scores.append((max(_tf_ncc(crop, t) for t in tmpls), pt))
+    if len(scores) < 2:
+        return None
+    scores.sort(key=lambda s: s[0], reverse=True)
+    top, second = scores[0], scores[1]
+    print(f"[TianFa] 找「{want}」：最高 {top[0]:.2f} {top[1]}，次高 {second[0]:.2f}  {second[1]}")
+    if top[0] < 0.5 or top[0] - second[0] < 0.10:
+        return None
+    return top[1]
+
+
+def _tf_std_pet(raw):
+    """把面板读到的「命盘等级64级糊涂蛋」变成标准名「混沌」；认不出就返回去掉前缀的原串。"""
+    txt = (raw or "").replace(" ", "")
+    for k, als in TianFa.PET_ALIAS.items():
+        if k in txt or any(a in txt for a in als):
+            return k
+    idx = txt.rfind("级")
+    name = txt[idx + 1:] if idx >= 0 else txt
+    return re.sub(r"[^0-9A-Za-z\u4e00-\u9fa5]", "", name)
 
 
 def _tf_slot_now(context):
@@ -14576,6 +14717,7 @@ GX_MODES = set(GX_MODE_ORDER)
 GX_COL_X = (464, 595, 725, 857, 988)
 # ★ v2.9.26 实测：归隐格子中心 canvas y = 270（第一行）/ 427（第二行），行距 ~160
 GX_ROW_Y0 = 270
+GX_ROW_PITCH = 160
 GX_VIEW = (430, 150, 1262, 482)      # 网格区（3~4 行露在外面，靠滚动看完全部 7 行）
 GX_PICK = (0, 540, 1280, 180)         # 底部选将网格：第一行名字 y≈563，第二行 y≈648
 GX_TABROW = (60, 465, 1220, 34)      # 网格上方的朝代页签行（本身要横向滚动）
@@ -14997,6 +15139,19 @@ def _gx_empty_slots(context):
     return out
 
 
+def _gx_teal_at(img, pt):
+    """pt 周围 24x24 是不是还空着（青色）—— 用来验证「这一下到底放进去没有」"""
+    if img is None:
+        return False
+    x, y = int(pt[0]), int(pt[1])
+    patch = img[max(0, y - 12):y + 12, max(0, x - 12):x + 12]
+    if patch.size == 0:
+        return False
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    m = cv2.inRange(hsv, np.array([75, 105, 50]), np.array([96, 215, 170]))
+    return float(m.mean()) > 60
+
+
 GX_QUIET = {}          # 一次性提示去重（避免每格刷同一行）
 
 
@@ -15026,6 +15181,8 @@ def _gx_cell_diff(a, b):
 # 格子滚动：起点必须落在网格内容区（y 190~470）。落在标题栏 / 面板下缘 Unity 的 ScrollRect
 # 根本不接管，滑多少次都原地不动——v2.9.10 清空只清到 4 个就是这么来的。
 GX_SCROLL_X = 530                            # 列缝（464 与 595 中间）：压卡片上滑不动
+GX_SCROLL_UP = ((GX_SCROLL_X, 200), (GX_SCROLL_X, 452))      # 回到前面的行（内容下移）
+GX_SCROLL_DOWN = ((GX_SCROLL_X, 452), (GX_SCROLL_X, 200))    # 看后面的行（内容上移）
 
 
 def _gx_audit(context, tag):
@@ -15092,6 +15249,14 @@ def _gx_scroll_down(context):
     _gx_scroll_step(context, 420, down=True, tries=3)
     after = _gx_sign(context)
     return after is None or before is None or after != before
+
+
+def _gx_end_buttons(context):
+    """当前视图里的「结束归隐」按钮 bbox，先上后左"""
+    items = _ocr_up(context, GX_VIEW, zoom_h=560)
+    out = [b for t, b in items if "结束归隐" in t or ("结束" in t and "归隐" in t)]
+    out.sort(key=lambda b: (b[1] // 60, b[0]))
+    return out
 
 
 def _gx_grid_img(context):
@@ -15319,6 +15484,75 @@ def _gx_active_tab(context):
     return max(vals, key=vals.get)
 
 
+def _gx_count_slots(context):
+    """滚一遍数「结束归隐」按钮总数（= 这个模式当前已归隐多少人）"""
+    _gx_scroll_top(context)
+    n, idle = 0, 0
+    for _ in range(16):
+        if _gx_stopped():
+            break
+        btns = _gx_end_buttons(context)
+        if not btns:
+            idle += 1
+            if idle >= 2:
+                break
+        else:
+            idle = 0
+            n += len(btns)
+        _gx_scroll_down(context)
+    _gx_scroll_top(context)
+    return n
+
+
+def _gx_clear(context, tag, dry=False, keep=1, total=None):
+    """把这个模式现有的归隐武将「结束归隐」，但**至少留 keep 个**。
+
+    ★ 2026-11-29 实测的硬约束：「查看归隐」入口只挂在**有归隐记录的武将**详情页上
+      （没归隐过的武将，详情页底部只有「查看皮肤」）。所以归隐位一个都不留的话，
+      下次就再也进不了「放逐归隐」面板了 —— 每个模式必须保留至少 1 个。
+    """
+    n = 0
+    _gx_scroll_top(context)
+    idle = 0
+    for _ in range(24):
+        if _gx_stopped():
+            return n
+        btns = _gx_end_buttons(context)
+        if not btns:
+            # ★ v2.9.28：滚动后等动画停稳再取指纹判断到底；
+            #   原来直接在滚动帧里 _gx_end_buttons，OCR 认不到按钮 → idle 累加提前停，
+            #   顶部/中间残留「结束归隐」没清掉（用户抓到过），后续空格不够用。
+            before = _gx_sign(context)
+            _gx_scroll_down(context)
+            time.sleep(0.35)
+            after = _gx_sign(context)
+            if before is not None and after is not None and before == after:
+                idle += 1
+                if idle >= 2:
+                    break
+            else:
+                idle = 0
+            continue
+        idle = 0
+        if dry:
+            print(f"[GuiX] {tag} 演练：这一屏还有 {len(btns)} 个归隐位")
+            return len(btns)
+        for i, b in enumerate(btns):
+            if _gx_stopped():
+                return n
+            if keep > 0 and total and n >= max(0, total - keep):
+                print(f"[GuiX] {tag} 已清到只剩 {keep} 个（入口用），不再清")
+                return n
+            _click_box(context, b)
+            n += 1
+            time.sleep(_jitter(0.75))
+        # 点完这一屏的按钮，可能重排出新的按钮 → 下一轮循环重新检测当前屏而不翻屏
+        # （循环顶部会直接 _gx_end_buttons 再取一次）
+    if not dry:
+        print(f"[GuiX] {tag} 清掉 {n} 个归隐位（保留 {keep} 个当入口）")
+    return n
+
+
 def _gx_picker_open(context):
     """底部「选择武将归隐」面板在不在（标题条 canvas y≈415~455）"""
     txt = _gx_text(context, (430, 405, 420, 55), 300)
@@ -15531,6 +15765,10 @@ def _gx_match(pool, name):
             return pfx[0]
     scored = []
     for c in pool:
+        # 候选是另一个真实武将（例如把「曹操」当成「曹丕」的错字）时绝不猜；
+        # 只有字面本就是完整真名的才允许信任，这属于选错人而不是识错字。
+        if c != name and c in _pick_known_heroes():
+            continue
         if abs(len(c) - len(name)) > 1:
             continue
         r = SequenceMatcher(None, name, c).ratio()
@@ -15705,6 +15943,20 @@ def _gx_dyn_tap(context, dyn, order=None):
         _gx_tabs_left(context)
         reset_done = True
     return False
+
+
+def _gx_first_empty(context, tries=14):
+    """从当前视图往下滚找第一个空格。
+    ★ v2.9.20：tries 4→14 —— 4 次滚不到列表底部的空格，
+      _gx_fill 就走「替换固定坐标(464,425)」兜底、日志假记成功，
+      空格一直留着（2026-11-29 用户抓到身份模式 1 空、山河争锋 4 空）。"""
+    for _ in range(tries):
+        slots = _gx_empty_slots(context)
+        if slots:
+            return slots[0]
+        if not _gx_scroll_down(context):
+            return None   # 到底了，别再空划
+    return None
 
 
 def _gx_fill(context, tag, heroes, dry=False):
@@ -16024,6 +16276,8 @@ GX_GRADE_ORDER = ["初", "壹", "贰", "叁", "肆", "伍", "陆"]
 # 2026-12-04 实机校准（1920x1080 设备 → canvas ÷1.5 = 实测）：七档 chips 中心
 GX_GRADE_X = (653, 737, 818, 900, 983, 1069, 1152)   # 初/壹/贰/叁/肆/伍/陆
 GX_GRADE_Y = 338
+GX_GRADE_BTN = (948, 562)        # 筛选面板「确定」（点完面板自动关闭）
+GX_GRADE_CHIP = (653, 338)       # 「初」的位置，用来判断面板是否还在
 GX_FILTER_BTN = (1115, 629)      # 武将底栏「筛选」
 GX_FILTER_RESET = (753, 558)     # 筛选面板「重置」
 GX_FILTER_OK = (965, 558)        # 筛选面板「确定」
@@ -16055,7 +16309,7 @@ def _gx_hero_pool():
 
 
 def _gx_pool_match(text, pool):
-    """OCR 出来的字 → 名单里最像的那个（只认 0.62 以上，宁缺勿错）。"""
+    """OCR 出来的字 → 名单里唯一最像的那个（≥0.62，且必须拉开差距；宁缺勿错）。"""
     from difflib import SequenceMatcher
 
     t = str(text or "").strip()
@@ -16063,14 +16317,23 @@ def _gx_pool_match(text, pool):
         return None
     if t in pool:
         return t
-    best, score = None, 0.0
+    scored = []
     for c in pool:
         if abs(len(c) - len(t)) > 1:
             continue
         r = SequenceMatcher(None, t, c).ratio()
-        if r > score:
-            best, score = c, r
-    return best if score >= 0.62 else None
+        scored.append((r, c))
+    if not scored:
+        return None
+    scored.sort(reverse=True)
+    top, best = scored[0]
+    if top < 0.62:
+        return None
+    # 2026-12-25 审计：原来只取最高分，没有歧义检查；与 _gx_match 的旧坑同类。
+    # 例如「张华」的错读和「张春华」「…」分数接近时不能硬认，宁缺勿错。
+    if len(scored) > 1 and top - scored[1][0] < 0.08:
+        return None
+    return best
 
 
 def _gx_roster_names(context, pool):
@@ -16302,6 +16565,2733 @@ def main():
     AgentServer.start_up(socket_id)
     AgentServer.join()
     AgentServer.shut_down()
+
+# ==================== 合并保留：我方独有功能（自 v3.1.3 原样补回） ====================
+
+# --- 我方顶层注解常量（ast.AnnAssign，自动合并时被吞，这里补回） ---
+_xinwu_obtained: list[str] = []   # 本局拿到过的信物所属武将名（赠礼+商店统一在 _mark_xinwu_stash 记，只加不减，新局清空）
+_xinwu_tpl_cache: dict = {"sig": None, "items": {}}
+_xinwu_pending_mem: set = set()          # 本次进程已知登记过的名字，避免每格扫模板都读写硬盘
+
+
+def _unrecorded_xinwu_hits(context):
+    """底部武将栏里「信物属于未录入归属武将（25 分档）」的武将卡 [(规范名, 框)]，按选人顺位排。
+
+    让不在 cat1/cat2 名单里的未录入归属武将也能参与外层选人比顺位（否则只有名单武将
+    全不在场走 fallback 时才有机会被他补库优先选中）。黑名单(90)/已拿过(80)/高优先(10) 都不算。
+    """
+    items = _all_ocr(context, GIFT_SLOT_ROI)
+    hits, seen = [], set()
+    for text, box in items:
+        raw = (text or "").strip()
+        clean = _hero_alias(_clean_hero(raw).replace(" ", ""))
+        if not clean or "赠礼" not in raw or clean in seen:
+            continue
+        if not re.fullmatch(r"[\u4e00-\u9fa5]{2,6}", clean):
+            continue
+        if _gift_done(clean):
+            continue
+        if _reward_prio(clean, "信物") != PRIO_XINWU_UNRECORDED:
+            continue
+        seen.add(clean)
+        hits.append((clean, box))
+    hits.sort(key=lambda x: (_hero_prio(x[0]), x[1][0]))
+    return hits
+
+
+# ==================== 唯一的优先级标准（2026-11-10 19:5x 用户口径）====================
+# 主链（数字小的先拿）：
+#   高优先信物 > 高优先驰援 > 未录入归属信物 > 驰援 > 资助 > 信物 > 武将牌 > 并肩作战 > 黑名单
+#
+# 「高优先信物」（原「自定义信物」，10）= 信物名单(cat1_list)里的武将 + 他的信物
+# 「高优先驰援」（原「自定义驰援」，20）= 驰援名单(cat2_list)里的武将 + 他的驰援
+# 「未录入归属信物」（25，2026-12-25 用户口径）= 归属武将名下在模板库里一张图标都没有的信物，
+#   排在普通驰援(30)和录入了但没拿过的普通信物(50)之前；仍受黑名单(90)/已拿过(80)拦截。
+#
+# **动态降级**（用户明确要求）：某个武将的高优先信物已经拿到手 → 他不再是
+#   「高优先信物」档，他的信物回落到普通「信物」档（50），于是
+#     · 他页内不再优先点信物；
+#     · 选人顺位也自动往后掉（选人顺位 = 他身上「还能拿的最好一档」）。
+#   两个名单都在、但两边都拿过的，就只剩 资助/武将牌/并肩作战 可拿，自然排在最后。
+#
+# 历史坑（别再回退）：以前按「在 cat1 还是 cat2」分三套顺序 + 范增特例 +
+#   单人物页另一套，一共 6 套互相打架，才会出现「鲁肃该拿驰援却去点信物」。
+#   现在**只有这一个函数**：`_reward_prio()` 算出每一档的分，别处一律排序，不许再写死顺序。
+# 2026-12-24 用户口径：龙且与范增的「驰援」高于所有武将信物（含高优先信物 10 / 普通信物 50）。
+# 分设为 8：仅次于李斯本局首次资助(5)，高于高优先信物(10)；仍受黑名单(90)和已拿过(80)约束。
+CHIYUAN_TOP_XINWU = ("龙且", "范增")
+
+
+PRIO_TOP_CHIYUAN = 8     # 龙且/范增驰援（高于一切信物）
+
+
+PRIO_XINWU_UNRECORDED = 25  # 未录入归属信物（归属武将名下无模板图标，在普通驰援之前）
+
+
+_xinwu_rec_owners_cache = {"ts": 0.0, "owners": frozenset()}
+
+
+def _xinwu_recorded_owners():
+    """已入库模板图标覆盖到的归属武将集合（按模板文件名查 XINWU_OWNER 归属，2 秒缓存）。
+
+    同一武将多个名字键（如萧何《九章律》/九章律）只要有一张对应图标入库就算「已录入」。
+    """
+    now = time.time()
+    if now - _xinwu_rec_owners_cache["ts"] < 2.0:
+        return _xinwu_rec_owners_cache["owners"]
+    try:
+        stems = [f[:-4] for f in os.listdir(XINWU_TPL_DIR) if f.endswith(".png")]
+    except Exception:
+        stems = []
+    bare_map = {}
+    for k, v in XINWU_OWNER.items():
+        bare_map.setdefault(k.strip("《》"), v)
+    owners = set()
+    for t in stems:
+        hero = XINWU_OWNER.get(t) or bare_map.get(t.strip("《》")) or _shop_xinwu_owner(t)
+        if hero:
+            owners.add(_norm_hero(_hero_alias(hero)))
+    frozen = frozenset(owners)
+    _xinwu_rec_owners_cache.update({"ts": now, "owners": frozen})
+    return frozen
+
+
+def _xinwu_owner_unrecorded(name) -> bool:
+    """以归属武将为标识：该归属武将名下没有任何已入库的模板图标 → True。"""
+    h = _norm_hero(_hero_alias(name))
+    return bool(h) and h not in _xinwu_recorded_owners()
+
+
+# 2026-12-24 用户新增口径（空位最终定为 3 个）：「如果持有吕布信物，背包留下 3 个空格子」。
+# 只要本局持有吕布信物在背包，背包目标空位持续保持 3 格（旧逻辑只在刚拿到吕布那轮留 3 格，后续又被塞满）：
+#   · 地图主页左下角直接读「背包 N/M」，空位 ≥3 不开面板（零打扰）；
+#   · 空位 <3 时触发信物收纳开面板，把非 cat1 信物挪去仓库补回 3 格；
+#   · 吕布信物本身与十常侍西园账簿一样受保护，永不挪仓库。
+STASH_LVBU_HERO = "吕布"
+
+
+STASH_HOLD_LVBU_RESERVE = 3
+
+
+_stash_lvbu_in_bag = [False]      # 本局背包里已知持有吕布信物（由到手记录 + 背包扫格确认/修正）
+
+
+_stash_lvbu_due_flag = [False]    # probe 因「持有吕布且地图读得空位<3」置位，通知 stash_xinwu 执行整理
+
+
+_stash_lvbu_topup_floor = [None]  # 本层已做过一次吕布补空位的层数（防「名单内满包腾不出」导致每层反复开关背包）
+
+
+_stash_lvbu_at_first = [False]    # 已确认吕布信物就在背包第一格 (817,163)（未确认时每层最多开包归位一次）
+
+
+_stash_map_free_cache = {"ts": 0.0, "free": None}
+
+
+def _xinwu_names_of_hero(hero: str) -> list[str]:
+    """按归属武将反查代表信物名（用于直接查看「拿到过/持有哪些信物」）。"""
+    h = _norm_hero(hero)
+    names = [k for k, v in XINWU_OWNER.items() if _norm_hero(v) == h]
+    if h == "十常侍" and not names:
+        names = ["西园账簿"]
+    return names
+
+
+def _xinwu_holdings_snapshot() -> list[dict]:
+    """直接读账本返回本局拿到过的信物列表（不落盘、不开背包、零识别开销）。"""
+    with _xinwu_stash_lock:
+        heroes = list(_xinwu_obtained)
+    out = []
+    for h in heroes:
+        out.append({"hero": h, "xinwu": _xinwu_names_of_hero(h)})
+    return out
+
+
+# 信物图标模板库（图标 -> 信物名，配合 XINWU_OWNER 查归属，加速整理背包少长按）
+# 模板取 1280x720 逻辑分辨率下格子中心 48x48（half=24）内框：
+# 实测避开 ±35 外框与金框光晕后，选中/未选中自配 >=0.90、跨物品互配 <=0.25。
+XINWU_TPL_DIR = os.path.normpath(os.path.join(CONFIG_DIR, "..", "resource", "xinwu_tpl"))
+
+
+XINWU_TPL_HALF = 24
+
+
+XINWU_TPL_MIN_SCORE = 0.80
+
+
+XINWU_TPL_MIN_MARGIN = 0.08
+
+
+def _adb_config_from_profile():
+    """从 studio/profile.json 读实际配置的 adb_path / serial（MuMu 装在其它盘时也能找到）。"""
+    try:
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        pp = os.path.join(root, "studio", "profile.json")
+        if os.path.exists(pp):
+            with open(pp, encoding="utf-8") as f:
+                dev = (json.load(f).get("device") or {})
+            return str(dev.get("adb_path") or "").strip(), str(dev.get("serial") or "").strip()
+    except Exception:
+        pass
+    return "", ""
+
+
+def _adb_candidate_paths():
+    import shutil
+    prof_adb, _ = _adb_config_from_profile()
+    paths = ([prof_adb] if prof_adb else []) + list(_ADB_CANDIDATES)
+    w = shutil.which("adb")
+    if w:
+        paths.append(w)
+    seen, out = set(), []
+    for p in paths:
+        if p and p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def _xinwu_tpl_items():
+    """按需加载 resource/xinwu_tpl/*.png；目录里增删文件或改动时间变化会自动重载。"""
+    try:
+        files = sorted(f for f in os.listdir(XINWU_TPL_DIR) if f.endswith(".png"))
+    except Exception:
+        return {}
+    sig = []
+    for f in files:
+        p = os.path.join(XINWU_TPL_DIR, f)
+        try:
+            sig.append((f, os.path.getmtime(p), os.path.getsize(p)))
+        except OSError:
+            continue
+    sig = tuple(sig)
+    if _xinwu_tpl_cache["sig"] != sig:
+        items = {}
+        for f, _mt, _sz in sig:
+            p = os.path.join(XINWU_TPL_DIR, f)
+            try:
+                im = cv2.imdecode(np.fromfile(p, dtype=np.uint8), cv2.IMREAD_COLOR)
+                if im is not None and im.shape[:2] == (XINWU_TPL_HALF * 2, XINWU_TPL_HALF * 2):
+                    items[f[:-4]] = im
+            except Exception:
+                continue
+        _xinwu_tpl_cache["items"] = items
+        _xinwu_tpl_cache["sig"] = sig
+    return _xinwu_tpl_cache["items"]
+
+
+def _xinwu_patch_usable(im, x, y):
+    """该格裁片能不能用来认图/存模板：非空格(std>20)，且没被长按弹出的黑底详情框盖住。
+    实测：真图标 48x48 黑底(max<50)占比 0.001~0.086，被详情框盖住的格子占比 >0.7。"""
+    if im is None:
+        return False
+    h = XINWU_TPL_HALF
+    ih, iw = im.shape[:2]
+    if x - h - 7 < 0 or y - h - 7 < 0 or x + h + 7 > iw or y + h + 7 > ih:
+        return False
+    p = im[y - h:y + h, x - h:x + h]
+    if p.size == 0 or float(p.std()) <= 20:
+        return False
+    return float((p.max(axis=2) < 50).mean()) < 0.25
+
+
+def _xinwu_match_slot(im, x, y):
+    """模板匹配格子图标，返回 (标准信物名, 分数)；不够确定或被遮挡返回 ('', 最高分)。"""
+    if im is None:
+        return "", 0.0
+    if im.shape[:2] != (720, 1280):
+        im = cv2.resize(im, (1280, 720), interpolation=cv2.INTER_AREA)
+    if not _xinwu_patch_usable(im, x, y):
+        return "", 0.0
+    tpls = _xinwu_tpl_items()
+    if not tpls:
+        return "", 0.0
+    h = XINWU_TPL_HALF
+    win = im[y - h - 6:y + h + 6, x - h - 6:x + h + 6]
+    best_name, best_s = "", 0.0
+    scores = []
+    for name, tpl in tpls.items():
+        r = cv2.matchTemplate(win, tpl, cv2.TM_CCOEFF_NORMED)
+        # 只允许峰值中心偏离格子中心 <=3px（r 尺寸 13x13，中心在 [6,6]），避开详情条边缘峰
+        s = float(r[3:10, 3:10].max())
+        scores.append((s, name))
+        if s > best_s:
+            best_s, best_name = s, name
+    scores.sort(reverse=True)
+    runner = next((s for s, n in scores if n != best_name), 0.0)
+    if best_s >= XINWU_TPL_MIN_SCORE and (best_s >= 0.93 or best_s - runner >= XINWU_TPL_MIN_MARGIN):
+        return best_name, best_s
+    return "", best_s
+
+
+def _xinwu_canon_name(raw):
+    """归一长按 OCR 读到的信物名：优先对回 XINWU_OWNER 标准键；表里没有的按严格格式收原名入库。"""
+    t = (raw or "").replace(" ", "").strip()
+    if not t:
+        return ""
+    if t in XINWU_OWNER:
+        return t
+    if "西园" in t and "西园帐薄" in XINWU_OWNER:
+        return "西园帐薄"
+    bare = t.strip("《》")
+    for k in XINWU_OWNER:
+        if k.strip("《》") == bare:
+            return k
+    # 2026-12-25：XINWU_OWNER 偶有漏收（如曾漏掉的囊中锥），严格满足详情框读名格式也允许存模板，
+    # 避免同一格每 10 层反复白长按；归属仍由 _shop_xinwu_owner 决定，查不到归属就不会被误挪。
+    if (2 <= len(t) <= 8 and t not in STASH_RARITY
+            and not any(w in t for w in STASH_RARITY)
+            and re.fullmatch(r"[一-龥《》]+", t)):
+        return t
+    return ""
+
+
+def _xinwu_save_template(im0, x, y, raw_name, context=None):
+    """长按读名成功后，用干净内框自动补一个模板（名单内归一标准键，名单外严格格式收原名）。"""
+    canon = _xinwu_canon_name(raw_name)
+    if not canon:
+        return False
+    src = im0
+    if src is not None and src.shape[:2] != (720, 1280):
+        src = cv2.resize(src, (1280, 720), interpolation=cv2.INTER_AREA)
+    if not _xinwu_patch_usable(src, x, y):
+        # 长按前这格被上一个详情框挡住了；长按后本格自身不会被自己的详情框挡住，重抓一张补裁
+        src = _grab(context) if context is not None else None
+        if src is not None and src.shape[:2] != (720, 1280):
+            src = cv2.resize(src, (1280, 720), interpolation=cv2.INTER_AREA)
+    if not _xinwu_patch_usable(src, x, y):
+        return False
+    try:
+        os.makedirs(XINWU_TPL_DIR, exist_ok=True)
+        p = os.path.join(XINWU_TPL_DIR, f"{canon}.png")
+        if os.path.exists(p):
+            return False
+        h = XINWU_TPL_HALF
+        crop = src[y - h:y + h, x - h:x + h]
+        cv2.imencode(".png", crop)[1].tofile(p)
+        _xinwu_tpl_cache["sig"] = None   # 触发下次重载
+        if canon not in XINWU_OWNER:
+            print(f"[XinwuTpl] 名单外新信物入库：{canon}（不在 XINWU_OWNER，归属待补），"
+                  f"当前库 {len(_xinwu_tpl_items())} 件")
+        else:
+            print(f"[XinwuTpl] 新模板入库：{canon}（归属 {_shop_xinwu_owner(canon) or '?'}），"
+                  f"当前库 {len(_xinwu_tpl_items())} 件")
+        return True
+    except Exception as e:
+        print(f"[XinwuTpl] 保存模板失败 {canon}: {e}")
+        return False
+
+
+# 名单外漏收信物待补归属登记（2026-12-25 用户定稿）：
+#   自动发现 XINWU_OWNER 和补充 CSV 里都没有的信物时，除存模板外还要自动登记到 CSV 顶部，
+#   留空「归属武将」等用户补充；sidecar JSON 作为权威队列，防止 CSV 被 Excel 占用或覆盖丢记录。
+XINWU_PENDING_JSON = os.path.normpath(os.path.join(
+    CONFIG_DIR, "..", "resource", "xinwu_pending_owner.json"))
+
+
+XINWU_PENDING_CSV = os.path.normpath(os.path.join(
+    CONFIG_DIR, "..", "信物对照表_补充模板.csv"))
+
+
+_xinwu_pending_mem_ready = [False]
+
+
+_xinwu_pending_lock_warn = [0.0]
+
+
+def _xinwu_is_table_name(t):
+    """t（含书名号变体/西园别名）是否已在 XINWU_OWNER 中。"""
+    s = (t or "").replace(" ", "").strip()
+    if not s:
+        return False
+    if "西园" in s:
+        return True
+    bare = s.strip("《》")
+    return any(s == k or bare == k.strip("《》") for k in XINWU_OWNER)
+
+
+def _xinwu_owner_for_name(t):
+    bare = (t or "").strip("《》")
+    for k, v in XINWU_OWNER.items():
+        if t == k or bare == k.strip("《》"):
+            return v
+    return ""
+
+
+def _xinwu_auto_name_ok(nm):
+    """自动补录前的信物名干净度校验：防止把「信物」「史诗品质」等 OCR 噪声写进归属表。"""
+    s = (nm or "").replace(" ", "").strip()
+    bare = s.strip("《》")
+    if not (1 <= len(bare) <= 7):
+        return False
+    if any(w in s for w in ("信物", "品质", "稀有", "史诗", "传说", "精良", "普通", "非凡",
+                            "长按", "详情", "关闭", "赠礼", "操作")):
+        return False
+    return all(("一" <= ch <= "龥") or ch in "·《》" for ch in s)
+
+
+def _xinwu_register_owner(xw_name, hero_name, source="自动识别补录"):
+    """直接把「信物名 → 归属武将」补进 XINWU_OWNER（立即生效）、sidecar JSON（重启持久）和补充 CSV。
+
+    返回 True=本次新录入或补齐，False=参数无效或已有不同归属未改动。
+    """
+    nm = (xw_name or "").replace(" ", "").strip()
+    hero = (hero_name or "").strip()
+    if not nm or not hero or not _xinwu_auto_name_ok(nm):
+        return False
+    exist = _xinwu_owner_for_name(nm)
+    if exist and _norm_hero(exist) != _norm_hero(hero):
+        print(f"[XinwuTpl] 「{nm}」已有归属「{exist}」，与本次「{hero}」不同，不自动覆盖（保留原归属）")
+        return False
+    XINWU_OWNER[nm] = hero
+
+    # 1) sidecar JSON 持久化（重载/重启自动合并）
+    data = {}
+    try:
+        if os.path.exists(XINWU_AUTO_OWNER_JSON):
+            d = json.load(open(XINWU_AUTO_OWNER_JSON, encoding="utf-8"))
+            if isinstance(d, dict):
+                data = d
+        data[nm] = hero
+        os.makedirs(os.path.dirname(XINWU_AUTO_OWNER_JSON), exist_ok=True)
+        tmpj = XINWU_AUTO_OWNER_JSON + ".tmp_agent"
+        with open(tmpj, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmpj, XINWU_AUTO_OWNER_JSON)
+    except Exception as e:
+        print(f"[XinwuTpl] 写自动归属 JSON 失败 {nm}（内存已生效）: {e}")
+
+    # 2) 从待补队列移除
+    try:
+        if os.path.exists(XINWU_PENDING_JSON):
+            pend = json.load(open(XINWU_PENDING_JSON, encoding="utf-8"))
+            if isinstance(pend, list):
+                left = [it for it in pend if not (isinstance(it, dict) and (it.get("name") or "").strip() in (nm, nm.strip("《》")))]
+                if len(left) != len(pend):
+                    tmpp = XINWU_PENDING_JSON + ".tmp_agent"
+                    with open(tmpp, "w", encoding="utf-8") as f:
+                        json.dump(left, f, ensure_ascii=False, indent=2)
+                    os.replace(tmpp, XINWU_PENDING_JSON)
+    except Exception as e:
+        print(f"[XinwuTpl] 清理待补队列失败 {nm}: {e}")
+
+    # 3) 同步 CSV：已有行填上归属并标已录入；没有则追加到表尾「现有记录」区并更新计数
+    import csv
+    try:
+        rows = []
+        if os.path.exists(XINWU_PENDING_CSV):
+            with open(XINWU_PENDING_CSV, encoding="utf-8-sig", newline="") as f:
+                rows = list(csv.reader(f))
+        hit = False
+        for r in rows[1:]:
+            if len(r) >= 2 and (r[1] or "").strip() in (nm, nm.strip("《》")):
+                while len(r) < 4:
+                    r.append("")
+                r[0] = "已录入"
+                r[2] = hero
+                tag = r[3] if "【" in r[3] else ""
+                r[3] = (tag + " " if tag else "") + f"已自动录入 XINWU_OWNER（归属 {hero}，{source}）"
+                hit = True
+        if not hit:
+            rows.append(["", nm, hero, f"{source}自动补录"])
+        # 更新表尾计数标签
+        in_bottom = False
+        bottom_cnt = 0
+        for r in rows:
+            if r and r[0].startswith("---- 以下为现有"):
+                in_bottom = True
+                continue
+            if in_bottom and len(r) > 1 and (r[1] or "").strip():
+                bottom_cnt += 1
+        for r in rows:
+            if r and r[0].startswith("---- 以下为现有"):
+                r[0] = f"---- 以下为现有 {bottom_cnt} 条记录（不改可整段忽略） ----"
+                break
+        tmpc = XINWU_PENDING_CSV + ".tmp_agent"
+        with open(tmpc, "w", encoding="utf-8-sig", newline="") as f:
+            csv.writer(f).writerows(rows)
+        os.replace(tmpc, XINWU_PENDING_CSV)
+    except Exception as e:
+        print(f"[XinwuTpl] 自动补录写 CSV 失败 {nm}（内存与 JSON 已生效，CSV 暂被占用时下次补写）: {e}")
+
+    # 让赠礼页 CSV 缓存立即失效重读，避免刚录完又被当成「不在 CSV 归属武将列」
+    if "_GIFT_CSV_OWNERS_CACHE" in globals():
+        _GIFT_CSV_OWNERS_CACHE["mtime"] = None
+
+    print(f"[XinwuTpl] ★ 已自动补录归属：「{nm}」→「{hero}」（{source}），"
+          f"本局立即生效（背包长按/商店认名、表格查重；后续背包图标模板入库后自动退出 25 分档），并已落盘持久保存")
+    return True
+
+
+def _xinwu_sync_pending_csv(pending):
+    """把 sidecar 待补名单同步进补充 CSV 顶部填写区；已进 XINWU_OWNER 的自动行标「已录入」。返回剩余待补列表。"""
+    import csv
+    tag_mark = "【自动补库发现】"
+    rows = []
+    if os.path.exists(XINWU_PENDING_CSV):
+        with open(XINWU_PENDING_CSV, "r", encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.reader(f))
+    if not rows:
+        rows = [["操作(新增/修改/删除/留空不改)", "信物名(游戏内标准名)",
+                 "归属武将(游戏内名)", "备注(可选,我录入时会忽略)"]]
+
+    remain = [it for it in pending if not _xinwu_is_table_name(it.get("name", ""))]
+    remain_names = {it["name"] for it in remain}
+
+    # 1) 自动添加的行若现已进表，标已录入并从待补队列移除
+    changed_rows = False
+    for r in rows[1:]:
+        if len(r) < 4 or tag_mark not in r[3]:
+            continue
+        nm = r[1].strip() if len(r) > 1 else ""
+        if nm and _xinwu_is_table_name(nm):
+            r[0] = "已录入"
+            if not r[2].strip():
+                r[2] = _xinwu_owner_for_name(nm)
+            r[3] = tag_mark + " 已录入 XINWU_OWNER（归属 " + r[2] + "）"
+            changed_rows = True
+
+    # 2) 找出 CSV 里已有的信物名（避免重复插入），收集待插入行
+    existing_names = {(r[1] or "").strip() for r in rows[1:] if len(r) > 1 and (r[1] or "").strip()}
+    new_rows = []
+    for it in remain:
+        nm = it["name"]
+        if nm in existing_names:
+            continue
+        rar = ("稀有度：" + it["rarity"] + "；") if it.get("rarity") else ""
+        new_rows.append(["新增", nm, "",
+                         tag_mark + rar + f"首次于 {it.get('ts', '')} 自动补库发现，待补归属武将"])
+    if new_rows:
+        # 单独放在「自动发现的漏收信物」小标题区块下，不与顶部手填新增行混在一起
+        sec_title = "---- 自动发现的漏收信物（在「归属武将」列填好后发给助手录入） ----"
+        sec_idx = None
+        for idx, r in enumerate(rows):
+            if r and r[0].startswith("---- 自动发现的漏收信物"):
+                sec_idx = idx
+                break
+        if sec_idx is None:
+            ins_idx = len(rows)
+            for idx, r in enumerate(rows):
+                first = r[0] if r else ""
+                if idx >= 1 and first.startswith("---- 以下为现有"):
+                    ins_idx = idx
+                    break
+            rows[ins_idx:ins_idx] = [[sec_title, "", "", ""]]
+            sec_idx = ins_idx
+        rows[sec_idx + 1:sec_idx + 1] = new_rows
+        changed_rows = True
+
+    if not changed_rows:
+        return remain
+    tmp = XINWU_PENDING_CSV + ".tmp_agent"
+    try:
+        with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
+            csv.writer(f).writerows(rows)
+        os.replace(tmp, XINWU_PENDING_CSV)
+        return remain
+    except OSError as e:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        now = time.time()
+        if now - _xinwu_pending_lock_warn[0] > 60:
+            _xinwu_pending_lock_warn[0] = now
+            print(f"[XinwuTpl] 补充 CSV 暂不可写（可能被 Excel 打开占用），已先记入 "
+                  f"xinwu_pending_owner.json，稍后自动补写 CSV：{e}")
+        return remain
+
+
+def _xinwu_maybe_record_off_table(raw_name, rarity="", source="", context=None, img=None):
+    """若名字不在 XINWU_OWNER（漏收新信物），持久化到待补队列并同步 CSV。
+
+    2026-12-25 用户口径调整：本函数只负责「表外信物名登记」，不再在背包里截图；
+    截图改到「选人页选中不在 CSV 归属武将列里的武将 → 点进赠礼详情页」时触发。
+    context/img 参数保留以兼容原调用点。
+    """
+    t = (raw_name or "").replace(" ", "").strip()
+    if not t or _xinwu_is_table_name(t):
+        return
+    if not _xinwu_pending_mem_ready[0]:
+        try:
+            if os.path.exists(XINWU_PENDING_JSON):
+                data = json.load(open(XINWU_PENDING_JSON, encoding="utf-8"))
+                if isinstance(data, list):
+                    for it in data:
+                        if isinstance(it, dict) and it.get("name"):
+                            _xinwu_pending_mem.add(it["name"])
+        except Exception:
+            pass
+        _xinwu_pending_mem_ready[0] = True
+
+    pending = []
+    try:
+        if os.path.exists(XINWU_PENDING_JSON):
+            data = json.load(open(XINWU_PENDING_JSON, encoding="utf-8"))
+            if isinstance(data, list):
+                pending = [it for it in data if isinstance(it, dict) and it.get("name")]
+    except Exception:
+        pending = []
+
+    now_txt = time.strftime("%Y-%m-%d %H:%M:%S")
+    entry = next((it for it in pending if it.get("name") == t), None)
+    is_new = entry is None
+    if is_new:
+        entry = {"name": t, "rarity": rarity or "", "ts": now_txt}
+        if source:
+            entry["source"] = source
+        pending.append(entry)
+        _xinwu_pending_mem.add(t)
+    else:
+        if rarity and not entry.get("rarity"):
+            entry["rarity"] = rarity
+
+    remain = _xinwu_sync_pending_csv(pending)
+    # 已进表的从 sidecar 队列里清掉，保持队列干净
+    try:
+        os.makedirs(os.path.dirname(XINWU_PENDING_JSON), exist_ok=True)
+        tmpj = XINWU_PENDING_JSON + ".tmp_agent"
+        with open(tmpj, "w", encoding="utf-8") as f:
+            json.dump(remain, f, ensure_ascii=False, indent=2)
+        os.replace(tmpj, XINWU_PENDING_JSON)
+    except Exception as e:
+        print(f"[XinwuTpl] 写待补名单 JSON 失败 {t}: {e}")
+
+    if is_new:
+        print(f"[XinwuTpl] 名单外新信物「{t}」（{rarity or '品质未知'}）尚未录入对照表，"
+              f"已登记到 CSV 待你补归属武将")
+
+
+# 赠礼详情页自动补录：选中武将名不在补充 CSV「归属武将」列时，只读 OCR「获得XXX」直接补录归属（不截图留档）
+_GIFT_CSV_OWNERS_CACHE = {"mtime": None, "names": set(), "xinwu": set()}
+
+
+_GIFT_HERO_SHOT_TS = {}          # 归一武将名 -> 上次尝试自动补录时间戳（60 秒节流，新一局清空）
+
+
+def _gift_csv_tables():
+    """读取补充 CSV 的「归属武将」列和「信物名」列（按 mtime 缓存，返回两个集合）。"""
+    try:
+        mt = os.path.getmtime(XINWU_PENDING_CSV)
+    except OSError:
+        mt = None
+    if _GIFT_CSV_OWNERS_CACHE["mtime"] == mt and _GIFT_CSV_OWNERS_CACHE["names"]:
+        return _GIFT_CSV_OWNERS_CACHE["names"], _GIFT_CSV_OWNERS_CACHE.get("xinwu", set())
+    names, xinwu_names = set(), set()
+    if mt is not None:
+        import csv
+        try:
+            with open(XINWU_PENDING_CSV, encoding="utf-8-sig", newline="") as f:
+                rows = list(csv.reader(f))
+            owner_col, xw_col = 2, 1
+            for r in rows[:3]:
+                for i, c in enumerate(r):
+                    if "归属武将" in (c or ""):
+                        owner_col = i
+                    if "信物名" in (c or ""):
+                        xw_col = i
+            for r in rows:
+                if len(r) > owner_col:
+                    raw = (r[owner_col] or "").strip()
+                    if raw and not raw.startswith("----") and "归属武将" not in raw:
+                        names.add(raw)
+                        names.add(_norm_hero(raw))
+                        names.add(_norm_hero(_hero_alias(raw)))
+                if len(r) > xw_col:
+                    xraw = (r[xw_col] or "").strip()
+                    if xraw and not xraw.startswith("----") and "信物名" not in xraw:
+                        xinwu_names.add(xraw)
+                        xinwu_names.add(xraw.strip("《》"))
+        except Exception as e:
+            print(f"[GiftShot] 读取补充 CSV 异常（本次沿用空集合）: {e}")
+    _GIFT_CSV_OWNERS_CACHE.update({"mtime": mt, "names": names, "xinwu": xinwu_names})
+    return names, xinwu_names
+
+
+def _gift_csv_owner_names():
+    """补充 CSV「归属武将(游戏内名)」列归一化名集合。"""
+    return _gift_csv_tables()[0]
+
+
+def _gift_find_xinwu_row(context):
+    """在详情页奖励栏里找「信物」那一行，返回 (文字, box=(x,y,w,h))；找不到返回 None。"""
+    for t, b in _all_ocr(context, GIFT_REWARD_ROI):
+        if "信物" in (t or ""):
+            return t, b
+    return None
+
+
+def _gift_parse_gain_name(items, label_box):
+    """纯函数：从「信物」标签附近的 OCR 结果里解析「获得XXX」中的信物名（去「获得」前缀）。"""
+    bx, by, bw, bh = [float(v) for v in label_box]
+    cands = []
+    for t, b in items or []:
+        s = (t or "").replace(" ", "").strip()
+        if not s or "获得" not in s:
+            continue
+        x, y, w, h = [float(v) for v in b]
+        cy = y + h / 2.0
+        # 必须在「信物」标签下方紧贴的第一行（标签 y≈183、获得行 y≈215），且左缘与标签对齐
+        if cy < by + bh * 0.45 or y > by + bh + 42:
+            continue
+        if x < bx - 30 or x > bx + 80:
+            continue
+        nm = s.split("获得", 1)[1]
+        if not nm:
+            # 「获得」和信物名被 OCR 拆成两个框：找同一行右侧紧邻的短中文串拼接
+            best = None
+            for t2, b2 in items or []:
+                s2 = (t2 or "").replace(" ", "").strip()
+                if not s2 or "获得" in s2:
+                    continue
+                x2, y2, w2, h2 = [float(v) for v in b2]
+                gap = x2 - (x + w)
+                if abs((y2 + h2 / 2.0) - cy) <= 12 and -4 <= gap <= 20 and x2 <= bx + 170:
+                    if best is None or gap < best[0]:
+                        best = (gap, s2)
+            if best:
+                nm = best[1]
+        nm = nm.strip("《》\"'“”‘’「」『』[]【】（）()，。、；;：:！!？?|丨-—_ \t")
+        if not nm or "枚" in nm or re.match(r"^\d", nm):
+            continue
+        cands.append((y, nm, s))
+    if not cands:
+        return "", ""
+    cands.sort(key=lambda it: it[0])
+    return cands[0][1], cands[0][2]
+
+
+def _gift_read_gain_xinwu_name(context, xinwu_hit):
+    """只读 OCR「信物」下方的「获得XXX」文本，返回 (信物名, 原始获得文本)。
+
+    绝不点击/长按「信物」行——赠礼页短按或原地 swipe 都可能被游戏当成领取奖励而直接退出页面。
+    先试 _ocr_up 放大识别，读不到再用 _all_ocr 原图兜底；两者都带有限高 ROI，不会串到下一行「并肩作战/驰援」。
+    """
+    _t, _b = xinwu_hit
+    bx, by, bw, bh = [int(v) for v in _b]
+    rx, ry = max(0, bx - 12), max(0, by - 4)
+    rw, rh = 175, bh + 42
+    roi = (rx, ry, rw, rh)
+    items = []
+    try:
+        items = _ocr_up(context, roi, zoom_h=280)
+    except Exception as e:
+        print(f"[GiftShot] 「信物」下方放大 OCR 异常（稍后尝试原图兜底）: {e}")
+    nm, raw = _gift_parse_gain_name(items, _b)
+    if nm:
+        return nm, raw
+    try:
+        items2 = _all_ocr(context, roi)
+    except Exception:
+        items2 = []
+    nm, raw = _gift_parse_gain_name(items2, _b)
+    if nm:
+        return nm, raw
+    merged = []
+    for t, _ in list(items or []) + list(items2 or []):
+        if t not in merged:
+            merged.append(t)
+    print(f"[GiftShot] 未从「信物」下方 OCR 出「获得XXX」文本，区域 {roi} 读到的文字: {' | '.join(merged)[:200]}")
+    return "", ""
+
+
+def _gift_maybe_shot_unlisted_hero(context, hero_name):
+    """选中武将不在补充 CSV「归属武将」列 → 点进赠礼详情页后直接只读 OCR「信物」下方的「获得XXX」，自动补录归属。
+
+    时机：调用点都在点击「XX赠礼」卡片之后、_try_rewards/_click_until_gone 点具体奖励之前。
+    全程只做只读 OCR，不截图留档、不写截图索引，不点击、不长按、不领取；补录完成后流程照常由 _try_rewards 正常领取奖励。
+    返回 True 表示归属已补录（或本就归该武将），False 表示未处理或未写入。
+    """
+    try:
+        raw_clean = _clean_hero(hero_name).replace(" ", "")
+        norm = _norm_hero(_hero_alias(hero_name))
+        if not raw_clean:
+            return False
+        csv_names, csv_xinwu = _gift_csv_tables()
+        if norm in csv_names or raw_clean in csv_names or _norm_hero(raw_clean) in csv_names:
+            return False
+        now = time.time()
+        if now - _GIFT_HERO_SHOT_TS.get(norm, 0.0) < 60.0:
+            return False
+
+        # 1) 确认已点进赠礼详情页，并找到「信物」奖励行（没有信物行就没有信物名可查）
+        xinwu_hit = None
+        for _ in range(4):
+            try:
+                xinwu_hit = _gift_find_xinwu_row(context)
+            except Exception:
+                xinwu_hit = None
+            if xinwu_hit:
+                break
+            time.sleep(0.4)
+        if not xinwu_hit:
+            print(f"[GiftAuto] 选中武将「{norm}」不在 CSV 归属武将列，但详情页未读到「信物」行，本次不处理")
+            return False
+
+        # 2) 直接 OCR「信物」下方的「获得XXX」（纯只读，无点击无长按）
+        nm, gain_text = _gift_read_gain_xinwu_name(context, xinwu_hit)
+        _GIFT_HERO_SHOT_TS[norm] = now
+
+        # 3) 拿到干净信物名 → 直接自动补录「信物名 → 该武将」进对照表并立即生效（无需再问用户，不截图）
+        nm_clean = (nm or "").strip()
+        auto_ok = False
+        if nm_clean and _xinwu_auto_name_ok(nm_clean):
+            exist_owner = _xinwu_owner_for_name(nm_clean)
+            if exist_owner and _norm_hero(exist_owner) == _norm_hero(norm):
+                auto_ok = True
+            else:
+                auto_ok = _xinwu_register_owner(nm_clean, norm, source=f"赠礼页获得行OCR自动识别（武将 {norm}）")
+        elif nm_clean:
+            print(f"[GiftAuto] OCR 读出的「{nm_clean}」未通过信物名干净度校验，不自动写入对照表")
+
+        print(f"[GiftAuto] 选中武将「{norm}」原不在 CSV 归属武将列 → 直接 OCR「信物」下方「{gain_text or '未识别'}」"
+              f"→ 信物名「{nm_clean or '未拆出'}」，自动补录结果={'成功/已有' if auto_ok else '未写入'}"
+              f"（归属「{_xinwu_owner_for_name(nm_clean) or '无'}」）")
+        return bool(auto_ok)
+    except Exception as e:
+        print(f"[GiftAuto] 赠礼详情页只读识别异常: {type(e).__name__}: {e}")
+        return False
+
+
+# 信物图标模板补库（第一阶段，2026-12-25 用户定稿）：
+#   每前进 10 层在地图页触发一轮，只扫「背包+仓库里模板库还不认识的信物」；
+#   已入库格子靠实时图案模板匹配毫秒级跳过（不点、不长按、不弹详情框，也不怕格子挪过位置）；
+#   不设入库件数上限，只设 30 秒总时间兜底：到点立即停止长按，关面板回地图页让任务继续前进。
+XINWU_LIB_SCAN_GAP = 10
+
+
+XINWU_LIB_SCAN_BUDGET = 30.0
+
+
+_xinwu_lib_scan_due = [False]           # probe 置位，StashXinwu.run 消费
+
+
+_xinwu_lib_scan_floor = [None]          # 上次触发补扫时的层数
+
+
+def _xinwu_lib_scan_need_template(img, x, y) -> bool:
+    """这一格是否需要长按补库：有物品 + 未被详情框黑底遮挡 + 模板库暂未认出。"""
+    if not _cell_filled(img, x, y):
+        return False
+    if not _xinwu_patch_usable(img, x, y):
+        return False
+    tname, _s = _xinwu_match_slot(img, x, y)
+    return not tname
+
+
+def _xinwu_scan_unknown_templates(context, adb, serial, budget=XINWU_LIB_SCAN_BUDGET):
+    """只扫未入库信物图标的补库流程（自带 30 秒硬预算；背包格 + 仓库当前页逐屏向下翻）。"""
+    t0 = time.time()
+    deadline = t0 + float(budget)
+    try:
+        before_names = set(_xinwu_tpl_items().keys())
+    except Exception:
+        before_names = set()
+    reason = "扫完全部可见仓库页"
+
+    def _over_time():
+        return time.time() >= deadline
+
+    try:
+        # 1) 背包格（位置固定，不用滚动；模板认识的格子直接跳过）
+        for y in _bag_rows():
+            for x in STASH_BAG_COLS:
+                if _over_time():
+                    reason = "达到时间上限"
+                    return
+                img = _grab(context)
+                if img is None or not _xinwu_lib_scan_need_template(img, x, y):
+                    continue
+                # tries=1：只长按一轮，读不出留给下个 10 层，绝不在一格上反复重试拖时间
+                _stash_read_name(context, adb, serial, x, y, tries=1)
+
+        # 2) 仓库：先滚回顶部，从第 1 屏起逐屏扫；当前屏未满 18 格说明后面没有，直接结束
+        for _ in range(2):
+            if _over_time():
+                reason = "达到时间上限"
+                return
+            _stash_scroll_box(adb, serial, to_top=True)
+            time.sleep(0.5)
+
+        box_cells = [(x, y) for y in STASH_BOX_ROWS for x in STASH_BOX_COLS]
+        for page in range(STASH_BOX_PAGES + 1):
+            if _over_time():
+                reason = "达到时间上限"
+                break
+            img = _grab(context)
+            if img is None:
+                reason = "抓图失败收工"
+                break
+            filled_cnt = sum(1 for x, y in box_cells if _cell_filled(img, x, y))
+            if filled_cnt == 0:
+                reason = f"仓库第 {page + 1} 屏为空，无更多信物"
+                break
+            miss_seq = 0
+            bail_pages = False
+            for x, y in box_cells:
+                if _over_time():
+                    reason = "达到时间上限"
+                    bail_pages = True
+                    break
+                im2 = _grab(context)
+                if im2 is None or not _xinwu_lib_scan_need_template(im2, x, y):
+                    continue
+                nm = _stash_read_name(context, adb, serial, x, y, tries=1)
+                if nm:
+                    miss_seq = 0
+                else:
+                    miss_seq += 1
+                    # 沿用历史教训：翻页后列表常弹不出详情条，连续读不出就别白等 3 秒/格
+                    if miss_seq >= 4:
+                        print(f"[XinwuLib] 仓库第 {page + 1} 屏连续 {miss_seq} 格读不出名字，本轮提前收工")
+                        reason = "连续多格读不出名字收工"
+                        bail_pages = True
+                        break
+            if bail_pages or filled_cnt < len(box_cells):
+                if not bail_pages:
+                    reason = f"仓库第 {page + 1} 屏未满，已到底"
+                break
+            # 当前屏满 18 格且预算还够 → 往下翻一屏；翻不动（有选中框残留等）就直接收工，不反复重开面板
+            before_sw = _grab(context)
+            _stash_scroll_box(adb, serial)
+            time.sleep(0.8)
+            after_sw = _grab(context)
+            if (before_sw is not None and after_sw is not None
+                    and not _stash_img_moved(before_sw, after_sw)):
+                print("[XinwuLib] 仓库列表翻页未滚动，本轮先收工（下个 10 层再补）")
+                reason = "仓库翻页未滚动收工"
+                break
+    finally:
+        try:
+            now_names = set(_xinwu_tpl_items().keys())
+        except Exception:
+            now_names = set(before_names)
+        added = sorted(now_names - before_names)
+        cost = time.time() - t0
+        print(f"[XinwuLib] 本轮补库结束（{reason}）：耗时 {cost:.1f}s（预算 {budget:.0f}s），"
+              f"新入库 {len(added)} 件{f'：' + '、'.join(added) if added else ''}；"
+              f"模板库现有 {len(now_names)} 件")
+
+
+def _stash_lvbu_mark_held(val: bool) -> None:
+    with _xinwu_stash_lock:
+        _stash_lvbu_in_bag[0] = bool(val)
+
+
+def _stash_lvbu_held() -> bool:
+    """当前是否应视为「持有吕布信物在背包」（内存确认标记 + 本层待确认队列里的吕布）。"""
+    with _xinwu_stash_lock:
+        if _stash_lvbu_in_bag[0]:
+            return True
+        return any(_norm_hero(n) == STASH_LVBU_HERO for n in _xinwu_stash)
+
+
+STASH_XIAOHE_HERO = "萧何"
+
+
+_stash_xiaohe_in_bag = [False]          # 本局背包内已知持有萧何信物（到手记录 + 背包扫格确认/修正）
+
+
+_xiaohe_resample = {"pending": False, "tries": 0, "last_try": 0.0, "reason": "", "old_speed": None}
+
+
+def _stash_xiaohe_mark_held(val: bool) -> None:
+    with _xinwu_stash_lock:
+        _stash_xiaohe_in_bag[0] = bool(val)
+
+
+def _stash_xiaohe_held() -> bool:
+    """当前背包是否视为持有萧何信物（背包内确认标记 + 本层待确认队列里的萧何）。"""
+    with _xinwu_stash_lock:
+        if _stash_xiaohe_in_bag[0]:
+            return True
+        return any(_norm_hero(n) == STASH_XIAOHE_HERO for n in _xinwu_stash)
+
+
+def _xiaohe_anomaly_shot(context, tag: str, reason: str) -> None:
+    """萧何信物保 3 格触发重记出现异常时自动截图留档（等用户判断怎么改逻辑），不中断流程。"""
+    try:
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        out_dir = os.path.join(root, "工作区", "异常截图")
+        os.makedirs(out_dir, exist_ok=True)
+        img = _grab(context)
+        if img is None:
+            print(f"[XiaoHe] ⚠ 异常（{reason}）但截图获取失败")
+            return
+        safe_tag = re.sub(r"[^\w一-龥-]", "_", str(tag or "anomaly"))[:40]
+        fname = time.strftime(f"xiaohe_{safe_tag}_%Y%m%d_%H%M%S") + f"_{int(time.time() * 1000) % 1000:03d}.jpg"
+        path = os.path.join(out_dir, fname)
+        cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])[1].tofile(path)
+        print(f"[XiaoHe] 📷 异常截图已保存：{path}（{reason}）—— 先留档等你判断如何修改逻辑")
+    except Exception as e:
+        print(f"[XiaoHe] 异常截图保存失败: {type(e).__name__}: {e}")
+
+
+def _map_bag_free_slots(context):
+    """在地图主页左下角读「背包 N/M」（上面一行是背包、下面一行是仓库），返回空位数 M-N；读不到返回 None。"""
+    now = time.time()
+    if now - _stash_map_free_cache["ts"] < 6.0:
+        return _stash_map_free_cache["free"]
+    free = None
+    try:
+        items = _ocr_up(context, STASH_MAP_ROI, zoom_h=120)
+        # 优先带「背包」前缀的一条
+        for t, _b in items:
+            compact = str(t or "").replace(" ", "")
+            if "背包" in compact:
+                m = re.search(r"背包[^\d]{0,4}(\d{1,3})\s*[/|｜]\s*(\d{1,3})", compact)
+                if m:
+                    free = int(m.group(2)) - int(m.group(1))
+                    break
+        # 兜底：OCR 把「背包」和「5/8」拆开时，取 ROI 内靠上（y 最小）的那组 N/M
+        if free is None:
+            ratios = []
+            for t, b in items:
+                m = re.search(r"(\d{1,3})\s*[/|｜]\s*(\d{1,3})", str(t or "").replace(" ", ""))
+                if m and b is not None:
+                    ratios.append((b[1] + b[3] / 2.0, int(m.group(1)), int(m.group(2))))
+            if ratios:
+                ratios.sort(key=lambda p: p[0])
+                _cy, u, c = ratios[0]
+                free = c - u
+    except Exception as e:
+        print(f"[Xinwu] 读地图背包格数异常：{e}")
+        free = None
+    _stash_map_free_cache["ts"] = now
+    _stash_map_free_cache["free"] = free
+    return free
+
+
+def _stash_place_lvbu_first(context, adb, serial, tag="信物收纳"):
+    """把背包里的吕布信物归位到第一格 (STASH_BAG_COLS[0], STASH_BAG_ROWS[0]) = (817,163)。
+
+    安全设计：
+      · 先读第一格名字，已是吕布信物直接返回，不重复搬；
+      · 第一格为空：直接选中吕布格拖入第一格，并用实时格子占用校验落位；
+      · 第一格被其它信物占用：借一个背包空格做中转（吕布→空格、原第一格物品→吕布原位、吕布→第一格），
+        每步都用 _cell_filled 校验成功才走下一步，中途失败不会丢信物；
+      · 背包一个空格都没有时跳过（不硬对调），本层不再反复尝试。
+    """
+    slot1 = (STASH_BAG_COLS[0], STASH_BAG_ROWS[0])
+    try:
+        img = _grab(context)
+        if img is None:
+            return False
+        _u0, cap0, _f0 = _stash_bag_state(context)
+        bag_cells = [(x, y) for y in _bag_rows(cap0 or STASH_BAG_CAP) for x in STASH_BAG_COLS]
+        # 先清掉已变空格子的旧名字缓存，避免缓存位置漂移误判
+        for pos in bag_cells:
+            if not _cell_filled(img, pos[0], pos[1]):
+                _stash_name_cache.pop(pos, None)
+
+        if _cell_filled(img, slot1[0], slot1[1]):
+            name1 = _stash_read_cached(context, adb, serial, slot1[0], slot1[1], _stash_name_cache)
+            if name1 and _shop_xinwu_owner(name1) == STASH_LVBU_HERO:
+                _stash_lvbu_at_first[0] = True
+                print(f"[{tag}] 吕布信物「{name1}」已在背包第一格 {slot1} ✓")
+                return True
+
+        # 找吕布信物当前所在格：优先用仍有效的缓存位置，没有再逐格读
+        lv_pos, lv_name = None, ""
+        for pos in bag_cells:
+            if pos == slot1 or not _cell_filled(img, pos[0], pos[1]):
+                continue
+            cached = _stash_name_cache.get(pos, "")
+            if cached and _shop_xinwu_owner(cached) == STASH_LVBU_HERO:
+                lv_pos, lv_name = pos, cached
+                break
+        if lv_pos is None:
+            for pos in bag_cells:
+                if pos == slot1 or not _cell_filled(img, pos[0], pos[1]):
+                    continue
+                nm = _stash_read_cached(context, adb, serial, pos[0], pos[1], _stash_name_cache)
+                if nm and _shop_xinwu_owner(nm) == STASH_LVBU_HERO:
+                    lv_pos, lv_name = pos, nm
+                    break
+        if not lv_pos:
+            print(f"[{tag}] 当前可见背包格里没找到吕布信物（可能在仓库或超出可见屏），本轮暂不移动")
+            return False
+        if lv_pos == slot1:
+            _stash_lvbu_at_first[0] = True
+            return True
+
+        def _move(src, dst):
+            # 先点一下源格确保金色高亮选中态（长按读名后选中态可能在别的格子上）
+            context.tasker.controller.post_click(src[0], src[1]).wait()
+            time.sleep(_jitter(0.4))
+            ok = _stash_drag(adb, serial, src[0], src[1], dst[0], dst[1])
+            time.sleep(_jitter(1.3))
+            im = _grab(context)
+            if im is None:
+                return False
+            dst_filled = _cell_filled(im, dst[0], dst[1])
+            src_filled = _cell_filled(im, src[0], src[1])
+            return bool(ok and dst_filled and not src_filled)
+
+        im_now = _grab(context)
+        first_filled = bool(im_now is not None and _cell_filled(im_now, slot1[0], slot1[1]))
+        ok_all = False
+        if not first_filled:
+            print(f"[{tag}] 吕布信物「{lv_name}」从 {lv_pos} → 第一格 {slot1}（第一格为空，直接拖入）")
+            ok_all = _move(lv_pos, slot1)
+            if ok_all:
+                _stash_name_cache.pop(lv_pos, None)
+                _stash_name_cache[slot1] = lv_name
+        else:
+            tmp = _stash_free_bag_slot(context, used=(slot1, lv_pos))
+            if not tmp:
+                print(f"[{tag}] 背包没有空余缓冲格可做换位中转，本轮吕布信物暂不置入第一格")
+                return False
+            other_name = _stash_name_cache.get(slot1, "")
+            print(f"[{tag}] 第一格已有「{other_name or '其它信物'}」→ 经空格 {tmp} 三步换位把吕布信物「{lv_name}」放入第一格")
+            ok1 = _move(lv_pos, tmp)
+            if ok1:
+                _stash_name_cache[tmp] = _stash_name_cache.pop(lv_pos, lv_name)
+                ok2 = _move(slot1, lv_pos)
+                if ok2:
+                    if other_name:
+                        _stash_name_cache[lv_pos] = other_name
+                    _stash_name_cache.pop(slot1, None)
+                    ok3 = _move(tmp, slot1)
+                    ok_all = ok3
+                    if ok_all:
+                        _stash_name_cache.pop(tmp, None)
+                        _stash_name_cache[slot1] = lv_name
+                        if other_name:
+                            _stash_name_cache[lv_pos] = other_name
+                else:
+                    # 第二步没动成：lv_pos 仍是空的，把吕布退回原位保底
+                    _move(tmp, lv_pos)
+                    print(f"[{tag}] 换位第二步未完成，已尝试把吕布信物退回 {lv_pos}")
+            else:
+                print(f"[{tag}] 换位第一步（吕布进缓冲格）未成功，原地放弃")
+
+        # 最终确认：直接长按重读第一格名字（绕缓存）验证真是吕布信物
+        if ok_all:
+            chk = _stash_read_name(context, adb, serial, slot1[0], slot1[1], tries=1)
+            if chk and _shop_xinwu_owner(chk) == STASH_LVBU_HERO:
+                _stash_name_cache[slot1] = chk
+                _stash_lvbu_at_first[0] = True
+                print(f"[{tag}] 已确认吕布信物「{chk}」置入背包第一格 {slot1} ✓")
+                return True
+            print(f"[{tag}] 移动后重读第一格为「{chk or '未读出'}」，未确认是吕布信物，下轮再核")
+        return False
+    except Exception as e:
+        print(f"[{tag}] 吕布信物置入第一格异常：{e}")
+        return False
+
+
+def _ten_hand_change_cancel_pt(context, img=None):
+    """确认屏幕上有「是否需要更换初始手牌？」弹窗时，返回「取消」按钮点击坐标；没有弹窗返回 None（绝不盲点）。"""
+    if img is None:
+        img = _grab(context)
+    if img is None:
+        return None
+    head = _ocr_crop_on_frame(context, img, (430, 290, 420, 120), zoom_h=360)
+    head_txt = "".join((t or "").replace(" ", "") for t, _b in (head or []))
+    has_head = ("初始手牌" in head_txt) or ("更换" in head_txt)
+    btn_items = _ocr_crop_on_frame(context, img, (620, 360, 240, 110), zoom_h=220)
+    cancel_box = next(((t, b) for t, b in (btn_items or []) if "取消" in (t or "") and b is not None), None)
+    if has_head and cancel_box is not None:
+        t, b = cancel_box
+        return int(b[0] + b[2] / 2.0), int(b[1] + b[3] / 2.0), head_txt
+    if has_head:
+        return 736, 413, head_txt
+    if cancel_box is not None and any(k in head_txt for k in ("手牌", "初始", "更换")):
+        t, b = cancel_box
+        return int(b[0] + b[2] / 2.0), int(b[1] + b[3] / 2.0), head_txt
+    return None
+
+
+_attr_resample_after_reset = {"pending": False, "tries": 0, "last_try": 0.0}
+
+
+# ==================== 层数读取 ====================
+# 战斗界面左上是「第N轮」+「144/164」（当前层/总层），地图页左上标题是「千里单骑无尽118」。
+# 麒麟扫荡、战斗日常、整理背包的「每 N 层做一次」都靠它。
+MAP_FLOOR_ROI = (105, 165, 250, 50)     # 地图左卡「当前挑战：N层」所在区域（逻辑 1280×720）
+
+
+MAP_FLOOR_MAX_AGE = 1800.0              # 主页层数缓存有效期（秒）
+
+
+_map_floor_cache = {"floor": None, "ts": 0.0}   # 只在读到有效层数时更新，弹窗遮挡读不到时保留旧值
+
+
+def _record_floor(v):
+    """统一记录层数缓存：所有读层数的步骤读到有效值都走这里，读不到绝不写 None。"""
+    if v is not None and 1 <= int(v) <= 999:
+        _map_floor_cache["floor"] = int(v)
+        _map_floor_cache["ts"] = time.time()
+        _floor_cache["floor"] = int(v)
+
+
+def _sample_map_floor(context, img):
+    """在地图主页当前帧上采样层数写入缓存（节流 2 秒，不额外截屏；供被遮挡的对局面板读层数）。"""
+    now = time.time()
+    if now - _map_floor_sample_ts[0] < 2.0:
+        return
+    _map_floor_sample_ts[0] = now
+    try:
+        if img is None or img.shape[0] != 720 or img.shape[1] != 1280:
+            return
+        # 顺带确认这一帧是地图主页（有「休息」顶栏或当前挑战字样），防别的界面同位置数字污染层数
+        for t, _b in _ocr_crop_on_frame(context, img, MAP_FLOOR_ROI, zoom_h=150):
+            m = re.search(r"(\d{1,3})\s*层", str(t))
+            if m and 1 <= int(m.group(1)) <= 999:
+                old = _map_floor_cache["floor"]
+                _record_floor(int(m.group(1)))
+                if old != int(m.group(1)):
+                    print(f"[Floor] 主页层数缓存更新：{old} → {m.group(1)}层")
+                break
+    except Exception as e:
+        if time.time() - _floor_dbg["t"] > 60:
+            _floor_dbg["t"] = time.time()
+            print(f"[Floor] 主页采样异常：{e}")
+
+
+_map_floor_sample_ts = [0.0]
+
+
+def _cached_map_floor():
+    """返回 (层数, 记录于多少秒前)；无缓存或超期返回 (None, 0.0)。只读不写。"""
+    v = _map_floor_cache["floor"]
+    if v is None or not _map_floor_cache["ts"]:
+        return None, 0.0
+    age = time.time() - _map_floor_cache["ts"]
+    if age > MAP_FLOOR_MAX_AGE:
+        return None, age
+    return v, age
+
+
+# 十常侍拿西园账簿口径（2026-12-24 用户确认）：
+# 西园账簿不在「请选择一项蛊惑」三选一卡面里（那里永远只出 6 种蛊惑 debuff 卡），而是**打十常侍的战斗**战后给的。
+# 触发十常侍战斗的方法：不断点击画面上的「十常侍的战斗.png」（左侧十常侍群像模板位置），把战斗点出来。
+TEN_PORTRAIT_TPL = "十常侍的战斗.png"
+
+
+TEN_PORTRAIT_ROI = (60, 30, 460, 500)        # 群像在左半屏，模板 134x106 在 (130,110) 一带
+
+
+TEN_BATTLE_CLICK_MAX = 30                    # 触发战斗最多连续点击次数
+
+
+TEN_POKE_TPL_SCORE = 0.7
+
+
+TEN_MIN_FLOOR = 20                           # 低于 20 层属性不够打不过：选蛊惑卡回图，绝不点群像触发战斗（2026-12-25 用户口径）
+
+
+# 低层选蛊惑规则（沿用 2026-12-24 前实机验证过的版本）：优先 蛊惑五 > 蛊惑一 > 蛊惑二 > 蛊惑三 > 蛊惑四；
+# 蛊惑六（速度固定为1）尽量不选；点击的是卡片「标题」框而不是长描述文字（描述框跨卡缝会点空）。
+TEN_BAN_KEYS = ("速度固定", "固定为1", "速度+")
+
+
+TEN_PICK_RULES = (
+    ("蛊惑五·太平百钱翻倍", ("太平百钱", "百钱")),
+    ("蛊惑一·战法转天雷", ("天雷", "战法牌")),
+    ("蛊惑二·装备牌增强", ("装备牌",)),
+    ("蛊惑三·体力上限翻倍", ("桃", "体力上限")),
+    ("蛊惑四·行动牌弃牌", ("弃", "行动牌")),
+)
+
+
+def _pick_ten_guhuo_lowfloor(context) -> bool:
+    """低于 20 层专用：在蛊惑三选一面板里选一张蛊惑卡（跳过群像战斗），绝不点群像/人物触发战斗。"""
+    items = _all_ocr(context)
+    texts = [t for t, _ in items]
+    titles = [(t, b) for t, b in items if "蛊惑" in t and "请选择" not in t and len(t) <= 10]
+    if not titles:
+        # 可能还停在「选择事件」/对话页而非蛊惑卡面：不点群像，交给 pipeline 的「十常侍选择事件」继续推进
+        print(f"[TenReward] 低层未读到蛊惑卡标题，不点群像战斗，交回 pipeline 继续推进。屏幕文字: {' | '.join(texts)[:160]}")
+        return True
+
+    descs = [(t, b) for t, b in items
+             if "请选择" not in t and not ("蛊惑" in t and len(t) <= 10)]
+
+    def desc_of(title_box):
+        # 三张卡横向并排，标题 y 几乎一样：必须同时限制 y 带与 x 中心距离，防把邻卡说明拼进来串号/连坐禁选
+        ty, tx_c = title_box[1], title_box[0] + title_box[2] / 2.0
+        mine = sorted(
+            (db[1], db[0], dt) for dt, db in descs
+            if ty + 14 <= db[1] <= ty + 115 and abs((db[0] + db[2] / 2.0) - tx_c) <= 115
+        )
+        return "".join(t for *_pos, t in mine)
+
+    def norm(s):
+        out = s or ""
+        for ch in " 【】[]（）()，。、,.：:；;「」『』·":
+            out = out.replace(ch, "")
+        return out
+
+    cards = []
+    for t, b in titles:
+        d = desc_of(b)
+        full = norm(t + d)
+        banned = any(k in full for k in TEN_BAN_KEYS)
+        cards.append((t, b, full, banned, d))
+        print(f"[TenReward] 低层候选卡「{t}」→ {d[:40]}{'（蛊惑六·尽量不选）' if banned else ''}")
+
+    pick = None
+    for label, keys in TEN_PICK_RULES:
+        for t, b, full, banned, d in cards:
+            if not banned and any(k in full for k in keys):
+                pick = (t, b)
+                print(f"[TenReward] 低层命中「{label}」→ 选「{t}」")
+                break
+        if pick:
+            break
+    if pick is None:
+        # 关键词都没匹配上时，优先挑非禁选的第一张；绝不能退回去点人物触发战斗
+        fallback = next(((t, b) for t, b, _f, bn, _d in cards if not bn), cards[0][:2])
+        pick = fallback
+        print(f"[TenReward] 低层未匹配到优选关键词，兜底选首张可用蛊惑「{pick[0]}」（仍不点群像）")
+
+    t, box = pick
+    cx, cy = _click_box(context, box)
+    print(f"[TenReward] 低层选蛊惑「{t}」@({cx},{cy})")
+    time.sleep(_jitter(1.5))
+
+    for _ in range(3):
+        hit = next(((t2, b2) for t2, b2 in _all_ocr(context) if "确定" in t2 or "确认" in t2), None)
+        if not hit:
+            break
+        cx2, cy2 = _click_box(context, hit[1])
+        print(f"[TenReward] 低层确认「{hit[0]}」@({cx2},{cy2})")
+        time.sleep(_jitter(1.2))
+
+    # 选完蛊惑若弹「是否更换初始手牌」按原安全逻辑点取消（该函数只在 OCR 认到弹窗时才点，不盲点）
+    left = _all_ocr(context)
+    if not any("蛊惑" in x for x, _ in left):
+        _cancel_hand_change_after_ten(context)
+    print("[TenReward] 低层蛊惑选择流程结束（全程未点群像触发战斗）")
+    return True
+
+
+def _note_xiyuan_if_seen(texts, source="TenReward"):
+    """在屏幕文字里认到「西园账簿/帐薄」→ 记入本局信物账本 _xinwu_obtained（背包永久受保护、绝不挪仓库）。"""
+    joined = "".join((t or "").replace(" ", "") for t in (texts or []))
+    if "西园" in joined and any(ch in joined for ch in ("账", "帐", "簿", "薄")):
+        _mark_xinwu_stash("十常侍", None)
+        print(f"[{source}] 认到「西园账簿」字样 → 已记入本局信物账本（本局已拿到西园账簿，之后不再靠蛊惑面板）")
+        return True
+    return False
+
+
+def _ten_battle_ready(context, img):
+    """十常侍战斗画面是否已加载出来（左上角回合数「第」或底部托管按钮）。"""
+    try:
+        r_items = _ocr_crop_on_frame(context, img, (55, 45, 110, 40), zoom_h=160) or []
+        if any((t or "").strip().startswith("第") or (t or "").strip() == "回" for t, _ in r_items):
+            return True
+        b_items = _ocr_crop_on_frame(context, img, (1180, 130, 90, 70), zoom_h=160) or []
+        if any("托管" in (t or "") for t, _ in b_items):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _wait_ten_battle_start(context, timeout=8.0, tag="TenReward"):
+    """取消换手牌后战斗要加载几秒：轮询等战斗画面出来再交回 pipeline，避免在加载页误配节点。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline and not _stopping():
+        img = _grab(context)
+        if img is not None:
+            # 加载途中若又弹一次换手牌，顺手取消
+            if _ten_hand_change_cancel_pt(context, img=img) is not None:
+                _cancel_hand_change_after_ten(context, tag=tag)
+            elif _ten_battle_ready(context, img):
+                print(f"[{tag}] 已进入十常侍战斗画面 ✓ 交回战斗循环接管")
+                return True
+            # 顺带识别屏幕上的西园账簿提示
+            try:
+                txts = [t for t, _ in (_ocr_crop_on_frame(context, img, (200, 120, 880, 520), zoom_h=440) or [])]
+                _note_xiyuan_if_seen(txts, source=tag)
+            except Exception:
+                pass
+        time.sleep(_jitter(0.8))
+    print(f"[{tag}] 等待战斗画面 {int(timeout)}s 未完全加载，交回 pipeline 由临时战斗/战斗内接续接管")
+    return True
+
+
+def _trigger_ten_battle(context, tag="TenReward"):
+    """不断点击「十常侍的战斗.png」群像位置触发十常侍战斗，认到换手牌弹窗就点取消让战斗开打。
+    全程不点任何蛊惑三选一卡（选蛊惑会直接回地图、拿不到西园账簿）。"""
+    _fl = _map_floor_cache.get("floor")
+    if _fl is None:
+        _fl = _read_floor_cached(context)
+    if _fl is not None and _fl < TEN_MIN_FLOOR:
+        print(f"[{tag}] 当前层数 {_fl} < {TEN_MIN_FLOOR}，禁止点群像触发十常侍战斗（交回选蛊惑流程）")
+        return _pick_ten_guhuo_lowfloor(context)
+    for i in range(TEN_BATTLE_CLICK_MAX):
+        if _stopping():
+            return True
+        img = _grab(context)
+        if img is None:
+            time.sleep(_jitter(0.6))
+            continue
+        # 1) 若已经弹出「是否需要更换初始手牌？」→ 点取消，战斗即触发
+        cancel_pt = _ten_hand_change_cancel_pt(context, img=img)
+        if cancel_pt is not None:
+            print(f"[{tag}] 战斗已触发（认到换手牌弹窗）→ 点取消进战斗（不选蛊惑）")
+            _cancel_hand_change_after_ten(context, tag=tag)
+            _wait_ten_battle_start(context, timeout=8.0, tag=tag)
+            return True
+
+        # 2) 按十常侍的战斗.png 模板匹配位置点群像（不断点击触发战斗）
+        match = _match(img, TEN_PORTRAIT_TPL, TEN_PORTRAIT_ROI, TEN_POKE_TPL_SCORE)
+        if match is not None:
+            (bx, by, bw, bh), score = match
+            px, py = _jitter_pt((bx + bw // 2, by + bh // 2), 8)
+            context.tasker.controller.post_click(px, py).wait()
+            print(f"[{tag}] 点十常侍战斗群像[{score}]（第{i + 1}下）@({px},{py})")
+        else:
+            # 模板这帧没对上：看屏幕是不是还停在十常侍事件/蛊惑面板，是则用群像区兜底点
+            txts = [t for t, _b in _ocr_crop_on_frame(context, img, (350, 150, 750, 500), zoom_h=400)]
+            joined = "".join(t or "" for t in txts)
+            if not any(k in joined for k in ("蛊惑", "十常侍", "选择", "阉人", "底线", "好东西")):
+                print(f"[{tag}] 群像模板消失且事件文字也没了（第{i + 1}下后），停止点击交回 pipeline（不选蛊惑）")
+                if _ten_hand_change_cancel_pt(context, img=img) is not None:
+                    _cancel_hand_change_after_ten(context, tag=tag)
+                    _wait_ten_battle_start(context, timeout=8.0, tag=tag)
+                return True
+            px, py = TEN_POKE_PTS[i % len(TEN_POKE_PTS)]
+            context.tasker.controller.post_click(*_jitter_pt((px, py), 8)).wait()
+            print(f"[{tag}] 群像模板未匹配到，兜底点人物区（第{i + 1}下）@({px},{py})")
+        time.sleep(_jitter(0.75))
+
+    print(f"[{tag}] 连点 {TEN_BATTLE_CLICK_MAX} 次仍未见换手牌弹窗，最后做一次安全取消后交回 pipeline")
+    _cancel_hand_change_after_ten(context, tag=tag)
+    return True
+
+
+# 运行期自动补录的「信物名 → 归属武将」持久化文件：进程启动/重载动作时自动合并进 XINWU_OWNER
+XINWU_AUTO_OWNER_JSON = os.path.normpath(os.path.join(
+    CONFIG_DIR, "..", "resource", "xinwu_auto_owner.json"))
+
+
+def _xinwu_load_auto_owner_into_table():
+    try:
+        if os.path.exists(XINWU_AUTO_OWNER_JSON):
+            data = json.load(open(XINWU_AUTO_OWNER_JSON, encoding="utf-8"))
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    k = (k or "").replace(" ", "").strip()
+                    v = (v or "").strip()
+                    if k and v and not _xinwu_owner_for_name(k):
+                        XINWU_OWNER[k] = v
+    except Exception as e:
+        print(f"[XinwuTpl] 读取自动补录归属表失败（忽略不影响运行）: {e}")
+
+
+# v3.0.12：商店门限的「连续拒绝」计数（见 ShopMoneyGate.analyze）
+_gate_refuse = {"key": None, "n": 0}
+
+
+# ==================== 游戏弹窗兜底：新资源更新提示 ====================
+# 实机（1280x720 画布）：游戏会冷不丁弹「提示 / 检测到有新资源可下载是否更新？」，
+# 正好盖在赠礼、地图、结算上面，助手完全看不到底下的武将卡和按钮，
+# 于是每 5 秒空点一次、20 秒判「流程未走通」。2026-10-30 这轮连着中止 3 次就是它。
+POPUP_OK = (532, 475)         # 「确定」= 更新（1280x720 画布）
+
+
+def _entry_sleep(sec: float) -> bool:
+    """分段睡眠（可被停止标志打断）；正常睡满返回 True，被停止打断返回 False。"""
+    end = time.time() + max(0.0, float(sec))
+    while True:
+        if _stopping():
+            return False
+        rem = end - time.time()
+        if rem <= 0:
+            return True
+        time.sleep(min(0.1, rem))
+
+
+def _map_entry_panel_open(context, kind: str) -> bool:
+    """双击进入动作里检查火堆/福袋面板是否已弹出（口径与 fire_panel / fubai_event 识别一致）。"""
+    try:
+        if kind == "fire":
+            return len(_fire_rows(context)) >= 2
+        # 福袋：复用 FubaiEvent 识别（_page_ocr 短缓存保证 28 个事件只做 1 次 OCR）
+        raw = _grab(context)
+        if raw is None:
+            return False
+        canvas = _canvas(raw)
+        _page_ocr_cache.update({"ts": 0.0, "data": None})
+
+        class _Arg:
+            image = canvas
+            custom_recognition_param = {}
+
+        arg = _Arg()
+        probe = FubaiEvent()
+        for ev in FUBAI_EVENTS:
+            arg.custom_recognition_param = {"event": ev}
+            if probe.analyze(context, arg) is not None:
+                return True
+    except Exception as e:
+        print(f"[MapEntry] 面板已开检测异常(按未开继续): {type(e).__name__}: {e}")
+    return False
+
+
+@AgentServer.custom_action("map_icon_entry_click")
+class MapIconEntryClick(CustomAction):
+    """火堆/福袋地图图标「间隔 1 秒双击进入」动作（2026-12-25 用户口径）：
+
+    日志实证点 1 次图标就开的案例极少（多数成功进入实际点了 2~3 下图标，第一下常被吞）。
+    流程：点第 1 下 → 约 1 秒后检查面板是否已开（已开则不点第 2 下，避免误点面板内部）
+          → 未开补点第 2 下 → 交回 pipeline next 轮询；仍不开由节点 timeout + on_error 约 2~5 秒回地图重点。
+    """
+
+    def run(self, context, argv):
+        param = _param_dict(argv)
+        node_name = str(getattr(argv, "node_name", "") or "")
+        kind = str(param.get("kind") or ("fire" if "火堆" in node_name else "fubai"))
+        label = "火堆" if kind == "fire" else "福袋"
+        tpl_name = f"{label}.png"
+
+        cx, cy = 0, 0
+        box = getattr(argv, "box", None)
+        try:
+            if box is not None and hasattr(box, "x"):
+                bx, by, bw, bh = int(box.x), int(box.y), int(box.w), int(box.h)
+            elif box is not None:
+                bx, by, bw, bh = [int(v) for v in list(box)[:4]]
+            else:
+                raise ValueError("box is None")
+            cx, cy = bx + bw // 2, by + bh // 2
+        except Exception:
+            img0 = _grab(context)
+            hit = _match(_canvas(img0), tpl_name, (407, 209, 374, 336), 0.8) if img0 is not None else None
+            if hit:
+                bx, by, bw, bh = hit[0]
+                cx, cy = bx + bw // 2, by + bh // 2
+            else:
+                print(f"[MapEntry] {label} 未拿到识别框且模板兜底未中，本次不盲点")
+                return True
+
+        t0 = time.time()
+        x1, y1 = _jitter_pt((cx, cy))
+        context.tasker.controller.post_click(x1, y1).wait()
+        print(f"[MapEntry] {label} 第 1 次点击图标 ({x1},{y1})")
+
+        # 睡到约 0.65s 做面板检查（检查含 OCR 约 0.3s，出结果时距第 1 下正好约 1 秒）
+        if not _entry_sleep(0.65):
+            return True
+        if _map_entry_panel_open(context, kind):
+            print(f"[MapEntry] {label} 第 1 次点击已打开面板 ✓ 免点第 2 下")
+            return True
+
+        # 补足与第 1 下的间隔 >= 1.0 秒（若 OCR 检查本身已超 1 秒则立即点）
+        rem = 1.0 - (time.time() - t0)
+        if rem > 0 and not _entry_sleep(rem):
+            return True
+        x2, y2 = _jitter_pt((cx, cy))
+        context.tasker.controller.post_click(x2, y2).wait()
+        dt = time.time() - t0
+        print(f"[MapEntry] {label} 面板未开，间隔 {dt:.2f}s 补点第 2 次 ({x2},{y2})；若仍未进交由地图超时重试")
+        return True
+
+
+# ==================== 地图页空转看门狗（v3.0.12） ====================
+# 2026-12-13 13:00 实机：地图上一个节点都命不中（商店门限被 603 次误判、人像节点全被拉黑、
+# 火堆又在节点冷却里），流水线在「继续战斗」原地空转 20 分钟，restartCount 到 5 之后
+# 永久停摆，只能靠人看出来。战斗有空转检测（battle_stall），地图一直没有。
+# 这里同时看两个信号，任一成立就算空转：
+#   ① 地图区域像素 3 分钟没变（MAD < 2）—— 界面冻死，或者点的全都不是节点；
+#   ② 距上次「地图上有实质动作」超过 15 分钟 —— 地图还在动（云飘、装饰动画），但流程不推进。
+# 命中后：清掉人像拉黑 + 节点冷却、存图、打 ⚠ 日志；两次都救不回来就给外部看门狗留
+# tools/tmp/client_frozen.txt，由它重启游戏客户端（agent 自己不能重启任务）。
+_map_progress = [0.0]        # 最近一次「地图上有实质动作」的时间
+
+
+_map_stall = {"prev": None, "last_change": 0.0, "stage": 0,
+              "last_call": 0.0, "shots": 0}
+
+
+def _map_poke(_tag: str = "") -> None:
+    """地图上有实质动作（点到人像、放行节点、进店）→ 空转计时重来。"""
+    _map_progress[0] = time.time()
+
+
+@AgentServer.custom_recognition("map_stall")
+class MapStall(CustomRecognition):
+    CHECK_GAP = 6.0         # 两次判定至少隔 6 秒（「继续战斗」每秒都在跑）
+    STATIC_SEC = 180.0      # 地图画面 3 分钟没变化，且
+    NO_POKE_SEC = 180.0     # 3 分钟内没有任何实质动作
+    HARD_SEC = 900.0        # 兜底：15 分钟没动作，不管画面动没动
+    MARKER_SEC = 480.0      # 空转满 8 分钟还没救回来 → 让外部看门狗重启客户端
+    SHOT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "tools", "tmp")
+    MARKER = os.path.join(SHOT_DIR, "client_frozen.txt")
+
+    def _save(self, img, tag):
+        try:
+            os.makedirs(self.SHOT_DIR, exist_ok=True)
+            p = os.path.join(self.SHOT_DIR,
+                             f"mapstall_{time.strftime('%m%d_%H%M%S')}_{tag}.jpg")
+            cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])[1].tofile(p)
+            _map_stall["shots"] += 1
+            print(f"[MapStall] 现场图 {p}")
+        except Exception:
+            pass
+
+    def _marker(self, idle):
+        try:
+            os.makedirs(self.SHOT_DIR, exist_ok=True)
+            with open(self.MARKER, "w", encoding="utf-8") as fp:
+                fp.write("%s 地图空转 %ds，请重启游戏客户端\n"
+                         % (time.strftime("%Y-%m-%d %H:%M:%S"), int(idle)))
+            print("[MapStall] ⚠⚠ 已写 tools/tmp/client_frozen.txt（外部看门狗会重启客户端）")
+        except Exception as exc:
+            print(f"[MapStall] 写标记失败：{exc}")
+
+    def analyze(self, context, argv):
+        try:
+            return self._run(context, argv)
+        except Exception as exc:
+            print(f"[MapStall] 看门狗自身异常（忽略）：{exc}")
+        return None
+
+    def _run(self, context, argv):
+        now = time.time()
+        if now - _map_stall["last_call"] < self.CHECK_GAP:
+            return None
+        # 上一次调用是很久以前 = 中间离开过地图（去打了一场）→ 当新会话，别拿旧计时误判
+        if _map_stall["last_call"] and now - _map_stall["last_call"] > 60:
+            _map_stall["stage"] = 0
+            _map_stall["prev"] = None
+            _map_progress[0] = now
+        _map_stall["last_call"] = now
+
+        img = _canvas(getattr(argv, "image", None))
+        if img is None:
+            return None
+        # 只有地图页才有左侧「当前挑战：N层」，战斗/结算/弹窗一律不算空转
+        if _read_floor_cached(context, ttl=20) is None:
+            return None
+        if not _map_progress[0]:
+            _map_progress[0] = now
+
+        x0, y0, w, h = MAP_AREA
+        sub = img[y0:y0 + h, x0:x0 + w]
+        if sub.size == 0:
+            return None
+        small = cv2.resize(cv2.cvtColor(sub, cv2.COLOR_BGR2GRAY), (64, 64),
+                           interpolation=cv2.INTER_AREA).astype(np.float32)
+        prev = _map_stall["prev"]
+        if prev is None or prev.shape != small.shape:
+            _map_stall["prev"], _map_stall["last_change"] = small, now
+            return None
+        mad = float(np.abs(small - prev).mean())
+        _map_stall["prev"] = small
+        if mad >= 2.0:
+            _map_stall["last_change"] = now
+
+        static = now - _map_stall["last_change"]
+        idle = now - _map_progress[0]
+        # 心跳：每 5 分钟报一次，证明看门狗真的在跑（不然它静默工作，出问题看不出是不是它没加载）
+        if idle >= 300 and now - _map_stall.get("beat", 0.0) >= 300:
+            _map_stall["beat"] = now
+            print(f"[MapStall] 在线：地图已 {int(idle)}s 没有实质动作（画面 {int(static)}s 没变）")
+        if not ((static >= self.STATIC_SEC and idle >= self.NO_POKE_SEC) or idle >= self.HARD_SEC):
+            return None
+
+        _map_stall["stage"] += 1
+        stage = _map_stall["stage"]
+        _map_progress[0] = now
+        _map_stall["last_change"] = now
+        self._save(img, f"stage{stage}")
+
+        # ① 一律先清掉「人像拉黑 + 节点冷却」：13:00 那次就是这两样把路全堵死的
+        with _map_event_lock:
+            n_try, n_ban = len(_map_event_tries), len(_map_event_ban_at)
+            _map_event_tries.clear()
+            _map_event_ban_at.clear()
+        n_cool = 0
+        for st in MapNodeGuard._state.values():
+            if st.get("cool", 0.0) > now:
+                st["cool"], st["hits"] = 0.0, 0
+                n_cool += 1
+        print(f"[MapStall] ⚠ 地图空转 {int(idle)}s（画面 {int(static)}s 没变，第 {stage} 次）"
+              f"→ 清掉人像拉黑 {n_try}/{n_ban}、节点冷却 {n_cool}，重新探路")
+
+        # ② 两次都没救回来 → 大概率是客户端本身不接受触摸（13:00 那种），交给外部看门狗
+        if stage >= 2 or idle >= self.MARKER_SEC:
+            self._marker(idle)
+        return None
+
+
+_map_event_ban_at = {}       # {格子: 拉黑时间}，超过 MAP_EVENT_BAN_TTL 自动解封（v3.0.9）
+
+
+# 2026-12-25 用户口径：「小狗挡道」不参与，且该事件并不固定出现在同一点位，
+# 拉黑点位没用 → 用原地图模板 狗卡.png 做图片识别，命中即跳过该事件本身（不点开）。
+KAKA_TPL = "狗卡.png"
+
+
+KAKA_MATCH_THRESHOLD = 0.55
+
+
+KAKA_ORANGE_MIN = 0.18   # 狗卡模板橙色占比 ~0.325，地图云/沙地误报 ~0.002
+
+
+def _is_kaka_node(img, cx, cy, r):
+    """判断地图人像圆是否为「小狗挡道/狗卡」节点：模板匹配 + 橙色特征双重确认。"""
+    tpl = _tpl(KAKA_TPL)
+    if img is None or tpl is None:
+        return False
+    pad = 6
+    x1, y1 = max(0, cx - r - pad), max(0, cy - r - pad)
+    x2, y2 = min(img.shape[1], cx + r + pad), min(img.shape[0], cy + r + pad)
+    sub = img[y1:y2, x1:x2]
+    if sub.shape[0] < tpl.shape[0] or sub.shape[1] < tpl.shape[1]:
+        return False
+    res = cv2.matchTemplate(sub, tpl, cv2.TM_CCOEFF_NORMED)
+    _, mx, _, ml = cv2.minMaxLoc(res)
+    if mx < KAKA_MATCH_THRESHOLD:
+        return False
+    m = sub[ml[1]:ml[1] + tpl.shape[0], ml[0]:ml[0] + tpl.shape[1]]
+    hsv = cv2.cvtColor(m, cv2.COLOR_BGR2HSV)
+    orange = float(((hsv[:, :, 0] >= 8) & (hsv[:, :, 0] <= 28)
+                    & (hsv[:, :, 1] >= 100) & (hsv[:, :, 2] >= 120)).mean())
+    return orange >= KAKA_ORANGE_MIN
+
+
+def _filter_kaka_circles(img, circles):
+    """按图片识别剔除「小狗挡道/狗卡」人像节点，返回 (保留列表, 剔除数)。"""
+    kept = []
+    skipped = 0
+    for c in circles:
+        if _is_kaka_node(img, c[0], c[1], c[2]):
+            skipped += 1
+            print(f"[MapEvent] 图片识别到「小狗挡道/狗卡」节点 ({c[0]},{c[1]}) → 跳过该事件，不点开")
+            continue
+        kept.append(c)
+    return kept, skipped
+
+
+# 绿字识别受光线/动画影响偶尔判 0 时，用明确的正面效果词兜底，
+# 避免「该拿的增益项」和「纯空选项」同分后误点左边第一个。
+EVENT_GOOD = (
+    ("获得技能", 18), ("体力上限+", 16), ("体力上限＋", 16),
+    ("回复", 12), ("恢复", 12), ("伤害+", 12), ("伤害＋", 12),
+    ("手牌上限+", 10), ("太平百钱+", 10), ("摸牌+", 8),
+)
+
+
+def _event_three_visible(context):
+    """底部三选一面板是否还在（识别与点击后复核共用同一把尺子）"""
+    page = _all_ocr(context)
+    if not page:
+        return False
+    text = " ".join(t for t, _ in page)
+    # 战斗界面底部也是「三段都有字」的手牌区，不排除的话会疯狂点手牌，
+    # 实测能连点一分多钟把整场战斗卡死
+    if any(k in text for k in EVENT_NOT_THREE):
+        return False
+    if sum(1 for k in CITY_KEYS if k in text) >= 2:
+        return False
+    y1, y2 = EVENT_BAR[1], EVENT_BAR[1] + EVENT_BAR[3]
+    width = 1280
+    hit = [0, 0, 0]
+    for _t, box in page:
+        if not (y1 <= box[1] + box[3] // 2 <= y2):
+            continue
+        cx = box[0] + box[2] // 2
+        hit[min(2, max(0, int(cx * 3 // width)))] += 1
+    # 以前要求三段全有字，但 OCR 偶尔漏掉一整段 → 识别直接判"不是三选一"、
+    # 动作层却允许两段，结果两边不一致掉进"流程未走通"。这里统一成 ≥2 段。
+    return sum(1 for n in hit if n) >= 2
+
+
+# ==================== 火堆休息：三选一，按九项候选池优先级挑 ====================
+# 实际面板是三选一：系统从下面九个候选里随机抽三个展示。
+# 旧「火堆选择」是 OCR(expected=["以逸待劳","稳中求进","固本培元","劫营速战"],
+# order_by="Expected") + Click：ROI 只盖 [85,533,519,44]（左半屏），右半选项根本读不到；
+# 而且 order_by=Expected 永远点列表第一个，认不到就点空、面板留着直到 3 秒超时。
+# 现在全宽放大 OCR 认出当前抽到的三项，按九项全局优先级从这三项里挑最高的一项，
+# 点完复查面板有没有关。
+# 用户口径（2026-12-23）：九项候选池优先级固定为
+# 秣马厉兵 > 劫营速战 > 以逸待劳 > 固本培元 > 稳中求进 > 养精蓄锐 > 积草屯粮 > 研读兵法 > 广纳贤才
+FIRE_OPTIONS = (
+    "秣马厉兵", "劫营速战", "以逸待劳", "固本培元", "稳中求进",
+    "养精蓄锐", "积草屯粮", "研读兵法", "广纳贤才",
+)
+
+
+FIRE_ROI = (0, 510, 1280, 170)      # 底部三张选项卡（标题 + 效果说明）
+
+
+FIRE_FALLBACK = (190, 588)          # OCR 全丢时点第一张卡中心
+
+
+def _fire_rows(context):
+    """火堆面板上认得出的选项 [(选项名, 标题框)]，按画布 x 从左到右。"""
+    found = []
+    seen = set()
+    for t, box in _ocr_up(context, FIRE_ROI, zoom_h=420):
+        for name in FIRE_OPTIONS:
+            if name in t and name not in seen:
+                seen.add(name)
+                found.append((name, box))
+                break
+    return sorted(found, key=lambda x: x[1][0])
+
+
+@AgentServer.custom_recognition("fire_panel")
+class FirePanel(CustomRecognition):
+    """火堆三选一面板：认到至少两个选项名才算，避免在主城/地图上误触发"""
+
+    def analyze(self, context, argv):
+        rows = _fire_rows(context)
+        if len(rows) < 2:
+            return None
+        return (FIRE_ROI[0], FIRE_ROI[1], FIRE_ROI[2], FIRE_ROI[3])
+
+
+# ==================== 福袋分支：三组旧事件 + 九组新事件 + 2026-12-24 新增十六组 ====================
+# 用户 2026-12-23 提供的事件分支。福袋点开后按 pipeline 的福袋.next 依次试探；
+# 命中后由 handle_fubai_event 逐级读屏，按下面的分数挑当层收益最高的一项，
+# 点完复核画面是否推进。**分数越低越优先（与赠礼一致）**：10 最高、20 次选、30 兜底……同分同档。
+# 分数只在同一层内比较（不同层的选项不会同时出现在屏幕上），要改偏好直接调数字即可，不必动逻辑。
+FUBAI_EVENTS = {
+    "蜀汉二杰": {
+        # 注意：「张飞」现属于「战前痛饮」，不能放在这里当标题词，否则会抢流程
+        "titles": ("蜀汉二杰", "蜀汉双杰"),
+        # 2026-12-24 用户实测的完整选项树与出现顺序（分数按层级递增，不同分支不会同屏）：
+        # 第1层：还是走吧 / 看看热闹 / 上前调解
+        #   选「还是走吧」→ 第2层A：连夜抓紧赶路 / 找个客栈休息(-5钱,体+2) / 去喝一杯再说(-5钱,添3张酒)
+        #     选「连夜抓紧赶路」→ 第3层A：给钱 / 硬刚 / 装疯
+        #     选「找个客栈休息」→ 第3层B：质问 / 佯装睡着 / 求饶
+        #     选「去喝一杯再说」→ 事件结束
+        #   选「看看热闹」(速度-1,添2牌) → 第2层C：说走就走(添2酒) / 着急赶路(速度+2,体-1) / 不会喝酒(删5张【杀】)
+        #     选「说走就走」→ 第3层C：猪肉 / 绿豆 / 都好吃（任选其一后结束）
+        #     选「着急赶路」或「不会喝酒」→ 事件结束
+        #   选「上前调解」(速度-2) → 第2层D：溜之大吉 / 苦口婆心 / 严厉斥责（任选其一后结束）
+        "pick": {
+            # ---- 第1层（初始三选一）----
+            "还是走吧": 10,        # 速度+1，删 1 青龙偃月刀 + 1 丈八蛇矛
+            "看看热闹": 20,        # 速度-1，随机添 2 张牌
+            "上前调解": 30,        # 速度-2
+            # ---- 第2层A（选「还是走吧」后）----
+            "连夜抓紧赶路": 40,    # → 第3层A（给钱 / 硬刚 / 装疯）
+            "找个客栈休息": 50,    # -5 钱，体+2；→ 第3层B（质问 / 佯装睡着 / 求饶）
+            "去喝一杯再说": 60,    # -5 钱，添 3 张酒；结束
+            # ---- 第2层C（选「看看热闹」后）----
+            "说走就走": 70,        # 添 2 酒；→ 第3层C（猪肉 / 绿豆 / 都好吃）
+            "着急赶路": 80,        # 速度+2，体力-1；结束
+            "不会喝酒": 90,        # 删 5 张【杀】；结束
+            # ---- 第3层A（选「连夜抓紧赶路」后）----
+            "给钱": 100,           # 速度+10，失去全部钱
+            "硬刚": 110,           # 【杀】伤害+2
+            "装疯": 120,           # 行动牌转随机战法牌，战法伤害转移至【杀】伤害
+            # ---- 第3层B（选「找个客栈休息」后）----
+            "质问": 130,           # 【杀】伤害+2
+            "佯装睡着": 140,       # 战法伤害+4，失全部钱
+            "求饶": 150,           # 【杀】伤害随机转其他属性，失一半钱
+            # ---- 第3层C（选「说走就走」后）----
+            "猪肉": 160,           # 战法增伤-1，得张飞信物
+            "绿豆": 170,           # 得关羽信物
+            "都好吃": 180,         # 随机添武将牌
+            # ---- 第2层D（选「上前调解」后）----
+            "溜之大吉": 190,       # 得 1 行囊
+            "苦口婆心": 200,       # 战法增伤+2
+            "严厉斥责": 210,       # 初始手牌+2
+        },
+    },
+    "仙人来访": {
+        "titles": ("仙人来访",),
+        # 用户口径：只走「不予搭理 → 径直离去」（速度+1+2，之后两战每战结束再+1），
+        # 其余分支（含原次选「帮他办事 → 上前阻拦」）全部删除，不参与识别与点击。
+        "pick": {
+            "不予搭理": 10,       # 速度+1
+            "径直离去": 20,       # 速度+2，之后 2 战每战结束速度+1
+        },
+    },
+    "汉家集市": {
+        "titles": ("汉家集市", "刘邦", "刘备"),
+        # 用户口径：主选「买一双鞋」，备选「还是走吧」；其余分支删除。
+        # 保留「一双草鞋」作入口词：第一层若先显示它，点开后才会出现买一双鞋/还是走吧。
+        "pick": {
+            "买一双鞋": 10,       # 主选项：-8 钱，速度+3
+            "还是走吧": 20,       # 备选：速度+1
+            "一双草鞋": 30,       # 入口：添 1 张【杀】
+        },
+    },
+    # ---------- 以下九组为用户新增的福袋事件 ----------
+    "造船大业": {
+        "titles": ("造船大业", "甘宁"),
+        # 2026-12-25 按真实采集【】标题校正键名与分值（效果与原口径一一对应）
+        "pick": {
+            "出钱": 10,           # 太平百钱-15，速度+4
+            "出力": 20,           # 之后 3 战每战结束 -1 体，之后速度+4
+            "不关我事": 30,       # 速度+2（原键「无视」与真实标题不符）
+        },
+    },
+    "盗贼作祟": {
+        "titles": ("盗贼作祟", "蔡文姬"),
+        "pick": {
+            "无视": 10,           # 速度+4，之后 3 战每战失 5 钱（用户指定：最高优先）
+            "帮忙追捕": 20,       # -2 体，得蔡文姬武将牌
+            "帮忙报官": 30,       # 速度-2，战法伤害+1
+        },
+    },
+    "琴弦裂帛": {
+        "titles": ("琴弦裂帛", "周瑜"),
+        "pick": {
+            "假意应允": 10,       # 速度+4，删 8 张火属性牌
+            "渡江送信": 20,       # 速度+2，-10 钱
+            "拆信偷看": 30,       # 速度-1，添 2 张「易」
+        },
+    },
+    "世子之争": {
+        "titles": ("世子之争", "扶苏"),
+        "pick": {
+            "静待时机": 10,       # 默认首选：每战结束若体力>15 与赵高战，胜后全属性+1
+            "远逃海外": 20,       # 速度+4，【杀】伤-2，战法伤+1
+            "兴兵夺权": 30,       # 默认末选（高风险）；主页缓存血量>15 时在动作里动态提到第一
+        },
+    },
+    "鸿门执剑": {
+        "titles": ("鸿门执剑", "范增"),
+        "pick": {
+            "赶紧溜走": 10,       # 速度+3，3 战后与项羽范增战（用户指定：最高优先）
+            "啊？我？": 20,       # 战法增伤+2，随机删 6 张行动牌
+            "啊我": 20,           # OCR 漏标点时的别名
+            "说干就干": 30,       # 增强 6 张装备，与刘邦樊哙战
+        },
+    },
+    "余音绕梁": {
+        "titles": ("余音绕梁", "韩娥"),
+        # 2026-12-25 按真实采集【】标题校正键名与分值（效果与原口径一一对应）
+        "pick": {
+            "另寻他法": 10,       # 失一半钱，速度+3
+            "恳请放歌退敌": 20,   # 【杀】伤+2，之后 3 战行动后弃 2 牌
+            "献己为质保她平安": 30, # 体力上限-3，3 战后韩娥入队（原键「以身担保」）
+        },
+    },
+    "醉酒奉孝": {
+        "titles": ("醉酒奉孝", "郭嘉"),
+        # 用户指定：一口回绝 > 表示质疑（兜底）> 请他喝酒（也可以选，优先度最低）
+        "pick": {
+            "一口回绝": 10,       # 速度+2（首选）
+            "表示质疑": 20,       # 2 张战法牌转行动牌（次选/兜底）
+            "请他喝酒": 30,       # -8 钱，添郭嘉武将牌（最低优先，前两项都没认到/没点动时才选）
+        },
+    },
+    "长坂孤灯": {
+        "titles": ("长坂孤灯", "赵云"),
+        # 2026-12-25 按真实采集【】标题校正键名与分值（效果与原口径一一对应）
+        "pick": {
+            "从密道撤离": 10,     # 速度+2
+            "捂住他的嘴": 20,     # 速度+1，3 战后得赵云武将牌（原键「封口」）
+            "引开追兵": 30,       # 与曹操张郃战，胜利得赵云信物
+        },
+    },
+    "战前痛饮": {
+        "titles": ("战前痛饮", "张飞"),
+        "pick": {
+            "痛饮": 10,           # 默认首选：回 1 体，之后 2 战每战结束速度+1
+            "规劝": 20,           # 默认次选：删 2 张【闪】，得张飞武将牌
+            "连夜离开": 30,       # 默认末选：得行囊；主页缓存背包满(N==M)时动态提到第一（8/8→8/9）
+        },
+    },
+    # ---------- 2026-12-24 用户新增十六组福袋事件（王异·复仇烛火内容相同只配一份） ----------
+    # titles 只放四字专属事件名，不放人名：人名（如曹操/甘宁）会出现在别的事件选项说明里，避免抢识别。
+    "治国之道": {
+        "titles": ("治国之道",),
+        # pick 的键对应【武】【仁】【法】标签字（匹配逻辑见 _fubai_options 治国之道专支）
+        "pick": {
+            "武": 10,            # 【杀】伤+2，之后 3 战手牌上限-1（延续原治国之道选武口径）
+            "仁": 20,            # 【杀】伤害全部转战法伤害
+            "法": 30,            # 李斯入队
+        },
+    },
+    "篝火狐鸣": {
+        "titles": ("篝火狐鸣",),
+        "pick": {
+            "大声恐吓": 10,      # 战法增伤-1，【杀】伤+1（用户指定：最高优先）
+            "悄悄靠近": 20,      # 添2张「狐鸣」，得30钱
+            "继续休息": 30,      # 随机删2牌，回1体
+        },
+    },
+    "遭遇黥布": {
+        "titles": ("遭遇黥布",),
+        # 2026-12-25 按真实采集【】标题校正键名与分值（效果与原口径一一对应）
+        "pick": {
+            "正面交锋": 10,      # 【杀】伤+1，与强化英布战（用户指定：最高优先）
+            "交个朋友": 20,      # 删全部休养生息，英布并肩作战
+            "躲在暗处": 30,      # 战法增伤+1
+        },
+    },
+    "垓下去留": {
+        "titles": ("垓下去留",),
+        # 2026-12-25 按真实采集【】标题校正键名与分值（效果与原口径一一对应）
+        "pick": {
+            "坚持留下": 10,      # 【杀】伤+1，与强化刘邦战（用户指定：最高优先）
+            "答应离开": 20,      # 【杀】伤害翻倍并随机转移至其他属性
+            "再等等看": 30,      # 速度随机转移至其他属性
+        },
+    },
+    "奸雄相邀": {
+        "titles": ("奸雄相邀",),
+        "pick": {
+            "谈谈条件": 10,      # 得30钱，8战后失30钱并战曹操
+            "一口答应": 20,      # 得曹操信物，8战后失去，对战强化曹操
+            "婉拒": 30,          # 连续3战每战添武将牌，之后战强化曹操
+        },
+    },
+    "重金买计": {
+        "titles": ("重金买计",),
+        # 2026-12-25 按真实采集【】标题校正键名与分值（效果与原口径一一对应）
+        "pick": {
+            "另寻他人": 10,      # 2战后得张良太公六韬（原键「换人」）
+            "讨价还价": 20,      # 连续6战每战添1陈平战法并-5钱（原键「砍价」）
+            "忍痛散财": 30,      # -40钱，添陈平6专属战法牌（原键「散财」）
+        },
+    },
+    "复仇烛火": {
+        "titles": ("复仇烛火",),
+        "pick": {
+            "承诺完成": 10,      # 复制全部行动牌加入牌堆
+            "向官府告发": 20,    # 随机删8张牌
+            "从长计议": 30,      # 连续10战每战添1张【杀】
+        },
+    },
+    "铜雀春深": {
+        "titles": ("铜雀春深",),
+        "pick": {
+            "英雄救美": 10,      # 得半数水属性牌数的钱，战曹操
+            "告知曹操": 20,      # 【杀】伤-1，添大乔武将牌
+            "旁观": 30,          # 随机删8张水属性牌
+        },
+    },
+    "虎符在手": {
+        "titles": ("虎符在手",),
+        "pick": {
+            "杀帅夺军": 10,      # -2体，复制8张装备牌
+            "威逼利诱": 20,      # 50%消耗6钱，50%失2点随机属性，复制8张行动牌
+            "晓之以理": 30,      # 速度-2，复制8张战法牌
+        },
+    },
+    "辕门射戟": {
+        "titles": ("辕门射戟",),
+        "pick": {
+            "同意赌约": 10,      # 随机2个战役属性+1（用户指定：最高优先）
+            "拒绝": 20,          # 战吕布，胜利得吕布武将牌
+            "干扰": 30,          # 战张辽，胜利得张辽武将牌
+        },
+    },
+    "窃符事泄": {
+        "titles": ("窃符事泄",),
+        "pick": {
+            "放她离开": 10,      # 3战后如姬入队
+            "夺兵符": 20,        # 战如姬信陵君，胜利得魏虎符
+            "揭发": 30,          # 添魏虎符，2战后删虎符及2张随机牌
+        },
+    },
+    "天公作法": {
+        "titles": ("天公作法",),
+        # 2026-12-25 按真实采集【】标题校正键名与分值（效果与原口径一一对应）
+        "pick": {
+            "拒绝迷信": 10,      # 无类型牌全转行动牌（用户指定：最高优先）
+            "欣然接受": 20,      # 双方各添2张符水，回2体
+            "报告朝廷": 30,      # 战三兄弟，胜利得三人武将牌（原键「上报朝廷」）
+        },
+    },
+    "锦帆夜渡": {
+        "titles": ("锦帆夜渡",),
+        "pick": {
+            "隐瞒消息": 10,      # 战法伤+1，下场战后-2体
+            "搜查船只": 20,      # 删2防具，增强4装备
+            "引开敌船": 30,      # 战曹操，胜利得甘宁武将牌
+        },
+    },
+    "老将之忧": {
+        "titles": ("老将之忧",),
+        # 2026-12-24 用户指定：上书绝对不选（pick 里保留仅供事件识别计数，动作中强制剔除、重试也不碰）
+        "pick": {
+            "吃喝": 10,          # 添2桃2酒（首选）
+            "披甲": 20,          # 随机添4装备（次选）
+            "上书": 30,          # 得40钱，【杀】伤-1（绝不选！仅用于识别占位）
+        },
+    },
+    "三顾茅庐": {
+        "titles": ("三顾茅庐",),
+        # 2026-12-24 用户指定：只能选「叫醒」并多次点，绝不去选另两项（另两项仅留作识别占位）
+        "pick": {
+            "叫醒": 10,          # 随机删2战法牌，得诸葛亮武将牌（唯一会点的选项）
+            "另寻他人": 20,      # 速度-2，得陈宫武将牌（绝不点，仅识别占位）
+            "等待": 30,          # 速度-4，得诸葛亮信物（绝不点，仅识别占位）
+        },
+    },
+    "火噬连营": {
+        "titles": ("火噬连营",),
+        # 2026-12-24 用户指定：删除「点火」选项（不再进候选），只留 换计策 > 逆风突袭
+        "pick": {
+            "换计策": 10,        # 添1张「七星祭风」（首选）
+            "逆风突袭": 20,      # 删4张火属性牌，添2张「夺粮劫营」（次选）
+        },
+    },
+}
+
+
+# 「无视」在造船大业与盗贼作祟里都存在；「拒绝」在辕门射戟与天公作法、
+# 「等待」在垓下去留与三顾茅庐、「离开」也可能是「放她离开」的子串，单凭一个词不能判定事件
+FUBAI_SHARED_OPTIONS = frozenset(("无视", "拒绝", "等待", "离开"))
+
+
+_FUBAI_STUCK_MAX = 4                 # 同一层连点几次没推进就停手，交给兜底
+
+
+# 2026-12-24 严格禁选事件：候选过滤后只点允许项，绝不回退到禁选项
+#   老将之忧：只点 吃喝/披甲（上书绝对不选）
+#   三顾茅庐：只点 叫醒，允许多次重复点（另寻他人/等待 绝不点）
+#   火噬连营：点火已删除（只点 换计策/逆风突袭）
+FUBAI_STRICT_ONLY = ("老将之忧", "三顾茅庐", "火噬连营")
+
+
+_fubai_strict_wait = {"log_ts": 0.0}  # 允许项暂时未 OCR 到时的节流日志时间戳
+
+
+def _fubai_strict_filter(event, opts):
+    if event == "三顾茅庐":
+        return [o for o in opts if o[1] == "叫醒"]
+    if event == "老将之忧":
+        return [o for o in opts if o[1] != "上书"]
+    if event == "火噬连营":
+        return [o for o in opts if o[1] != "点火"]
+    return list(opts)
+
+
+_fubai_stuck = [0, ""]               # [次数, 上次选项签名]
+
+
+# 2026-12-24 23:28 用户口径：蜀汉二杰固定走速度路线「还是走吧 → 连夜抓紧赶路 → 给钱」，
+# 不按太平百钱分叉（≥60 也不改选「硬刚」），由 FUBAI_EVENTS["蜀汉二杰"]["pick"] 静态分数直接决定。
+# 2026-12-24 23:25 用户口径：解除「蜀汉二杰」命中即停，改由 handle_fubai_event
+# 按已核对的完整选项树自动选点；保留下面 fail-fast 异常停任务作为安全网
+# （识别/点击/异常 bug 仍立即停止，保留现场与日志，不静默交给兜底继续跑）。
+# agent 与 studio 是父子进程，用 stdout 哨兵行通知 studio 调 stop_task()；
+# 每个任务周期只触发一次，停止标志存在时重新武装，避免刷屏或重复停。
+FUBAI_STOP_EVENTS = ()
+
+
+_fubai_stop_armed = [True]
+
+
+def _fubai_stop_now(reason):
+    """请求 studio 立即停止任务；返回本次是否真的发出停止请求。"""
+    if _stopping():
+        _fubai_stop_armed[0] = True
+        return False
+    if not _fubai_stop_armed[0]:
+        return False
+    _fubai_stop_armed[0] = False
+    print(f"[STOP_BY_EVENT] {reason}，已停止任务，请查看日志与画面", flush=True)
+    time.sleep(1.0)
+    return True
+
+
+def _fubai_stop_once(event):
+    if event not in FUBAI_STOP_EVENTS:
+        return False
+    return _fubai_stop_now(f"遇到{event}，请手动处理")
+
+
+def _fubai_bug_stop(event, reason):
+    """新功能测试期 fail-fast：识别/点击/异常出 bug 就停任务，保留现场。"""
+    _fubai_stop_now(f"新功能异常 [{event}] {reason}")
+
+
+# ==================== 地图主页血量 / 背包自动缓存（弹窗遮挡主页时供福袋事件查询） ====================
+# 2026-12-24 用户口径：「打开弹窗时是无法在主页识别的，自动记录血量和背包数据」。
+# 左卡绿色竖排三行「当前体力 / 上限」的第一行数字用 ROI [264, 430, 28, 26]（实机离线 MAA OCR 验证只出当前体力），
+# 左下第一行「背包 N/M」用 [180, 544, 88, 30]（排除下一行仓库 N/99）。
+# 采样挂在 MapNodeGuard.analyze（地图主循环每轮必扫，且点福袋图标前刚扫过），2 秒节流、直接用当前帧零额外截屏。
+MAP_HP_ROI = (263, 428, 30, 19)   # 只框第一行体力数字(y432~446)，下沿447避开下方'/'符号(y448起)，与数字颜色无关
+
+
+MAP_BAG_ROI = (180, 544, 88, 30)
+
+
+VITALS_CACHE_MAX_AGE = 1800.0     # 缓存最长有效 30 分钟（正常回地图后 2 秒内就会刷新）
+
+
+FUBAI_HP_CHOOSE_XINGBING = 15     # 世子之争：主页缓存血量 > 15 时选「兴兵夺权」
+
+
+_map_vitals = {
+    "hp": None, "bag_used": None, "bag_cap": None,
+    "ts": 0.0, "last_try": 0.0,
+}
+
+
+def _ocr_crop_on_frame(context, img, roi, zoom_h=120):
+    """在已有 1280×720 帧上裁小框放大做 OCR（不重新截屏），返回 [(文本, box_逻辑坐标)]。"""
+    x, y, w, h = [int(v) for v in roi]
+    crop = img[max(0, y):y + h, max(0, x):x + w]
+    if crop.size == 0:
+        return []
+    scale = float(zoom_h) / crop.shape[0]
+    up = cv2.resize(crop, (max(1, int(crop.shape[1] * scale)), int(zoom_h)),
+                    interpolation=cv2.INTER_CUBIC)
+    detail = context.run_recognition_direct(
+        JRecognitionType.OCR,
+        JOCR(roi=[0, 0, up.shape[1], up.shape[0]], expected=[]),
+        up,
+    )
+    out = []
+    if detail and detail.hit:
+        for r in detail.all_results or []:
+            t = (getattr(r, "text", "") or "").strip().replace(" ", "")
+            if t:
+                bx, by, bw, bh = r.box
+                out.append((t, (int(bx / scale) + x, int(by / scale) + y,
+                                int(bw / scale), int(bh / scale))))
+    return out
+
+
+def _sample_map_vitals(context, img):
+    """只在主页「当前体力」和「背包 N/M」同时清晰读到时才更新缓存（防弹窗半遮挡污染数据）。"""
+    now = time.time()
+    if now - _map_vitals["last_try"] < 2.0:
+        return
+    _map_vitals["last_try"] = now
+    try:
+        if img is None or img.shape[0] != 720 or img.shape[1] != 1280:
+            return
+        hp = None
+        hp_nums = []
+        for t, b in _ocr_crop_on_frame(context, img, MAP_HP_ROI, zoom_h=120):
+            if str(t).isdigit():
+                v = int(t)
+                cy = b[1] + b[3] / 2.0
+                # 不依赖绿字颜色（血量变色后白/红/黄字同样识别），只卡像素框位置：必须在第一行数字带内
+                if 0 <= v <= 99 and 428 <= cy <= 444:
+                    hp_nums.append((b[1], v))
+        if hp_nums:
+            hp_nums.sort()
+            hp = hp_nums[0][1]
+
+        bag_used = bag_cap = None
+        bag_hits = []
+        for t, b in _ocr_crop_on_frame(context, img, MAP_BAG_ROI, zoom_h=120):
+            s = str(t).replace(" ", "")
+            if "仓" in s or "库" in s:
+                continue
+            m = re.search(r"(\d{1,3})\s*[/|｜]\s*(\d{1,3})", s)
+            if m:
+                u, c = int(m.group(1)), int(m.group(2))
+                if 0 <= u <= c and 1 <= c <= 200:
+                    bag_hits.append((b[1], u, c))
+        if bag_hits:
+            bag_hits.sort()
+            _, bag_used, bag_cap = bag_hits[0]
+
+        if hp is not None and bag_used is not None:
+            changed = (hp != _map_vitals["hp"] or bag_used != _map_vitals["bag_used"]
+                       or bag_cap != _map_vitals["bag_cap"])
+            _map_vitals.update({
+                "hp": hp, "bag_used": bag_used, "bag_cap": bag_cap, "ts": now,
+            })
+            # 注：背包内移出信物时左下角「背包 N/M」会模糊不可读，不用 N/M 变化检测背包减少；
+            # 改由 StashXinwu 的「吕布保 3 格」实际挪出信物后触发（见 StashXinwu.run 末尾）。
+            if changed:
+                print(f"[MapVitals] 主页缓存更新：当前体力={hp}，背包={bag_used}/{bag_cap}")
+    except Exception as exc:
+        print(f"[MapVitals] 采样异常（忽略，不影响地图流程）：{exc}")
+
+
+def _cached_hp():
+    """返回 (当前体力, 缓存多少秒前记录的)；没有新鲜缓存返回 (None, 0.0)。"""
+    if _map_vitals["hp"] is None or not _map_vitals["ts"]:
+        return None, 0.0
+    age = time.time() - _map_vitals["ts"]
+    if age > VITALS_CACHE_MAX_AGE:
+        return None, age
+    return _map_vitals["hp"], age
+
+
+def _cached_bag():
+    """返回 (已用格数, 总容量, 缓存多少秒前记录的)；没有新鲜缓存返回 (None, None, 0.0)。"""
+    if _map_vitals["bag_used"] is None or _map_vitals["bag_cap"] is None or not _map_vitals["ts"]:
+        return None, None, 0.0
+    age = time.time() - _map_vitals["ts"]
+    if age > VITALS_CACHE_MAX_AGE:
+        return None, None, age
+    return _map_vitals["bag_used"], _map_vitals["bag_cap"], age
+
+
+def _boost_fubai_option(opts, key):
+    """把指定选项提到当前层第一位（分数给 0 = 最小最优先；只调当前可见 opts，不改全局静态配置）。"""
+    boosted = [(0 if o[1] == key else o[0], o[1], o[2], o[3]) for o in opts]
+    return sorted(boosted, key=lambda x: (x[0], len(x[3])))
+
+
+# ========== 福袋事件全屏 OCR 采集（只读，不改识别/点击逻辑） ==========
+# 2026-12-25：重金买计事故暴露出 pick 词表用的是用户给的简称（换人/砍价/散财），
+# 与实机选项标题（如【忍痛散财】）对不上；只修一个事件不够，需要把所有 28 个事件
+# 的真实选项页 OCR 全量留档，再逐事件核对补正 pick 键与优先级。
+# 每次 _fubai_options 拿到的全屏 OCR 都会按「当前画面命中标题」归档并去重落盘。
+FUBAI_OCR_CAPTURE_FILE = os.path.normpath(os.path.join(CONFIG_DIR, "..", "resource", "fubai_option_ocr.jsonl"))
+
+
+_fubai_capture_seen = set()
+
+
+_fubai_capture_lock = threading.Lock()
+
+
+def _fubai_capture_progress():
+    """返回 (已采到选项页的事件数, 总事件数, 是否 28 个全采齐)。
+
+    选项页必须无「确认」按钮且有效行里出现【】选项标题；结果页/无【】弹窗不算完成。
+    """
+    try:
+        done = set()
+        if os.path.exists(FUBAI_OCR_CAPTURE_FILE):
+            for line in open(FUBAI_OCR_CAPTURE_FILE, encoding="utf-8"):
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                if not rec.get("has_confirm") and _fubai_has_bracket_line(rec.get("lines", [])):
+                    done.add(rec.get("event"))
+        total = len(FUBAI_EVENTS)
+        return len(done & set(FUBAI_EVENTS)), total, set(FUBAI_EVENTS) <= done
+    except Exception:
+        return 0, len(FUBAI_EVENTS), False
+
+
+def _fubai_has_bracket_line(lines):
+    """有效行（或传入字典列表的 ok 行）里是否出现【】/[] 标签。"""
+    for l in lines:
+        if isinstance(l, dict) and not l.get("ok", True):
+            continue
+        s = l["t"] if isinstance(l, dict) else str(l[0])
+        if ("【" in s and "】" in s) or ("[" in s and "]" in s):
+            return True
+    return False
+
+
+def _fubai_capture_page(page, probe_event):
+    """把福袋事件选项页/结果页的全屏 OCR 原文（文本+box+过滤标记）去重落盘。
+
+    无「确认」按钮的画面必须出现【】选项标签才按选项页采集（挡掉换手牌弹窗、
+    技能面板等无【】的误命中）；事件标题也只在 ok 有效行内匹配。
+    只读旁路：不返回任何值、不影响识别结果和点击动作；采集失败也不抛异常。
+    """
+    try:
+        if not page:
+            return
+        flat = [(str(t).replace(" ", "").replace("\u3000", ""), box) for t, box in page]
+        lines = []
+        sig_parts = []
+        for s, box in flat:
+            x, y, w, h = (int(v) for v in box)
+            cx, cy = x + w // 2, y + h // 2
+            ok = (len(s) <= 40 and 90 <= cy <= 650
+                  and not (cx > 985 and cy < 570) and not (cx < 125 and cy < 520))
+            lines.append({"t": s, "box": [x, y, w, h], "c": [cx, cy], "ok": ok, "len": len(s)})
+            if ok:
+                sig_parts.append(f"{s}@{x},{y}")
+        has_confirm = any(l["t"] == "确认" for l in lines)
+        if not has_confirm and not _fubai_has_bracket_line(lines):
+            return
+        ok_flat = [(l["t"], l["box"]) for l in lines if l["ok"]]
+        # 从有效行文字判定画面实际属于哪个事件（28 个事件标题互查，不依赖当前 pipeline 探针）
+        hits = []
+        for ev, conf in FUBAI_EVENTS.items():
+            for title in conf["titles"]:
+                if any(title in s for s, _ in ok_flat):
+                    hits.append((len(title), ev, title))
+                    break
+        if not hits:
+            return
+        hits.sort(reverse=True)
+        actual = hits[0][1]
+        sig = actual + "|" + "|".join(sig_parts)
+        with _fubai_capture_lock:
+            if sig in _fubai_capture_seen:
+                return
+            _fubai_capture_seen.add(sig)
+            os.makedirs(os.path.dirname(FUBAI_OCR_CAPTURE_FILE), exist_ok=True)
+            rec = {
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "event": actual,
+                "titles": sorted({h[2] for h in hits}),
+                "probe_event": probe_event,
+                "has_confirm": has_confirm,
+                "lines": lines,
+            }
+            with open(FUBAI_OCR_CAPTURE_FILE, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            print(f"[FubaiCapture] 采集 {actual} 全屏OCR {len(lines)} 行"
+                  f"（{'结果页' if rec['has_confirm'] else '选项页'}，探针={probe_event}）")
+    except Exception as exc:
+        print(f"[FubaiCapture] 采集异常（不影响识别）: {type(exc).__name__}: {exc}")
+
+
+def _fubai_norm_text(s):
+    """福袋 OCR 文本归一化：去空白 + 形近缺笔字归位（□/囗 → 口，如「【一□答应】」=「一口答应」）。"""
+    return str(s).replace(" ", "").replace("\u3000", "").replace("□", "口").replace("囗", "口")
+
+
+_FUBAI_EFFECT_WORDS = ("速度", "删除", "添加", "失去", "获得", "太平百钱", "牌堆",
+                       "体力", "伤害", "战法", "回合", "信物", "武将牌", "每场",
+                       "之后", "随机", "持续", "与更强")
+
+
+def _fubai_title_line(s):
+    """是不是带【】的选项标题行（如【还是走吧】）；含标点或效果说明词的副作用行不算。"""
+    if not (("【" in s and "】" in s) or ("[" in s and "]" in s)):
+        return False
+    if len(s) > 16 or any(w in s for w in _FUBAI_EFFECT_WORDS):
+        return False
+    return not any(ch in s for ch in ("，", ",", "。", "：", ":"))
+
+
+_page_ocr_cache = {"ts": 0.0, "data": None}
+
+
+def _page_ocr(context, img=None, ttl=0.65):
+    """给同一轮 pipeline 的多个福袋识别节点共享的「短时效整屏 OCR」。
+
+    28 个福袋事件节点在同一轮 next 扫描里画面相同，以前每个节点各自截屏 + 全屏 OCR 2~3 次，
+    一轮下来 50~80 次 OCR 要 14~17 秒；现在 0.65 秒窗口内只截屏+OCR 一次，其余节点纯字符串匹配。
+    优先复用框架识别时传进来的 argv.image 当前帧（零额外 ADB 截图）。
+    仅用于 FubaiEvent.analyze 识别；点击后的复核仍由 handle_fubai_event 走 _all_ocr 现截现认。
+    """
+    now = time.time()
+    if _page_ocr_cache["data"] is not None and now - _page_ocr_cache["ts"] < ttl:
+        return _page_ocr_cache["data"]
+    try:
+        if img is None:
+            context.tasker.controller.post_screencap().wait()
+            raw = context.tasker.controller.cached_image
+        else:
+            raw = img
+        canvas = _canvas(raw)
+        detail = context.run_recognition_direct(
+            JRecognitionType.OCR, JOCR(roi=[0, 0, 1280, 720], expected=[]), canvas
+        )
+    except Exception as e:
+        print(f"[FubaiOCR] 整屏 OCR 异常: {e}")
+        return []
+    out = []
+    if detail and detail.hit:
+        for r in detail.all_results or []:
+            text = (getattr(r, "text", "") or "").strip().replace(" ", "")
+            if text:
+                out.append((text, tuple(r.box)))
+    _page_ocr_cache["ts"] = time.time()
+    _page_ocr_cache["data"] = out
+    return out
+
+
+def _fubai_options(context, event, page=None):
+    """当前屏幕上属于该事件的可见选项 [(分数, 名称, box, 原文)]，按分数升序（分越低越优先）。"""
+    conf = FUBAI_EVENTS.get(event)
+    if not conf:
+        return []
+    found = {}
+    title_found = {}
+    plain_found = {}
+    # 分数低的词排前面（分越低越优先）：一条 OCR 长句若同时含多个选项词，优先认低分那个
+    picks = sorted(conf["pick"].items(), key=lambda kv: kv[1])
+    if page is None:
+        page = _all_ocr(context)
+    # 全量留档所有福袋事件的选项页/结果页 OCR，供后续补正 pick 词表（保留 OCR 原文）
+    _fubai_capture_page(page, event)
+    # 结果页保护：点完选项进入结果页并弹出「确认」时，说明行（如「忍痛散财，失去40太平百钱…」）
+    # 常含选项子串，不能再当可点选项反复点，返回空让 recognition 不命中，交给 next 里的「事件确认」收尾
+    if any(_fubai_norm_text(t) == "确认" for t, _ in page):
+        return []
+    for t, box in page:
+        s = _fubai_norm_text(t)
+        if event == "治国之道":
+            # 只认卡顶的【法】【仁】【武】标签（或独立短行「武：…」），防止单字「法」匹配到「战法伤害」
+            matched_key = None
+            for bare, tag in (("武", "【武】"), ("仁", "【仁】"), ("法", "【法】")):
+                if tag in s and s.find(tag) <= 4:
+                    matched_key = bare
+                    break
+                if re.match(r"^[【\[]?" + bare + r"[】\]]?[，,、：:]", s):
+                    matched_key = bare
+                    break
+            if not matched_key:
+                continue
+            score = conf["pick"][matched_key]
+            prev = found.get(matched_key)
+            if prev is None or len(s) < len(prev[3]):
+                found[matched_key] = (score, matched_key, box, s)
+            continue
+        if not s or len(s) > 40:
+            continue
+        cx, cy = box[0] + box[2] // 2, box[1] + box[3] // 2
+        # 排除顶部状态栏、右侧武将卡/装备栏、左侧导航、底部系统栏
+        if cy < 90 or cy > 650 or (cx > 985 and cy < 570) or (cx < 125 and cy < 520):
+            continue
+        bucket = title_found if _fubai_title_line(s) else plain_found
+        for key, score in picks:
+            if key in s:
+                prev = bucket.get(key)
+                # 一个词认到多条时，取最短的那条（通常就是选项标题本身）
+                if prev is None or len(s) < len(prev[3]):
+                    bucket[key] = (score, key, box, s)
+                break
+    if event != "治国之道":
+        # 带【】的标题行优先：中间层没有「确认」按钮，上一层结果说明行仍留屏且含旧选项词
+        # （如「还是走吧，速度+1，删除牌堆中1张青龙偃月刀…」），若混进候选会先误点说明行白点一次。
+        # 本层读到标题行就只用标题行；一个都没读到时才回退普通行，防止 OCR 漏读【】。
+        ignored = [k for k in plain_found if k not in title_found]
+        if title_found and ignored:
+            print(f"[Fubai] 优先带【】标题行，忽略说明行误命中：{'、'.join(ignored)}")
+        found = title_found or plain_found
+    return sorted(found.values(), key=lambda x: (x[0], len(x[3])))
+
+
+def _fubai_title(context, event, page=None):
+    conf = FUBAI_EVENTS.get(event)
+    if not conf:
+        return False
+    if page is None:
+        page = _all_ocr(context)
+    text = " ".join(_fubai_norm_text(t) for t, _ in page)
+    return any(k in text for k in conf["titles"])
+
+
+def _fubai_sig(opts):
+    return "|".join(sorted(o[1] for o in opts))
+
+
+def _fubai_frame_diff(a, b):
+    if a is None or b is None or a.shape != b.shape:
+        return 999.0
+    try:
+        ga = cv2.resize(cv2.cvtColor(a, cv2.COLOR_BGR2GRAY), (32, 18)).astype("int16")
+        gb = cv2.resize(cv2.cvtColor(b, cv2.COLOR_BGR2GRAY), (32, 18)).astype("int16")
+        return float(np.abs(ga - gb).mean())
+    except Exception:
+        return 999.0
+
+
+@AgentServer.custom_recognition("fubai_event")
+class FubaiEvent(CustomRecognition):
+    """福袋点开后的三类事件：认到事件标题或本事件至少两个选项词才命中"""
+
+    def analyze(self, context, argv):
+        event = _param_dict(argv).get("event", "")
+        if event not in FUBAI_EVENTS:
+            return None
+        try:
+            page = _page_ocr(context, img=getattr(argv, "image", None))
+            text = " ".join(t for t, _ in page)
+            # 治国之道的【武】效果说明自带「手牌上限-1」，不能拿「手牌」当战斗页特征把它排掉
+            not_three = tuple(k for k in EVENT_NOT_THREE
+                              if not (event == "治国之道" and k == "手牌"))
+            if any(k in text for k in not_three):
+                return None
+            if sum(1 for k in CITY_KEYS if k in text) >= 2:
+                return None
+            opts = _fubai_options(context, event, page=page)
+            if not opts:
+                return None
+            if event == "仙人来访":
+                # 「径直离去」原在汉家集市也有，不能仅凭它抢先命中；
+                # 要么看到「不予搭理」，要么看到本事件标题且当层确有可点项
+                hit = any(o[1] == "不予搭理" for o in opts) or _fubai_title(context, event, page=page)
+            else:
+                # 汉家集市只剩 3 个专属选项词，认到 1 个即可命中（标题漏读也不卡）；
+                # 其余事件需标题或 ≥2 个选项词，避免「无视」这类共用词误抢流程
+                need = 1 if event == "汉家集市" else 2
+                if all(o[1] in FUBAI_SHARED_OPTIONS for o in opts):
+                    return None
+                hit = _fubai_title(context, event, page=page) or len(opts) >= need
+            if not hit:
+                return None
+            # 命中 FUBAI_STOP_EVENTS 中的事件时先请求停止、不返回识别框，避免停止生效前误点任何选项
+            if _fubai_stop_once(event):
+                return None
+            return (0, 90, 1280, 580)
+        except Exception as exc:
+            _fubai_bug_stop(event, f"识别异常 {type(exc).__name__}: {exc}")
+            return None
+
+
+@AgentServer.custom_action("handle_fubai_event")
+class HandleFubaiEvent(CustomAction):
+    """多级选项树：每帧只点当前层分数最低（最优先）的一项，点完复核画面是否变化"""
+
+    def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
+        event = _param_dict(argv).get("event", "")
+        try:
+            return self._run_event(context, event)
+        except Exception as exc:
+            _fubai_bug_stop(event, f"动作异常 {type(exc).__name__}: {exc}")
+            return True
+
+    def _run_event(self, context: Context, event: str) -> bool:
+        opts = _fubai_options(context, event)
+        if not opts:
+            print(f"[Fubai] {event} 识别命中却没读到选项")
+            _fubai_bug_stop(event, "本层没读到选项（OCR/排版疑似变化）")
+            return True
+        if event == "蜀汉二杰":
+            # 固定速度路线：还是走吧(10) → 连夜抓紧赶路(40) → 给钱(100)，不读钱数、不切硬刚
+            print(f"[Fubai] 蜀汉二杰 固定速度路线 → 本层优先「{opts[0][1]}」")
+
+        # ---------- 2026-12-24 用户定制福袋特殊规则 ----------
+        # （醉酒奉孝已按 一口回绝10 > 表示质疑20 > 请他喝酒30 静态分数排好（越低越优先），直接走默认逻辑即可）
+        if event == "世子之争":
+            # 血量 > 15 时选「兴兵夺权」；弹窗里主页血条被盖，用主页循环自动缓存的当前体力
+            hp, age = _cached_hp()
+            if hp is not None and hp > FUBAI_HP_CHOOSE_XINGBING:
+                opts = _boost_fubai_option(opts, "兴兵夺权")
+                print(f"[Fubai] 世子之争 主页缓存血量={hp}（>{FUBAI_HP_CHOOSE_XINGBING}，{age:.0f}秒前记录）"
+                      f" → 优先选「兴兵夺权」")
+            elif hp is not None:
+                print(f"[Fubai] 世子之争 主页缓存血量={hp}（≤{FUBAI_HP_CHOOSE_XINGBING}，{age:.0f}秒前记录）"
+                      f" → 按默认顺序 静待时机>远逃海外>兴兵夺权")
+            else:
+                print("[Fubai] 世子之争 暂无有效主页血量缓存 → 保守按默认顺序（不赌兴兵夺权）")
+        elif event == "战前痛饮":
+            # 背包满（已用 == 容量，如 8/8）选「连夜离开」拿新行囊扩格（变成 8/9）
+            used, cap, age = _cached_bag()
+            if used is not None and cap is not None and used >= cap:
+                opts = _boost_fubai_option(opts, "连夜离开")
+                print(f"[Fubai] 战前痛饮 主页缓存背包已满 {used}/{cap}（{age:.0f}秒前记录）"
+                      f" → 优先选「连夜离开」拿新行囊扩格")
+            elif used is not None and cap is not None:
+                print(f"[Fubai] 战前痛饮 主页缓存背包未满 {used}/{cap}（{age:.0f}秒前记录）"
+                      f" → 按默认顺序 痛饮>规劝>连夜离开")
+            else:
+                print("[Fubai] 战前痛饮 暂无有效主页背包缓存 → 保守按默认顺序")
+
+        # ---------- 2026-12-24 严格禁选规则（候选先过滤干净，连「点不动换下一项」也不会碰禁用项） ----------
+        # 老将之忧：上书绝对不选（只在 吃喝 / 披甲 里选）
+        # 火噬连营：点火已删除不选（只在 换计策 / 逆风突袭 里选）
+        # 三顾茅庐：只能选「叫醒」，允许多次重复点，另寻他人/等待 绝不点
+        strict_ev = event in FUBAI_STRICT_ONLY
+        if strict_ev:
+            raw_opts = opts
+            opts = _fubai_strict_filter(event, opts)
+            if not opts:
+                # 允许项暂时一个都没 OCR 到（或首选还没刷出来）：原地重读，绝不拿禁用项凑数、也不立即停任务
+                now_w = time.time()
+                if now_w - _fubai_strict_wait.get("log_ts", 0.0) > 8.0:
+                    _fubai_strict_wait["log_ts"] = now_w
+                    print(f"[Fubai] {event} 当前可见「{', '.join(o[1] for o in raw_opts)}」"
+                          f"里没有允许点的选项，严格不乱点，原地等下一轮重读")
+                return True
+            _fubai_strict_wait["log_ts"] = 0.0
+            dropped = [o[1] for o in raw_opts if o not in opts]
+            if dropped:
+                print(f"[Fubai] {event} 严格规则已剔除禁选项 {dropped}，本次只在 {[o[1] for o in opts]} 中选择")
+
+        _map_poke("fubai")
+        print(f"[Fubai] {event} 可见选项：" + " / ".join(f"{o[1]}({o[0]})" for o in opts))
+        sig = _fubai_sig(opts)
+        if _fubai_stuck[1] == sig:
+            _fubai_stuck[0] += 1
+        else:
+            _fubai_stuck[0], _fubai_stuck[1] = 1, sig
+        # 三顾茅庐允许多次点「叫醒」，不受默认连点 4 次未推进就停任务的限制（放宽到 80 轮兜底防死循环）
+        stuck_max = 80 if event == "三顾茅庐" else _FUBAI_STUCK_MAX
+        if _fubai_stuck[0] > stuck_max:
+            print(f"[Fubai] 同一层「{sig}」连点 {_fubai_stuck[0]} 次没推进")
+            _fubai_bug_stop(event, f"同层连点 {_fubai_stuck[0]} 次无进展")
+            return True
+
+        before = _me_snap(context)
+        candidates = opts if strict_ev else opts[:3]
+        for score, name, box, raw in candidates:
+            cx = max(20, min(1260, box[0] + box[2] // 2))
+            cy = max(20, min(690, box[1] + box[3] // 2 + 10))
+            print(f"[Fubai] {event} → 选「{name}」({cx},{cy}) 得分 {score} | {raw}")
+            _me_click(context, cx, cy)
+            time.sleep(_jitter(0.9))
+            after_opts = _fubai_options(context, event)
+            if strict_ev:
+                after_opts = _fubai_strict_filter(event, after_opts)
+            after = _me_snap(context)
+            if _fubai_sig(after_opts) != sig or _fubai_frame_diff(before, after) > 6.0:
+                print(f"[Fubai] 画面已推进，{event} 本层处理完成")
+                return True
+            print(f"[Fubai] 画面没变化，" + ("保留允许项等下轮继续点" if strict_ev else "改试下一项"))
+        if strict_ev:
+            # 严格禁选事件：允许项都没点动时绝不拿禁选项兜底，交回 pipeline 下一轮继续重读/重点「叫醒」
+            print(f"[Fubai] {event} 本轮允许选项点完画面未变，保留面板等下一轮继续点允许项（不碰禁选项）")
+            return True
+        print(f"[Fubai] {event} 本层三项都没点动")
+        _fubai_bug_stop(event, "本层三项都没点动（疑似选项坐标/OCR 失效）")
+        return True
+
+
+# 游戏「检测到有新资源可下载是否更新？」弹窗（2026-12-14 19:49 实机）：
+# 弹在「领取奖励」上面，`领取奖励` 节点是 OCR 命中就 Click + next 指回自己，
+# 结果每 21 秒点一次被弹窗挡住的按钮，转了 4 分钟没人管；更新本身又必须点「确定」。
+# 这里把「领取奖励」的动作换成自定义：先认更新弹窗（认到就点「确定」，等同用户口径「更新」），
+# 再点领取奖励。
+UPDATE_DLG_KEYS = ("新资源", "是否更新")
+
+
+UPDATE_OK_PT = (532, 475)        # 弹窗「确定」（1280x720 画布）
+
+
+CLAIM_REWARD_PT = (640, 627)     # 「领取奖励」按钮中心（roi 544,596,192,62 的正中）
+
+
+@AgentServer.custom_action("claim_reward")
+class ClaimReward(CustomAction):
+    def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
+        all_items = _all_ocr(context)
+        text = " ".join(t for t, _ in all_items)
+        _note_xiyuan_if_seen([t for t, _ in all_items], source="ClaimReward")
+        if all(k in text for k in UPDATE_DLG_KEYS):
+            print("[Update] 认到「检测到有新资源可下载」→ 点确定，让它更新（游戏会自己重启）")
+            context.tasker.controller.post_click(*_jitter_pt(UPDATE_OK_PT)).wait()
+            time.sleep(4.0)
+            return True
+        context.tasker.controller.post_click(*_jitter_pt(CLAIM_REWARD_PT)).wait()
+        time.sleep(_jitter(1.0))
+        return True
+
+
+# —— 好友送花（2026-12-16 新增）：每天给好友（小号）送 100 朵「油菜花」（= 用户说的鲜花）——
+# 实机标定（20:xx 画布 1280x720）：主城底栏好友 (714,622) → 好友面板左栏送礼 (136,501)
+# → 右下「我的道具」：先点油菜花卡片（金框）→ 点「赠送×100」→ 把油菜花拖到好友头像 (229,235)。
+FLOWER_FRIEND_BTN = (714, 622)     # 主城底栏「好友」
+
+
+FLOWER_GIFT_BTN = (136, 501)       # 好友面板左栏「送礼」
+
+
+FLOWER_GIFT100_BTN = (1157, 628)   # 送礼面板「赠送×100」（OCR 找不到按钮时的兜底）
+
+
+FLOWER_AVATAR = (229, 235)         # 好友行头像中心；拖拽落点必须压在头像上（落名字区不算）
+
+
+FLOWER_ITEM = "油菜花"              # 鲜花道具（黄色花束，剩余 6 万+）
+
+
+FLOWER_FRIEND_DEFAULT = ""          # 好友昵称不写死在代码里；由界面「送花好友」传入（留空=不核对，送给列表第一位）
+
+
+# 通用「提示」小弹窗（标题「提示」+ 一段话 + 确定/取消）。2026-12-11 实机：
+# 黄金转盘抽到皮肤满仓会弹「…会替换成丹青券×6，是否继续？」，转盘步和回主城都不认它，
+# 整轮日常就卡在活动页（回主城连败 2 次，靠人工点掉才继续）。取消键画布 (725,476)。
+DP_PROMPT_CANCEL = (725, 476)
+
+
+# 千里单骑三个页面（地图 → 主页 → 战役大厅）右上角同一个金色回旋标，
+# 点它一层层退：地图→主页→战役大厅→主城。G 图标(1245,85) 和 X 在这三层都不管用
+# （2026-12-11 实机逐点验证过），BACK 在地图页还会「结束本局」。
+DP_QIANLI_BACK = (1231, 88)
 
 
 if __name__ == "__main__":

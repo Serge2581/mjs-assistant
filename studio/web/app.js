@@ -13,6 +13,10 @@ const S = {
   hasFrame: false,
   winrate: null,
   wr: null,
+  weights: {},
+  weightsMeta: [],
+  weightsDefault: {},
+  weightsPresets: [],
 };
 
 const DEV = new URLSearchParams(location.search).has("dev");
@@ -50,7 +54,6 @@ async function init() {
   applyWr(boot.wr);
   setInterval(refreshPick, 5000);
   setInterval(refreshWr, 3000);
-  setInterval(heartbeat, 5000);      // 助手被杀掉时页面要能自己说出来
   openStream();
   pollFrame();
   setInterval(tickTimer, 1000);
@@ -88,7 +91,215 @@ function selectTask(name) {
   $("#taskDesc").textContent = task.description ? firstLine(task.description) : "无额外说明";
   $("#taskEntry").textContent = task.entry;
   $("#statusTask").textContent = task.name;
+  // 只有「千里总入口」这套配置用到事件权重，其他任务隐藏入口
+  $("#btnWeights").classList.toggle("hidden", (task.entry || "") !== "千里总入口");
+  // v3.2.4 按需只合并了前 4 项：「导出配置 / 导入配置」入口暂不开放，保持隐藏
+  // （对应后端接口与函数保留，后续要启用时把下面这行的 hidden 条件改回 task.name !== TASK_IO_NAME 即可）
+  $("#taskIoBtns").classList.add("hidden");
   renderForm(task);
+}
+
+/* ---------------------------------------------------------------- 二级页面：事件选项权重 */
+let weightsSaveTimer = null;
+
+function openWeightsPage() {
+  $("#weightsPage").classList.remove("hidden");
+  loadWeights();
+}
+
+function closeWeightsPage() {
+  $("#weightsPage").classList.add("hidden");
+}
+
+async function loadWeights() {
+  try {
+    const d = await fetch("/api/weights").then((r) => r.json());
+    S.weights = d.weights || {};
+    S.weightsDefault = d.default || {};
+    S.weightsMeta = d.meta || [];
+    S.weightsPresets = d.presets || [];
+    renderPresets();
+    renderWeights();
+  } catch (e) {
+    toast("读取权重失败：" + e.message, "err");
+  }
+}
+
+function renderPresets() {
+  const box = $("#weightsPresets");
+  box.innerHTML = "";
+  const title = document.createElement("div");
+  title.className = "presets-title";
+  title.textContent = "预设方案（3 套，可自定义名称，点「应用」立即切换）";
+  box.appendChild(title);
+  const row = document.createElement("div");
+  row.className = "presets-row";
+  (S.weightsPresets || []).forEach((p) => {
+    const same = p.weights && JSON.stringify(p.weights) === JSON.stringify(S.weights);
+    const card = document.createElement("div");
+    card.className = "preset-card" + (same ? " active" : "");
+    card.innerHTML = `
+      <div class="preset-top">
+        <input class="preset-name" type="text" maxlength="20" value="${escapeHtml(p.name)}" />
+        <span class="preset-time">${same ? "当前 · " : ""}${p.saved_at ? escapeHtml(p.saved_at) : "未保存"}</span>
+      </div>
+      <div class="preset-btns">
+        <button class="btn mini p-save" type="button" title="把页面当前权重存到这一套">存当前</button>
+        <button class="btn mini p-apply" type="button" title="应用这一套并立即生效" ${p.weights ? "" : "disabled"}>应用</button>
+        <button class="btn mini p-del" type="button" title="清空这一套" ${p.weights ? "" : "disabled"}>清空</button>
+      </div>`;
+    card.querySelector(".p-save").onclick = () => presetOp("save", p.slot);
+    card.querySelector(".p-apply").onclick = () => presetOp("apply", p.slot);
+    card.querySelector(".p-del").onclick = () => presetOp("delete", p.slot);
+    card.querySelector(".preset-name").onchange = (e) => {
+      const nm = e.target.value.trim();
+      if (nm && nm !== p.name) presetOp("rename", p.slot, nm);
+    };
+    row.appendChild(card);
+  });
+  box.appendChild(row);
+}
+
+async function presetOp(action, slot, name) {
+  clearTimeout(weightsSaveTimer);
+  const body = { preset: { action: action === "rename" ? "save" : action, slot } };
+  if (action === "save") { body.preset.weights = S.weights; body.preset.name = name; }
+  if (action === "rename") { body.preset.name = name; }
+  try {
+    const r = await fetch("/api/weights", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }).then((res) => res.json());
+    if (!r.ok) {
+      toast("预设操作失败：" + (r.error || "未知错误"), "err");
+      return;
+    }
+    S.weightsPresets = r.presets || S.weightsPresets;
+    if (action === "apply") S.weights = r.weights || S.weights;
+    renderPresets();
+    if (action === "apply") renderWeights();
+    const msg = { save: "已保存到预设", apply: "已应用预设，立即生效", delete: "已清空预设", rename: "已重命名预设" }[action];
+    toast(`${msg} ${slot}`, "ok");
+  } catch (e) {
+    toast("预设操作失败：" + e.message, "err");
+  }
+}
+
+const WEIGHTS_GROUPS = [
+  ["地图节点选择（特殊地点含朏朏统一按分比大小，默认战斗固定最前）", (k) => k.startsWith("node_"), "grid"],
+  ["战役属性（左列：属性增加，右列：属性减少）", (k) => k.startsWith("attr_"), "attr2"],
+  ["往牌堆加牌（战法 / 杀 / 易 / 行动 / 装备）", (k) => k.startsWith("deck_"), "grid"],
+  ["基础项", (k) => k.startsWith("option_"), "grid"],
+];
+
+function makeWeightCard([key, label, def, lo, hi, desc]) {
+  const cur = S.weights[key] ?? def;
+  const card = document.createElement("div");
+  card.className = "w-card" + (cur !== def ? " changed" : "");
+  card.title = desc;
+  card.innerHTML = `
+    <div class="w-name">${escapeHtml(label)}</div>
+    <input class="w-input" type="number" min="${lo}" max="${hi}" step="1" value="${cur}" />
+    <div class="w-default"></div>`;
+  const input = card.querySelector(".w-input");
+  const defEl = card.querySelector(".w-default");
+  const refreshDefault = () => {
+    const changed = Number(input.value) !== def;
+    card.classList.toggle("changed", changed);
+    defEl.textContent = changed ? "已改" : `默认 ${def}`;
+  };
+  refreshDefault();
+  input.oninput = () => {
+    const v = Number(input.value);
+    if (input.value.trim() === "" || !Number.isFinite(v)) return;
+    S.weights[key] = Math.max(lo, Math.min(hi, Math.trunc(v)));
+    refreshDefault();
+    clearTimeout(weightsSaveTimer);
+    weightsSaveTimer = setTimeout(() => saveWeights(true), 500);
+  };
+  input.onkeydown = (e) => { if (e.key === "Enter") saveWeights(false); };
+  return card;
+}
+
+function renderWeights() {
+  const grid = $("#weightsGrid");
+  grid.innerHTML = "";
+  WEIGHTS_GROUPS.forEach(([title, match, layout]) => {
+    const items = S.weightsMeta.filter(([key]) => match(key));
+    if (!items.length) return;
+    const cap = document.createElement("div");
+    cap.className = "w-group";
+    cap.textContent = title;
+    grid.appendChild(cap);
+    if (layout === "attr2") {
+      // 第一列 8 项属性增加、第二列 8 项属性减少，一一对应
+      const box = document.createElement("div");
+      box.className = "w-attr-cols";
+      const adds = items.filter(([k]) => k.endsWith("_add"));
+      const subs = items.filter(([k]) => k.endsWith("_sub"));
+      [[adds, "属性增加"], [subs, "属性减少"]].forEach(([list, subTitle]) => {
+        const col = document.createElement("div");
+        col.className = "w-attr-col";
+        const h = document.createElement("div");
+        h.className = "w-subhead";
+        h.textContent = subTitle;
+        col.appendChild(h);
+        list.forEach((it) => col.appendChild(makeWeightCard(it)));
+        box.appendChild(col);
+      });
+      grid.appendChild(box);
+    } else {
+      const wrap = document.createElement("div");
+      wrap.className = "w-subgrid";
+      items.forEach((it) => wrap.appendChild(makeWeightCard(it)));
+      grid.appendChild(wrap);
+    }
+  });
+}
+
+async function saveWeights(silent) {
+  clearTimeout(weightsSaveTimer);
+  try {
+    const r = await fetch("/api/weights", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ weights: S.weights }),
+    }).then((res) => res.json());
+    if (!r.ok) {
+      toast("保存权重失败：" + (r.error || "未知错误"), "err");
+      return;
+    }
+    S.weights = r.weights || S.weights;
+    S.weightsPresets = r.presets || S.weightsPresets;
+    renderPresets();
+    renderWeights();
+    if (!silent) toast("权重已生效，下一次事件判定即按新值", "ok");
+  } catch (e) {
+    toast("保存权重失败：" + e.message, "err");
+  }
+}
+
+async function resetWeights() {
+  clearTimeout(weightsSaveTimer);
+  try {
+    const r = await fetch("/api/weights", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reset: true }),
+    }).then((res) => res.json());
+    if (!r.ok) {
+      toast("恢复默认失败：" + (r.error || "未知错误"), "err");
+      return;
+    }
+    S.weights = r.weights || {};
+    S.weightsPresets = r.presets || S.weightsPresets;
+    renderPresets();
+    renderWeights();
+    toast("已恢复默认权重", "ok");
+  } catch (e) {
+    toast("恢复默认失败：" + e.message, "err");
+  }
 }
 
 /* ---------------------------------------------------------------- 自动保存 */
@@ -110,29 +321,6 @@ function scheduleSave(el) {
   saveTimer = setTimeout(commitSave, SAVE_DELAY);
 }
 
-let savePending = null;      // 保存没成功的快照：留在页面，等助手恢复后自动补写
-let saveRetryTimer = null;
-
-async function postSave(task, values) {
-  const r = await fetch("/api/save", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ task, values }),
-  }).then((x) => x.json());
-  return !!r.ok;
-}
-
-function markSaved(task, values, flash) {
-  const t = S.tasks.find((x) => x.name === task);
-  if (t) t.values = { ...values };   // 同步内存副本，切走再切回来不丢
-  if (flash && flash.isConnected) {
-    flash.classList.remove("saved-flash");
-    void flash.offsetWidth;
-    flash.classList.add("saved-flash");
-    setTimeout(() => flash.classList.remove("saved-flash"), 1000);
-  }
-}
-
 async function commitSave() {
   if (!saveTimer && !saveSnapshot) return;
   clearTimeout(saveTimer);
@@ -143,94 +331,41 @@ async function commitSave() {
   saveSnapshot = null;
   saveFlashed = null;
   if (!task || !values) return;
-
-  // 助手刚重启、刚被系统回收那几秒是连不上的，先给三次机会，别急着报错
-  for (let i = 0; i < 3; i++) {
-    try {
-      if (await postSave(task, values)) {
-        markSaved(task, values, flash);
-        return;
-      }
-    } catch (e) { /* 连不上，继续 */ }
-    await new Promise((r) => setTimeout(r, 600 + i * 700));
-  }
-
-  // 还是不行：改动留在页面，后台每 3 秒探一次，助手一回来就自动补写。
-  // 这样不再反复弹「保存失败」，用户也不用重新点一遍开关。
-  savePending = { task, values, flash };
-  ensureSaveRecover();
-}
-
-function ensureSaveRecover() {
-  if (saveRetryTimer) return;
-  toast("助手暂时没响应，改动已保留，恢复后自动保存", "err");
-  saveRetryTimer = setInterval(async () => {
-    if (!savePending) {
-      clearInterval(saveRetryTimer);
-      saveRetryTimer = null;
+  try {
+    const r = await fetch("/api/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ task, values }),
+    }).then((r) => r.json());
+    if (!r.ok) {
+      toast("设置没能保存，请重试", "err");
       return;
     }
-    try {
-      if (await postSave(savePending.task, savePending.values)) {
-        markSaved(savePending.task, savePending.values, savePending.flash);
-        savePending = null;
-        clearInterval(saveRetryTimer);
-        saveRetryTimer = null;
-        toast("已经连上助手，设置已保存", "ok");
-        hideOffline();
-      }
-    } catch (e) { /* 还没回来，继续等 */ }
-  }, 3000);
-}
-
-// 离线提示：连续几次探不到服务才显示，避免偶发抖动就报错
-let offlineFails = 0;
-function showOffline() {
-  let el = $("#offlineBar");
-  if (!el) {
-    el = document.createElement("div");
-    el.id = "offlineBar";
-    el.textContent = "助手已退出。双击「启动名将杀助手.bat」重新打开，本页面的改动会在恢复后自动保存。";
-    el.style.cssText =
-      "position:fixed;left:50%;top:12px;transform:translateX(-50%);z-index:9999;" +
-      "padding:10px 18px;border-radius:10px;font:14px/1.5 'Microsoft YaHei',sans-serif;" +
-      "background:#7f1d1d;color:#fff;box-shadow:0 6px 20px rgba(0,0,0,.35);cursor:pointer";
-    el.onclick = () => el.remove();
-    document.body.appendChild(el);
-  }
-}
-function hideOffline() {
-  offlineFails = 0;
-  const el = $("#offlineBar");
-  if (el) el.remove();
-}
-
-async function heartbeat() {
-  try {
-    const r = await fetch("/api/bootstrap", { cache: "no-store" });
-    if (!r.ok) throw new Error("bad");
-    offlineFails = 0;
-    hideOffline();
-    if (savePending) ensureSaveRecover();      // 助手回来了，补写挂起的设置
+    const t = S.tasks.find((x) => x.name === task);
+    if (t) t.values = { ...values };   // 同步内存副本，切走再切回来不丢
+    if (flash) {
+      flash.classList.remove("saved-flash");
+      void flash.offsetWidth;
+      flash.classList.add("saved-flash");
+      setTimeout(() => flash.classList.remove("saved-flash"), 1000);
+    }
   } catch (e) {
-    offlineFails += 1;
-    if (offlineFails >= 3) showOffline();
+    toast("设置没能保存，请重试", "err");
   }
 }
 
 // 关窗口/刷新前，把还没提交的那一次用 beacon 补发
 function flushSave() {
-  const job = saveSnapshot
-    ? { task: saveTaskName, values: saveSnapshot }
-    : savePending;
-  if (!job) return;
+  if (!saveSnapshot) return;
   clearTimeout(saveTimer);
   saveTimer = null;
   try {
-    const blob = new Blob([JSON.stringify(job)], { type: "application/json" });
+    const blob = new Blob(
+      [JSON.stringify({ task: saveTaskName, values: saveSnapshot })],
+      { type: "application/json" }
+    );
     navigator.sendBeacon("/api/save", blob);
     saveSnapshot = null;
-    savePending = null;
   } catch (e) { /* 关窗口时无暇处理 */ }
 }
 
@@ -327,6 +462,7 @@ function switchRow(opt) {
   const sw = document.createElement("div");
   const isOn = () => (S.values[opt.name] ?? opt.defaultCase) === (opt.cases[0] ? opt.cases[0].name : "Yes");
   sw.className = "switch" + (isOn() ? " on" : "");
+  sw.dataset.option = opt.name;
   sw.title = opt.cases.map((c) => c.label).join(" / ");
   sw.onclick = () => {
     const on = !sw.classList.contains("on");
@@ -447,57 +583,18 @@ async function saveDevice() {
     serial: $("#setSerial").value.trim(),
     mumuPath: $("#setMumu").value.trim(),
   };
-  let res = null;
-  for (let i = 0; i < 3; i++) {
-    try {
-      res = await fetch("/api/device", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      }).then((r) => r.json());
-      if (res && res.ok) break;
-    } catch (e) { res = null; }
-    await new Promise((r) => setTimeout(r, 600 + i * 700));
-  }
-  if (!res) {
-    // 连不上助手（进程被回收了）：给出可操作的一句话，而不是干巴巴的"保存失败"
-    offlineFails = 3;
-    showOffline();
-    ensureDeviceRecover(body);
-    return;
-  }
+  const res = await fetch("/api/device", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }).then((r) => r.json());
   if (!res.ok) {
-    toast(res.error || "设备设置没能写进去", "err");
+    toast("保存失败", "err");
     return;
   }
   fillDeviceForm(res);
   toast("已保存，正在重新连接", "ok");
   await connectDevice();
-}
-
-let devicePending = null;
-let deviceRetryTimer = null;
-function ensureDeviceRecover(body) {
-  devicePending = body;
-  if (deviceRetryTimer) return;
-  deviceRetryTimer = setInterval(async () => {
-    try {
-      const r = await fetch("/api/device", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(devicePending || body),
-      }).then((x) => x.json());
-      if (r && (r.ok || r.error)) {
-        fillDeviceForm(r);
-        devicePending = null;
-        clearInterval(deviceRetryTimer);
-        deviceRetryTimer = null;
-        hideOffline();
-        toast("已保存，正在重新连接", "ok");
-        await connectDevice();
-      }
-    } catch (e) { /* 助手还没回来，继续等 */ }
-  }, 3000);
 }
 
 /* ---------------------------------------------------------------- 状态 */
@@ -601,50 +698,17 @@ function setRestartCount(n) {
 }
 
 async function saveSettings(patch) {
-  // 连不上助手时不要反复报错：留住最后一次改动，恢复后补写
-  for (let i = 0; i < 3; i++) {
-    try {
-      const r = await fetch("/api/settings", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(patch),
-      }).then((x) => x.json());
-      if (r && r.ok) {
-        applySettings(r);
-        return;
-      }
-    } catch (e) { /* 继续重试 */ }
-    await new Promise((r) => setTimeout(r, 600 + i * 700));
+  try {
+    const r = await fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    }).then((x) => x.json());
+    if (r && r.ok) applySettings(r);
+    else toast("设置没保存上");
+  } catch (e) {
+    toast("设置没保存上");
   }
-  pendingSettings = { ...(pendingSettings || {}), ...patch };
-  ensureSettingsRecover();
-}
-
-let pendingSettings = null;
-let settingsRetryTimer = null;
-
-function ensureSettingsRecover() {
-  if (settingsRetryTimer) return;
-  settingsRetryTimer = setInterval(async () => {
-    if (!pendingSettings) {
-      clearInterval(settingsRetryTimer);
-      settingsRetryTimer = null;
-      return;
-    }
-    try {
-      const r = await fetch("/api/settings", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(pendingSettings),
-      }).then((x) => x.json());
-      if (r && r.ok) {
-        applySettings(r);
-        pendingSettings = null;
-        clearInterval(settingsRetryTimer);
-        settingsRetryTimer = null;
-      }
-    } catch (e) { /* 助手还没回来 */ }
-  }, 3000);
 }
 
 function bindSettings() {
@@ -652,6 +716,26 @@ function bindSettings() {
   $("#soundDone").onchange = (e) => saveSettings({ soundOnDone: e.target.checked });
   $("#restartMax").onchange = (e) => saveSettings({ restartMax: Number(e.target.value) || 5 });
   $("#restartDelay").onchange = (e) => saveSettings({ restartDelay: Number(e.target.value) || 12 });
+  $("#btnOpenLogs").onclick = () => openFolder("agent/logs", "日志文件夹已打开", "#btnOpenLogs");
+  $("#btnOpenRewards").onclick = () => openFolder("agent/logs/奖励", "奖励文件夹已打开", "#btnOpenRewards");
+}
+
+async function openFolder(path, okMsg, sel) {
+  const btn = $(sel);
+  btn.disabled = true;
+  try {
+    const j = await fetch("/api/open", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path, folder: true }),
+    }).then((r) => r.json());
+    if (j.ok) toast(okMsg);
+    else toast(j.error || "打不开文件夹", "err");
+  } catch (e) {
+    toast("打不开文件夹", "err");
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 /* ---------------------------------------------------------------- 选将胜率浮层 */
@@ -838,6 +922,17 @@ function bindWinrate() {
 /* ---------------------------------------------------------------- SSE */
 function openStream() {
   const es = new EventSource("/api/events");
+  es.addEventListener("ordersOff", (e) => {
+    const { task } = JSON.parse(e.data);
+    const key = "允许使用军令状";
+    const target = S.tasks.find((t) => t.name === task);
+    if (target) target.values[key] = "No";
+    if (saveTaskName === task && saveSnapshot) saveSnapshot[key] = "No";
+    if (S.current === task) {
+      S.values[key] = "No";
+      document.querySelector('#form [data-option="允许使用军令状"]')?.classList.remove("on");
+    }
+  });
   es.addEventListener("log", (e) => pushLog(JSON.parse(e.data)));
   es.addEventListener("state", (e) => {
     const d = JSON.parse(e.data);
@@ -892,6 +987,145 @@ async function pollFrame() {
   setTimeout(pollFrame, S.running ? 320 : 700);
 }
 
+/* ---------------------------------------------------------------- 无尽千里单骑：配置导入 / 导出 */
+const TASK_IO_NAME = "无尽千里单骑";
+
+async function exportTaskConfig() {
+  const task = S.tasks.find((t) => t.name === TASK_IO_NAME);
+  if (!task) return;
+  try {
+    // 先把界面上还没落盘的参数改动收齐并保存，保证导出的就是当前界面看到的值
+    if (S.current === TASK_IO_NAME) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+      saveSnapshot = null;
+      const cur = collectValues();
+      const sv = await fetch("/api/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ task: TASK_IO_NAME, values: cur }),
+      }).then((r) => r.json());
+      if (!sv.ok) { toast("导出前保存当前设置失败，请重试", "err"); return; }
+      S.values = { ...cur };
+      task.values = { ...cur };
+    }
+    // 权重若有未触发的防抖保存，一并先写盘再取服务端最新值
+    clearTimeout(weightsSaveTimer);
+    if (Object.keys(S.weights || {}).length) {
+      await fetch("/api/weights", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ weights: S.weights }),
+      });
+    }
+    const wd = await fetch("/api/weights").then((r) => r.json());
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+    const payload = {
+      app: "名将杀助手",
+      type: TASK_IO_NAME,
+      version: 1,
+      exported_at: stamp,
+      task: TASK_IO_NAME,
+      values: { ...task.values },
+      weights: wd.weights || {},
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${TASK_IO_NAME}配置_${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    toast(`已导出：任务参数 ${Object.keys(payload.values).length} 项 + 权重 ${Object.keys(payload.weights).length} 项`, "ok");
+  } catch (e) {
+    toast("导出失败：" + e.message, "err");
+  }
+}
+
+async function importTaskConfig(file) {
+  if (!file) return;
+  let data;
+  try {
+    data = JSON.parse(await file.text());
+  } catch (e) {
+    toast("导入失败：文件不是有效的 JSON", "err");
+    return;
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    toast("导入失败：文件内容格式不对", "err");
+    return;
+  }
+  if (data.task && data.task !== TASK_IO_NAME) {
+    toast(`导入失败：这是「${data.task}」的配置，不是无尽千里单骑`, "err");
+    return;
+  }
+  let rawVals = data.values;
+  if ((!rawVals || typeof rawVals !== "object" || Array.isArray(rawVals)) && data["选将"] !== undefined) {
+    rawVals = data;   // 兼容只含参数字典的旧文件
+  }
+  if (!rawVals || typeof rawVals !== "object" || Array.isArray(rawVals)) {
+    toast("导入失败：文件里找不到任务参数 values", "err");
+    return;
+  }
+  const cleanVals = {};
+  Object.entries(rawVals).forEach(([k, v]) => {
+    if (!k) return;
+    if (typeof v === "string") cleanVals[k] = v;
+    else if (typeof v === "number" || typeof v === "boolean") cleanVals[k] = String(v);
+  });
+  const hasWeights = !!(data.weights && typeof data.weights === "object" && !Array.isArray(data.weights) && Object.keys(data.weights).length);
+  const wCount = hasWeights ? Object.keys(data.weights).length : 0;
+  const tip = `确定把这份配置导入「${TASK_IO_NAME}」吗？\n\n· 任务参数：${Object.keys(cleanVals).length} 项\n· 权重设置：${hasWeights ? wCount + " 项（立即热生效）" : "文件未包含，保持不变"}\n\n会覆盖当前对应项（任务参数下次点「开始任务」生效）。`;
+  if (!window.confirm(tip)) return;
+
+  try {
+    const task = S.tasks.find((t) => t.name === TASK_IO_NAME);
+    if (!task) return;
+    // 先写权重，失败则整体中止、不动任务参数，避免只导一半
+    if (hasWeights) {
+      clearTimeout(weightsSaveTimer);
+      const wr = await fetch("/api/weights", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ weights: data.weights }),
+      }).then((r) => r.json());
+      if (!wr.ok) {
+        toast("导入失败，权重未通过校验：" + (wr.error || "未知错误"), "err");
+        return;
+      }
+      S.weights = wr.weights || data.weights;
+    }
+    // 清掉还没提交的自动保存快照，防止旧值把刚导入的值覆盖回去
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    saveSnapshot = null;
+
+    const merged = { ...(task.values || {}), ...cleanVals };
+    const sv = await fetch("/api/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ task: TASK_IO_NAME, values: merged }),
+    }).then((r) => r.json());
+    if (!sv.ok) {
+      toast("任务参数写入失败，请重试", "err");
+      return;
+    }
+    task.values = { ...merged };
+    if (S.current === TASK_IO_NAME) {
+      S.values = { ...merged };
+      renderForm(task);
+    }
+    if (hasWeights) await loadWeights();   // 同步权重页卡片显示（若打开着也是最新）
+    toast(`已导入：任务参数 ${Object.keys(cleanVals).length} 项${hasWeights ? " + 权重 " + wCount + " 项（已生效）" : ""}`, "ok");
+  } catch (e) {
+    toast("导入失败：" + e.message, "err");
+  }
+}
+
 /* ---------------------------------------------------------------- 工具 */
 function escapeHtml(str) {
   return String(str ?? "").replace(/[&<>"']/g, (c) => (
@@ -927,22 +1161,36 @@ $("#btnDetect").onclick = detectDevice;
 $("#btnSaveDev").onclick = saveDevice;
 $("#btnClear").onclick = () => { S.logs = []; $("#log").innerHTML = ""; };
 $("#onlyKey").onchange = (e) => { S.onlyKey = e.target.checked; rerenderLog(); };
+$("#btnWeights").onclick = openWeightsPage;
+$("#btnExportTask").onclick = exportTaskConfig;
+$("#btnImportTask").onclick = () => $("#importTaskFile").click();
+$("#importTaskFile").onchange = (e) => {
+  const f = e.target.files && e.target.files[0];
+  importTaskConfig(f);
+  e.target.value = "";   // 清空以便连续选同一个文件也能再次触发
+};
+$("#btnWeightsBack").onclick = closeWeightsPage;
+$("#btnWeightsReset").onclick = resetWeights;
+$("#btnWeightsSave").onclick = () => saveWeights(false);
 $("#btnQuit").onclick = async () => {
   await commitSave();
   await fetch("/api/shutdown", { method: "POST" });
   window.close();
   document.body.innerHTML = `<div style="display:grid;place-items:center;height:100vh;color:#8d96a9;font-family:sans-serif">已退出，可关闭此窗口</div>`;
 };
-window.addEventListener("beforeunload", () => {
-  // 只补发未提交的设置。**不要**在这里调 /api/shutdown：
-  // F5 刷新、点链接都会触发 beforeunload，一 beacon 就把助手和正在跑的任务一起关掉
-  // （2026-12-13 用户「设置一直保存失败」就是它把服务关了之后留下的空壳页面）。
-  // 真要退出用右下角「退出」按钮；关窗口由 main.py 监听窗口句柄来做。
-  flushSave();
-});
+// 关掉任意一个助手网页窗口都不再停掉整个服务，也不在 unload 时补发设置
+// （多窗口叠开或误关窗口时不再打断挂机、不再把界面配置刷空）；
+// 只有显式点「退出」按钮才走 /api/shutdown。
+window.addEventListener("beforeunload", () => {});
 document.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) startTask();
-  // Esc 以前会直接停任务：按一下 Esc 就把正在跑的日常/千里停掉，太容易误触，去掉。
+  if (e.key === "Escape") {
+    if (!$("#weightsPage").classList.contains("hidden")) {
+      closeWeightsPage();
+      return;
+    }
+    if (S.running) stopTask();
+  }
 });
 
 init();

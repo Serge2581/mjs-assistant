@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
@@ -58,6 +59,10 @@ import cv2  # noqa: E402
 
 from core.backend import MaaBackend, DeviceProfile  # noqa: E402
 from core.options import Interface  # noqa: E402
+from weights import (  # noqa: E402
+    DEFAULT_WEIGHTS, WEIGHTS_META, load_presets, load_weights,
+    preset_apply, preset_delete, preset_save, reset_weights, save_weights,
+)
 
 
 def _now() -> str:
@@ -116,6 +121,8 @@ class App:
         self.started_at = 0.0
         self.last_seen = time.time()      # 最后一次页面 bootstrap 的时间（判刷新 vs 关窗）
         self.current_task = ""
+        self._order_params = {}
+        self._persist_orders = False
         self.values: dict[str, dict[str, str]] = {}
         self._pick: subprocess.Popen | None = None
         self._pick_log = None
@@ -230,6 +237,27 @@ class App:
 
     # ------------------------------------------------------------ 回调
     def _on_log(self, level: str, text: str):
+        # 只接受当前任务的进度。智能重启复用 _last_override 的嵌套参数。
+        if text.startswith("[OrderUsage] "):
+            parts = text.split()
+            params = self._order_params
+            if (len(parts) != 3 or parts[1] != params.get("order_run")
+                    or not parts[2].isdigit() or not params.get("allow_orders")):
+                return
+            used = int(parts[2])
+            if used < params.get("orders_used", 0):
+                return
+            params["orders_used"] = used
+            limit = params["order_limit"]
+            text = f"本次任务军令状已用额度 {used}/{limit} 张"
+            if used >= limit:
+                params["allow_orders"] = False
+                text += "，已自动关闭允许使用军令状"
+                level = "focus"
+                if self._persist_orders:
+                    self.values["无尽千里单骑"]["允许使用军令状"] = "No"
+                    self._save_profile()
+                    self.hub.push("ordersOff", {"task": "无尽千里单骑"})
         item = {"level": level, "text": text, "ts": _now()}
         self.logs.append(item)
         self.hub.push("log", item)
@@ -433,6 +461,17 @@ class App:
             self._save_profile()
         override = self.itf.build_override(task, values)
         self._remind_xinwu_lib_half()
+        self._order_params = {}
+        if task.name == "无尽千里单骑":
+            try:
+                params = override["战斗日常"]["action"]["param"]["custom_action_param"]
+                limit = params.get("order_limit")
+                params["order_limit"] = max(0, limit) if type(limit) is int else 0
+                params["order_run"] = uuid.uuid4().hex
+                self._order_params = params
+                self._persist_orders = persist
+            except Exception as exc:  # noqa: BLE001
+                boot_log(f"order params init failed: {exc}")
         self.current_task = task.name
         self.started_at = time.time()
         self.step = "正在启动…"
@@ -743,6 +782,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/bootstrap":
             self.app.last_seen = time.time()   # 页面还在（刷新/重连）就看这个
             return self._json(self.app.bootstrap())
+        if path == "/api/weights":
+            return self._json({
+                "ok": True,
+                "weights": load_weights(),
+                "default": dict(DEFAULT_WEIGHTS),
+                "meta": WEIGHTS_META,
+                "presets": load_presets(),
+            })
         if path == "/api/pick":
             return self._json(self.app.pick_state())
         if path == "/api/wr":
@@ -788,6 +835,25 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True})
         if path == "/api/restart_agent":
             return self._json(self.app.restart_agent())
+        if path == "/api/weights":
+            try:
+                if body.get("preset"):
+                    p = body["preset"]
+                    action = p.get("action", "save")
+                    slot = p.get("slot")
+                    if action == "save":
+                        rows = preset_save(slot, p.get("name"), p.get("weights"))
+                    elif action == "apply":
+                        rows = preset_apply(slot)
+                    elif action == "delete":
+                        rows = preset_delete(slot)
+                    else:
+                        raise ValueError("未知预设操作：" + str(action))
+                    return self._json({"ok": True, "presets": rows, "weights": load_weights()})
+                w = reset_weights() if body.get("reset") else save_weights(body.get("weights") or {})
+                return self._json({"ok": True, "weights": w, "presets": load_presets()})
+            except ValueError as e:
+                return self._json({"ok": False, "error": str(e)}, 400)
         if path == "/api/save":
             task = body.get("task", "")
             values = body.get("values")

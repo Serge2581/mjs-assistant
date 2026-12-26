@@ -122,6 +122,15 @@ def release_interface_bytes():
     return json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
 
 
+def release_hero_attr_bytes():
+    """发布版 hero_attr_record.json：清空成空对象。
+
+    这是打包者自己账号里「武将信息」面板读到的属性/速度历史记录（含层数、时间），
+    属于本机运行数据，不带给新用户；清空后首次读取得到 None，跑起来会重新记录。
+    """
+    return b"{}\n"
+
+
 def main():
     v = ver()
     os.makedirs(OUT_DIR, exist_ok=True)
@@ -136,6 +145,8 @@ def main():
                 zf.writestr(os.path.join(TOP, rel), release_profile_bytes())
             elif rel.replace("/", os.sep) == os.path.join("interface.json"):
                 zf.writestr(os.path.join(TOP, rel), release_interface_bytes())
+            elif rel.replace("/", os.sep) == os.path.join("resource", "hero_attr_record.json"):
+                zf.writestr(os.path.join(TOP, rel), release_hero_attr_bytes())
             else:
                 zf.write(os.path.join(ROOT, rel), os.path.join(TOP, rel))
             if i % 2000 == 0:

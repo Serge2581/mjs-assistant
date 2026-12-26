@@ -183,6 +183,9 @@ class MaaBackend:
         # 同一条提示的最近打印时间：托管轮询这类循环节点每 2~3 秒命中一次，
         # 不节流的话日志会一直重复刷屏
         self._focus_seen: Dict[str, float] = {}
+        # 已确认进入自动托管、正在等待本场结束时，战斗轮询节点会周期回到
+        # 「战斗中，接替操作」。它只是巡检，不改状态也不再刷这条日志。
+        self._battle_auto_waiting = False
         self._sink = None
 
     # ------------------------------------------------------------------ 基础
@@ -419,6 +422,26 @@ class MaaBackend:
                 self.log("重试后连接成功")
             else:
                 self.log(f"重试仍失败（job={job2.job_id} status={job2.status}）", "error")
+        if not ok and profile.screencap:
+            # 只配了单一截图方式（如 64=MuMuPlayerExtras）且失效时，回退全方式自动测速兜底，
+            # 避免模拟器重启后主进程内高速通道缓存失效导致永远连不上
+            self.log("高速截图通道未就绪，尝试用默认截图方式兜底连接…", "warn")
+            try:
+                fallback = AdbController(
+                    adb_path=profile.adb_path,
+                    address=profile.serial,
+                    screencap_methods=0,
+                    input_methods=profile.input_methods or 0,
+                    config=profile.config or {},
+                )
+                job = fallback.post_connection()
+                job.wait()
+                if job.succeeded:
+                    self.controller = fallback
+                    ok = True
+                    self.log("已用默认截图方式连接成功（建议稍后重启助手恢复 MuMu 高速通道）", "warn")
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"兜底连接异常：{exc}", "warn")
         if not ok:
             self.log("设备连接失败：请确认模拟器已启动、ADB 端口正确", "error")
             self.set_state(STATE_IDLE, "未连接")
@@ -700,6 +723,23 @@ class MaaBackend:
         self.log(f"拟人模式：{touched} 个动作节点的间隔/落点已随机化", "info")
         return out
 
+    def _guard_endless_popups(self, override):
+        # JumpBack 让原节点重新截图选路，保留各阶段自己的 next 和用户覆盖。
+        guard = "千里处理邀请和金兰"
+        out = dict(override)
+        out[guard] = {
+            "recognition": {"type": "Custom", "param": {"custom_recognition": "endless_popup"}},
+            "action": {"type": "Custom", "param": {"custom_action": "handle_endless_popup"}},
+            "pre_delay": 0, "post_delay": 300,
+        }
+        for name in self.resource.node_list:
+            patch = out.get(name, {})
+            node = self.resource.get_node_data(name) or {}
+            routes = patch.get("next", node.get("next"))
+            if routes:
+                out[name] = {**patch, "next": ["[JumpBack]" + guard, *routes]}
+        return out
+
     def run_task(self, entry: str, override: Dict[str, Any]) -> bool:
         if not self._agent_lock.acquire(blocking=False):
             self.log("自定义动作环境正在重建中，请等重载完成后再点开始", "warn")
@@ -733,9 +773,12 @@ class MaaBackend:
             self._last_focus_time = 0.0
             self._recent_nodes = []
             self._focus_seen.clear()
+            self._battle_auto_waiting = False
             self._last_entry = entry
             self._last_override = dict(override or {})
             override = self._humanize(override)
+            if entry == "千里总入口":
+                override = self._guard_endless_popups(override)
             self.set_state(STATE_RUNNING, "运行中")
             self.log(f"启动任务 {entry}，覆盖 {len(override)} 个节点")
             if self.HUMAN_MODE:
@@ -770,16 +813,31 @@ class MaaBackend:
     # 同一条提示的节流窗口（秒）。托管/等结算这类循环节点 2~3 秒就命中一次，
     # 不节流日志会一直重复刷屏。
     FOCUS_THROTTLE = 20.0
+    AUTO_WAIT_FOCUS = "⏳ 等待本场结束"
+    BATTLE_POLL_FOCUS = "▶ 战斗中，接替操作"
 
     def _emit_focus(self, text: str, level: str = "focus", follow: bool = True) -> bool:
         """统一的节点提示出口。
 
         - pipeline 里把 focus 写成 "-" 表示这个节点纯轮询、不进日志
         - 同一条文案 FOCUS_THROTTLE 秒内只打一次
+        - 已输出「⏳ 等待本场结束」后进入自动托管等待态：期间外层巡检反复命中
+          「▶ 战斗中，接替操作」或再次报等待都不刷日志、不覆盖当前步骤；只有
+          出现别的实质步骤（如结算、取消换手牌、重新开面板）才解除并正常提示
         """
         text = (text or "").strip()
         if not text or text == "-":
             return False
+        if text == self.AUTO_WAIT_FOCUS:
+            if self._battle_auto_waiting:
+                return False
+            self._battle_auto_waiting = True
+        elif text == self.BATTLE_POLL_FOCUS:
+            if self._battle_auto_waiting:
+                return False
+        elif not text.startswith("→ "):
+            # 节点名兜底提示（→ 名称，follow=False）不算实质步骤变化
+            self._battle_auto_waiting = False
         now = time.time()
         if now - self._focus_seen.get(text, 0.0) < self.FOCUS_THROTTLE:
             return False
@@ -1135,7 +1193,12 @@ class MaaBackend:
             return None
 
     # -------------------------------------------------------------- 关闭
-    def shutdown(self):
+    def shutdown(self, reason: str = ""):
+        if reason:
+            try:
+                self.log(reason, "warn")
+            except Exception:
+                pass
         self._frame_stop.set()
         try:
             if self.tasker and self.running:

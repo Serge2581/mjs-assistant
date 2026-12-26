@@ -21,6 +21,7 @@ ALIAS = {
     "自动归隐": "自动归隐（建议 WorkBuddy 托管）",
     "巅峰挑战": "2V2巅峰自动投降（未实装）",
     "千里单骑": "无尽千里单骑",
+    "千里单骑无尽": "无尽千里单骑",
 }
 _argv = (sys.argv[1] if len(sys.argv) > 1 else "每日日常").strip()
 TASK = ALIAS.get(_argv, _argv)

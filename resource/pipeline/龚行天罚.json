@@ -1,604 +1,604 @@
 {
- "天罚总入口": {
-  "next": [
-   "天罚_退出千里",
-   "天罚_确认结束挑战",
-   "天罚_取消换手牌",
-   "天罚_技能取消",
-   "天罚_八卦无效",
-   "天罚_险胜点空白",
-   "天罚_结算下一步",
-   "天罚_战绩确定",
-   "天罚_亲率选将",
-   "天罚_选将",
-   "天罚_托管",
-   "天罚_亲率武将",
-   "天罚_房间设置",
-   "天罚_面板选极限",
-   "天罚_勾亲率",
-   "天罚_面板创建",
-   "天罚_主页创建",
-   "天罚_进天罚",
-   "天罚_进战役"
-  ],
-  "$__mpe_code": {
-   "position": {
-    "x": 0,
-    "y": 0
-   }
+  "天罚总入口": {
+    "next": [
+      "天罚_退出千里",
+      "天罚_确认结束挑战",
+      "天罚_取消换手牌",
+      "天罚_技能取消",
+      "天罚_八卦无效",
+      "天罚_险胜点空白",
+      "天罚_结算下一步",
+      "天罚_战绩确定",
+      "天罚_亲率选将",
+      "天罚_选将",
+      "天罚_托管",
+      "天罚_亲率武将",
+      "天罚_房间设置",
+      "天罚_面板选极限",
+      "天罚_勾亲率",
+      "天罚_面板创建",
+      "天罚_主页创建",
+      "天罚_进天罚",
+      "天罚_进战役"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 0,
+        "y": 0
+      }
+    }
+  },
+  "天罚_取消换手牌": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          450,
+          300,
+          400,
+          120
+        ],
+        "expected": [
+          "初始手牌",
+          "更换初始",
+          "更换手牌"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          670,
+          375,
+          80,
+          50
+        ]
+      }
+    },
+    "next": [
+      "天罚总入口"
+    ],
+    "focus": "◇ 取消换手牌",
+    "post_delay": 800
+  },
+  "天罚_技能取消": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          300,
+          415,
+          700,
+          130
+        ],
+        "expected": [
+          "是否发动",
+          "是否使用",
+          "是否弃置"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          785,
+          435,
+          95,
+          55
+        ]
+      }
+    },
+    "next": [
+      "天罚总入口"
+    ],
+    "focus": "◇ 关技能询问",
+    "post_delay": 700
+  },
+  "天罚_险胜点空白": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          380,
+          605,
+          540,
+          70
+        ],
+        "expected": [
+          "点击空白处关闭",
+          "点击空白"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          480,
+          220,
+          320,
+          130
+        ]
+      }
+    },
+    "next": [
+      "天罚总入口"
+    ],
+    "focus": "◇ 关胜负画面",
+    "post_delay": 1200
+  },
+  "天罚_结算下一步": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          540,
+          605,
+          230,
+          85
+        ],
+        "expected": [
+          "下一步"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "next": [
+      "天罚总入口"
+    ],
+    "focus": "◇ 下一步",
+    "post_delay": 1300
+  },
+  "天罚_战绩确定": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          560,
+          90,
+          660,
+          90
+        ],
+        "expected": [
+          "本局战绩",
+          "战斗统计",
+          "本局奖励"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          565,
+          608,
+          150,
+          62
+        ]
+      }
+    },
+    "next": [
+      "天罚总入口"
+    ],
+    "focus": "◇ 战绩确定",
+    "post_delay": 1500
+  },
+  "天罚_选将": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "tianfa_probe_pick",
+        "custom_recognition_param": {
+          "label": ""
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "tianfa_pick_hero",
+        "custom_action_param": {
+          "label": ""
+        }
+      }
+    },
+    "next": [
+      "天罚总入口"
+    ],
+    "focus": "◆ 选将(陆)",
+    "post_delay": 1800
+  },
+  "天罚_托管": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "tianfa_probe_battle"
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "tianfa_tuoguan"
+      }
+    },
+    "next": [
+      "天罚总入口"
+    ],
+    "focus": "◆ 开托管",
+    "post_delay": 900
+  },
+  "天罚_房间设置": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "tianfa_probe_room",
+        "custom_recognition_param": {
+          "pet1": "{天罚一号位伙伴}",
+          "pet2": "{天罚二号位伙伴}",
+          "pet3": "{天罚三号位伙伴}"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "tianfa_room_setup",
+        "custom_action_param": {
+          "pet1": "{天罚一号位伙伴}",
+          "pet2": "{天罚二号位伙伴}",
+          "pet3": "{天罚三号位伙伴}"
+        }
+      }
+    },
+    "next": [
+      "天罚总入口"
+    ],
+    "focus": "◆ 房间配伙伴",
+    "post_delay": 2500
+  },
+  "天罚_面板创建": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          770,
+          535,
+          165,
+          75
+        ],
+        "expected": [
+          "创建房间"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          780,
+          540,
+          130,
+          62
+        ]
+      }
+    },
+    "next": [
+      "天罚总入口"
+    ],
+    "focus": "▶ 弹窗确认创建",
+    "post_delay": 3800
+  },
+  "天罚_面板选极限": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          195,
+          200,
+          95,
+          300
+        ],
+        "expected": [
+          "{天罚难度}"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "next": [
+      "天罚总入口"
+    ],
+    "focus": "▶ 弹窗选难度",
+    "post_delay": 1200,
+    "max_hit": 1
+  },
+  "天罚_主页创建": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          1015,
+          595,
+          190,
+          75
+        ],
+        "expected": [
+          "创建房间"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          1040,
+          600,
+          130,
+          66
+        ]
+      }
+    },
+    "next": [
+      "天罚总入口"
+    ],
+    "focus": "▶ 点创建房间",
+    "post_delay": 2000
+  },
+  "天罚_进天罚": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          390,
+          360,
+          180,
+          60
+        ],
+        "expected": [
+          "龚行天罚"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          425,
+          335,
+          100,
+          135
+        ]
+      }
+    },
+    "next": [
+      "天罚总入口"
+    ],
+    "focus": "▶ 进龚行天罚",
+    "post_delay": 2500
+  },
+  "天罚_进战役": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          845,
+          603,
+          59,
+          46
+        ],
+        "expected": [
+          "伙伴"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          924,
+          309,
+          132,
+          155
+        ]
+      }
+    },
+    "next": [
+      "天罚总入口"
+    ],
+    "focus": "▶ 进战役大厅",
+    "post_delay": 1800
+  },
+  "任务结束": {
+    "action": {
+      "type": "StopTask"
+    },
+    "$__mpe_code": {
+      "position": {
+        "x": 1200,
+        "y": 600
+      }
+    }
+  },
+  "$__mpe_config_龚行天罚": {
+    "$__mpe_code": {
+      "prefix": "",
+      "coordinateMode": "absolute-v1",
+      "filename": "龚行天罚",
+      "version": "v3.0.0"
+    }
+  },
+  "天罚_勾亲率": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "tianfa_probe_qinlv"
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "tianfa_qinlv"
+      }
+    },
+    "next": [
+      "天罚总入口"
+    ],
+    "focus": "▶ 勾亲率武将",
+    "post_delay": 900
+  },
+  "天罚_八卦无效": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          400,
+          190,
+          600,
+          265
+        ],
+        "expected": [
+          "无效"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          600,
+          352,
+          210,
+          52
+        ]
+      }
+    },
+    "post_delay": 700,
+    "next": [
+      "天罚总入口"
+    ],
+    "focus": "◇ 关八卦盾"
+  },
+  "天罚_确认结束挑战": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          400,
+          410,
+          560,
+          130
+        ],
+        "expected": [
+          "是否立即结束",
+          "提前结束"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          490,
+          435,
+          110,
+          55
+        ]
+      }
+    },
+    "post_delay": 2200,
+    "next": [
+      "天罚总入口"
+    ],
+    "focus": "◇ 确认结束挑战"
+  },
+  "天罚_退出千里": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          30,
+          40,
+          220,
+          60
+        ],
+        "expected": [
+          "千里单骑"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          1205,
+          60,
+          80,
+          55
+        ]
+      }
+    },
+    "post_delay": 1500,
+    "next": [
+      "天罚总入口"
+    ],
+    "focus": "◇ 退千里"
+  },
+  "天罚_亲率武将": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "tianfa_probe_qinlv_hero",
+        "custom_recognition_param": {
+          "qinlv": "false",
+          "hero": "偃师"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "tianfa_qinlv_hero",
+        "custom_action_param": {
+          "hero": "偃师",
+          "hufu": "true"
+        }
+      }
+    },
+    "next": [
+      "天罚总入口"
+    ],
+    "focus": "◆ 亲率武将",
+    "post_delay": 800
+  },
+  "天罚_亲率选将": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "tianfa_probe_qinlv_pick",
+        "custom_recognition_param": {
+          "qinlv": "false",
+          "hero": "偃师"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "tianfa_qinlv_pick",
+        "custom_action_param": {
+          "hero": "偃师"
+        }
+      }
+    },
+    "next": [
+      "天罚总入口"
+    ],
+    "focus": "◆ 选将亲率",
+    "post_delay": 600
   }
- },
- "天罚_取消换手牌": {
-  "recognition": {
-   "type": "OCR",
-   "param": {
-    "roi": [
-     450,
-     300,
-     400,
-     120
-    ],
-    "expected": [
-     "初始手牌",
-     "更换初始",
-     "更换手牌"
-    ]
-   }
-  },
-  "action": {
-   "type": "Click",
-   "param": {
-    "target": [
-     670,
-     375,
-     80,
-     50
-    ]
-   }
-  },
-  "next": [
-   "天罚总入口"
-  ],
-  "focus": "◇ 取消换手牌",
-  "post_delay": 800
- },
- "天罚_技能取消": {
-  "recognition": {
-   "type": "OCR",
-   "param": {
-    "roi": [
-     300,
-     415,
-     700,
-     130
-    ],
-    "expected": [
-     "是否发动",
-     "是否使用",
-     "是否弃置"
-    ]
-   }
-  },
-  "action": {
-   "type": "Click",
-   "param": {
-    "target": [
-     785,
-     435,
-     95,
-     55
-    ]
-   }
-  },
-  "next": [
-   "天罚总入口"
-  ],
-  "focus": "◇ 关技能询问",
-  "post_delay": 700
- },
- "天罚_险胜点空白": {
-  "recognition": {
-   "type": "OCR",
-   "param": {
-    "roi": [
-     380,
-     605,
-     540,
-     70
-    ],
-    "expected": [
-     "点击空白处关闭",
-     "点击空白"
-    ]
-   }
-  },
-  "action": {
-   "type": "Click",
-   "param": {
-    "target": [
-     480,
-     220,
-     320,
-     130
-    ]
-   }
-  },
-  "next": [
-   "天罚总入口"
-  ],
-  "focus": "◇ 关胜负画面",
-  "post_delay": 1200
- },
- "天罚_结算下一步": {
-  "recognition": {
-   "type": "OCR",
-   "param": {
-    "roi": [
-     540,
-     605,
-     230,
-     85
-    ],
-    "expected": [
-     "下一步"
-    ]
-   }
-  },
-  "action": {
-   "type": "Click"
-  },
-  "next": [
-   "天罚总入口"
-  ],
-  "focus": "◇ 下一步",
-  "post_delay": 1300
- },
- "天罚_战绩确定": {
-  "recognition": {
-   "type": "OCR",
-   "param": {
-    "roi": [
-     560,
-     90,
-     660,
-     90
-    ],
-    "expected": [
-     "本局战绩",
-     "战斗统计",
-     "本局奖励"
-    ]
-   }
-  },
-  "action": {
-   "type": "Click",
-   "param": {
-    "target": [
-     565,
-     608,
-     150,
-     62
-    ]
-   }
-  },
-  "next": [
-   "天罚总入口"
-  ],
-  "focus": "◇ 战绩确定",
-  "post_delay": 1500
- },
- "天罚_选将": {
-  "recognition": {
-   "type": "Custom",
-   "param": {
-    "custom_recognition": "tianfa_probe_pick",
-    "custom_recognition_param": {
-     "label": ""
-    }
-   }
-  },
-  "action": {
-   "type": "Custom",
-   "param": {
-    "custom_action": "tianfa_pick_hero",
-    "custom_action_param": {
-     "label": ""
-    }
-   }
-  },
-  "next": [
-   "天罚总入口"
-  ],
-  "focus": "◆ 选将(陆)",
-  "post_delay": 1800
- },
- "天罚_托管": {
-  "recognition": {
-   "type": "Custom",
-   "param": {
-    "custom_recognition": "tianfa_probe_battle"
-   }
-  },
-  "action": {
-   "type": "Custom",
-   "param": {
-    "custom_action": "tianfa_tuoguan"
-   }
-  },
-  "next": [
-   "天罚总入口"
-  ],
-  "focus": "◆ 开托管",
-  "post_delay": 900
- },
- "天罚_房间设置": {
-  "recognition": {
-   "type": "Custom",
-   "param": {
-    "custom_recognition": "tianfa_probe_room",
-    "custom_recognition_param": {
-     "pet1": "{天罚一号位伙伴}",
-     "pet2": "{天罚二号位伙伴}",
-     "pet3": "{天罚三号位伙伴}"
-    }
-   }
-  },
-  "action": {
-   "type": "Custom",
-   "param": {
-    "custom_action": "tianfa_room_setup",
-    "custom_action_param": {
-     "pet1": "{天罚一号位伙伴}",
-     "pet2": "{天罚二号位伙伴}",
-     "pet3": "{天罚三号位伙伴}"
-    }
-   }
-  },
-  "next": [
-   "天罚总入口"
-  ],
-  "focus": "◆ 房间配伙伴",
-  "post_delay": 2500
- },
- "天罚_面板创建": {
-  "recognition": {
-   "type": "OCR",
-   "param": {
-    "roi": [
-     770,
-     535,
-     165,
-     75
-    ],
-    "expected": [
-     "创建房间"
-    ]
-   }
-  },
-  "action": {
-   "type": "Click",
-   "param": {
-    "target": [
-     780,
-     540,
-     130,
-     62
-    ]
-   }
-  },
-  "next": [
-   "天罚总入口"
-  ],
-  "focus": "▶ 弹窗确认创建",
-  "post_delay": 3800
- },
- "天罚_面板选极限": {
-  "recognition": {
-   "type": "OCR",
-   "param": {
-    "roi": [
-     195,
-     200,
-     95,
-     300
-    ],
-    "expected": [
-     "{天罚难度}"
-    ]
-   }
-  },
-  "action": {
-   "type": "Click"
-  },
-  "next": [
-   "天罚总入口"
-  ],
-  "focus": "▶ 弹窗选难度",
-  "post_delay": 1200,
-  "max_hit": 1
- },
- "天罚_主页创建": {
-  "recognition": {
-   "type": "OCR",
-   "param": {
-    "roi": [
-     1015,
-     595,
-     190,
-     75
-    ],
-    "expected": [
-     "创建房间"
-    ]
-   }
-  },
-  "action": {
-   "type": "Click",
-   "param": {
-    "target": [
-     1040,
-     600,
-     130,
-     66
-    ]
-   }
-  },
-  "next": [
-   "天罚总入口"
-  ],
-  "focus": "▶ 点创建房间",
-  "post_delay": 2000
- },
- "天罚_进天罚": {
-  "recognition": {
-   "type": "OCR",
-   "param": {
-    "roi": [
-     390,
-     360,
-     180,
-     60
-    ],
-    "expected": [
-     "龚行天罚"
-    ]
-   }
-  },
-  "action": {
-   "type": "Click",
-   "param": {
-    "target": [
-     425,
-     335,
-     100,
-     135
-    ]
-   }
-  },
-  "next": [
-   "天罚总入口"
-  ],
-  "focus": "▶ 进龚行天罚",
-  "post_delay": 2500
- },
- "天罚_进战役": {
-  "recognition": {
-   "type": "OCR",
-   "param": {
-    "roi": [
-     845,
-     603,
-     59,
-     46
-    ],
-    "expected": [
-     "伙伴"
-    ]
-   }
-  },
-  "action": {
-   "type": "Click",
-   "param": {
-    "target": [
-     924,
-     309,
-     132,
-     155
-    ]
-   }
-  },
-  "next": [
-   "天罚总入口"
-  ],
-  "focus": "▶ 进战役大厅",
-  "post_delay": 1800
- },
- "任务结束": {
-  "action": {
-   "type": "StopTask"
-  },
-  "$__mpe_code": {
-   "position": {
-    "x": 1200,
-    "y": 600
-   }
-  }
- },
- "$__mpe_config_龚行天罚": {
-  "$__mpe_code": {
-   "prefix": "",
-   "coordinateMode": "absolute-v1",
-   "filename": "龚行天罚",
-   "version": "v3.0.0"
-  }
- },
- "天罚_勾亲率": {
-  "recognition": {
-   "type": "Custom",
-   "param": {
-    "custom_recognition": "tianfa_probe_qinlv"
-   }
-  },
-  "action": {
-   "type": "Custom",
-   "param": {
-    "custom_action": "tianfa_qinlv"
-   }
-  },
-  "next": [
-   "天罚总入口"
-  ],
-  "focus": "▶ 勾亲率武将",
-  "post_delay": 900
- },
- "天罚_八卦无效": {
-  "recognition": {
-   "type": "OCR",
-   "param": {
-    "roi": [
-     400,
-     190,
-     600,
-     265
-    ],
-    "expected": [
-     "无效"
-    ]
-   }
-  },
-  "action": {
-   "type": "Click",
-   "param": {
-    "target": [
-     600,
-     352,
-     210,
-     52
-    ]
-   }
-  },
-  "post_delay": 700,
-  "next": [
-   "天罚总入口"
-  ],
-  "focus": "◇ 关八卦盾"
- },
- "天罚_确认结束挑战": {
-  "recognition": {
-   "type": "OCR",
-   "param": {
-    "roi": [
-     400,
-     410,
-     560,
-     130
-    ],
-    "expected": [
-     "是否立即结束",
-     "提前结束"
-    ]
-   }
-  },
-  "action": {
-   "type": "Click",
-   "param": {
-    "target": [
-     490,
-     435,
-     110,
-     55
-    ]
-   }
-  },
-  "post_delay": 2200,
-  "next": [
-   "天罚总入口"
-  ],
-  "focus": "◇ 确认结束挑战"
- },
- "天罚_退出千里": {
-  "recognition": {
-   "type": "OCR",
-   "param": {
-    "roi": [
-     30,
-     40,
-     220,
-     60
-    ],
-    "expected": [
-     "千里单骑"
-    ]
-   }
-  },
-  "action": {
-   "type": "Click",
-   "param": {
-    "target": [
-     1205,
-     60,
-     80,
-     55
-    ]
-   }
-  },
-  "post_delay": 1500,
-  "next": [
-   "天罚总入口"
-  ],
-  "focus": "◇ 退千里"
- },
- "天罚_亲率武将": {
-  "recognition": {
-   "type": "Custom",
-   "param": {
-    "custom_recognition": "tianfa_probe_qinlv_hero",
-    "custom_recognition_param": {
-     "qinlv": "false",
-     "hero": "偃师"
-    }
-   }
-  },
-  "action": {
-   "type": "Custom",
-   "param": {
-    "custom_action": "tianfa_qinlv_hero",
-    "custom_action_param": {
-     "hero": "偃师",
-     "hufu": "true"
-    }
-   }
-  },
-  "next": [
-   "天罚总入口"
-  ],
-  "focus": "◆ 亲率武将",
-  "post_delay": 800
- },
- "天罚_亲率选将": {
-  "recognition": {
-   "type": "Custom",
-   "param": {
-    "custom_recognition": "tianfa_probe_qinlv_pick",
-    "custom_recognition_param": {
-     "qinlv": "false",
-     "hero": "偃师"
-    }
-   }
-  },
-  "action": {
-   "type": "Custom",
-   "param": {
-    "custom_action": "tianfa_qinlv_pick",
-    "custom_action_param": {
-     "hero": "偃师"
-    }
-   }
-  },
-  "next": [
-   "天罚总入口"
-  ],
-  "focus": "◆ 选将亲率",
-  "post_delay": 600
- }
 }

@@ -53,13 +53,13 @@ def find_windows(title: str = WINDOW_TITLE):
         if n:
             buf = ctypes.create_unicode_buffer(n + 1)
             user32.GetWindowTextW(hwnd, buf, n + 1)
-            # 必须精确同名，且排除资源管理器窗口（文件夹「名将杀助手」的标题也叫这个名字，
-            # 否则启动器会把文件夹窗口当助手窗口置前，真正的助手界面永远不弹出来）
-            cls = ctypes.create_unicode_buffer(128)
-            user32.GetClassNameW(hwnd, cls, 128)
-            if cls.value in ("CabinetWClass", "ExploreWClass"):
-                return True
-            if buf.value.strip() == title and user32.IsWindowVisible(hwnd):
+            if title in buf.value and user32.IsWindowVisible(hwnd):
+                # 必须精确同名，且排除资源管理器窗口（文件夹「名将杀助手」的标题也叫这个名字，
+                # 否则启动器会把文件夹窗口当助手窗口置前，真正的助手界面永远不弹出来）
+                cls = ctypes.create_unicode_buffer(128)
+                user32.GetClassNameW(hwnd, cls, 128)
+                if cls.value in ("CabinetWClass", "ExploreWClass"):
+                    return True
                 found.append(hwnd)
         return True
 
@@ -123,38 +123,52 @@ def _shutdown_instance(port: int) -> None:
 
 
 def _kill_stale_edge(profile: str) -> None:
-    """上一次没退干净的助手窗口会霸占 profile，再启动就会多开一个窗口，先清掉。"""
-    key = os.path.basename(os.path.dirname(profile)) or "MingJiangShaHelper"
-    script = (
-        "$ErrorActionPreference='SilentlyContinue';"
-        "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | "
-        f"Where-Object {{ $_.CommandLine -like '*{key}*' -and $_.CommandLine -like '*--app=*' }} | "
-        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
-    )
+    """上一次没退干净的助手窗口会霸占 profile，再启动就会多开一个窗口，先清掉。
+
+    纯 Win32 实现：不再起 PowerShell 子进程（受限环境会拦截 powershell，
+    清理静默失败 → 旧 Edge 残留 → 新的 --app= 在旧进程里再开一个窗口）。
+    """
     try:
-        subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True,
-            timeout=10,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        user32 = _user32()
+        kernel32 = ctypes.windll.kernel32
+        for hwnd in find_windows():
+            pid = wt.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if not pid.value:
+                continue
+            proc = kernel32.OpenProcess(0x0001, False, pid.value)  # PROCESS_TERMINATE
+            if proc:
+                kernel32.TerminateProcess(proc, 0)
+                kernel32.CloseHandle(proc)
     except Exception:
         pass
 
 
 def _watch_window(hwnd) -> None:
-    """用户关掉窗口就整个退出，否则残留的 python 会占着 8765，下次启动就多开一个窗口。"""
-    user32 = ctypes.windll.user32
+    """用户关掉窗口就整个退出，否则残留的 python 会占着 8765，下次启动就多开一个窗口。
+
+    2026-12-24：窗口消失后先宽限 4 秒、每 0.5 秒复检一次；系统内存抖动导致窗口
+    一闪就恢复时不误判成「用户关窗」。确认持续消失才写「窗口消失，服务退出」并退出。
+    """
+    grace_sec = 4.0
+    missing_since = None
     while True:
-        time.sleep(1.0)
+        time.sleep(0.5)
         try:
-            if hwnd and not user32.IsWindow(hwnd):
-                break
-            if not hwnd and not find_windows():
-                break
+            # 只盯「是否还有助手窗口」，不盯某个固定 hwnd：Edge 启动时可能重建窗口，
+            # 盯着旧 hwnd 会把刚起来的服务误杀（窗口消失→整个退出）。
+            alive = bool(find_windows())
         except Exception:
-            pass
-    shutdown_all()
+            alive = True
+        if alive:
+            missing_since = None
+            continue
+        now = time.time()
+        if missing_since is None:
+            missing_since = now
+        elif now - missing_since >= grace_sec:
+            break
+    shutdown_all("窗口消失，服务退出")
 
 
 def _dark_title_bar(hwnd):
@@ -243,7 +257,8 @@ def launch_ui(url: str):
     try:
         import window_qt  # noqa: WPS433
 
-        window_qt.run(url, width, height, on_close=shutdown_all)
+        window_qt.run(url, width, height,
+                      on_close=lambda: shutdown_all("窗口消失，服务退出"))
         return True
     except Exception:
         pass
@@ -255,13 +270,13 @@ def launch_ui(url: str):
         return None
 
 
-def shutdown_all():
+def shutdown_all(reason: str = ""):
     import server
 
     app = getattr(server, "APP", None)
     if app is not None:
         try:
-            app.backend.shutdown()
+            app.backend.shutdown(reason)
         except Exception:
             pass
     os._exit(0)

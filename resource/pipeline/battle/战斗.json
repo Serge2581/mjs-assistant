@@ -1,595 +1,575 @@
 {
-    "$__mpe_config_战斗": {
-        "$__mpe_code": {
-            "prefix": "",
-            "coordinateMode": "absolute-v1",
-            "lastSyncTime": 1783589144121,
-            "isModifiedExternally": false,
-            "filePath": "D:\\games\\Maa_mjs_ace\\assets\\resource\\pipeline\\battle\\战斗.json",
-            "savedViewport": {
-                "x": -48,
-                "y": -472,
-                "zoom": 0.76
-            },
-            "filename": "战斗",
-            "version": "v1.7.3"
-        }
-    },
-    "下一步": {
-        "recognition": {
-            "type": "OCR",
-            "param": {
-                "roi": [
-                    548,
-                    600,
-                    230,
-                    62
-                ],
-                "expected": [
-                    "下一步"
-                ]
-            }
-        },
-        "action": {
-            "type": "Click"
-        },
-        "post_delay": 1000,
-        "timeout": 6000,
-        "next": [
-            "确认",
-            "结算本局战绩",
-            "临时战斗",
-            "继续战斗"
-        ],
-        "on_error": [
-            "下一步"
-        ],
-        "$__mpe_code": {
-            "position": {
-                "x": 2746,
-                "y": 932
-            }
-        },
-        "focus": "◇ 点下一步"
-    },
-    "关闭": {
-        "recognition": {
-            "type": "OCR",
-            "param": {
-                "roi": [
-                    677,
-                    409,
-                    89,
-                    51
-                ],
-                "expected": [
-                    "关闭"
-                ]
-            }
-        },
-        "action": {
-            "type": "Click"
-        },
-        "next": [
-            "关闭",
-            "设置",
-            "托管"
-        ],
-        "$__mpe_code": {
-            "position": {
-                "x": 310,
-                "y": 927
-            }
-        }
-    },
-    "托管": {
-        "recognition": {
-            "type": "TemplateMatch",
-            "param": {
-                "roi": [
-                    1195,
-                    128,
-                    80,
-                    84
-                ],
-                "template": [
-                    "托管.png"
-                ],
-                "threshold": [
-                    0.7
-                ]
-            }
-        },
-        "action": {
-            "type": "Custom",
-            "param": {
-                "custom_action": "ensure_tuoguan"
-            }
-        },
-        "post_delay": 1500,
-        "next": [
-            "战斗日常",
-            "战斗内接续",
-            "下一步",
-            "继续战斗"
-        ],
-        "on_error": [
-            "打开作战面板",
-            "战斗日常",
-            "战斗内接续",
-            "下一步",
-            "继续战斗"
-        ],
-        "focus": "▶ 开启托管",
-        "rate_limit": 12000
-    },
-    "点击空白下一步": {
-        "recognition": {
-            "type": "OCR",
-            "param": {
-                "roi": [
-                    520,
-                    623,
-                    236,
-                    41
-                ],
-                "expected": [
-                    "点击空白"
-                ]
-            }
-        },
-        "action": {
-            "type": "Click"
-        },
-        "post_delay": 1000,
-        "next": [
-            "结算本局战绩",
-            "不在房间内提示",
-            "结算点空白兜底",
-            "临时战斗",
-            "点击空白下一步",
-            "继续战斗"
-        ],
-        "$__mpe_code": {
-            "position": {
-                "x": 2327,
-                "y": 946
-            }
-        },
-        "focus": "◇ 结算：点空白"
-    },
-    "确认": {
-        "recognition": {
-            "type": "OCR",
-            "param": {
-                "roi": [
-                    520,
-                    420,
-                    300,
-                    215
-                ],
-                "expected": [
-                    "确认",
-                    "确定"
-                ]
-            }
-        },
-        "action": {
-            "type": "Click"
-        },
-        "post_delay": 1000,
-        "timeout": 6000,
-        "rate_limit": 2000,
-        "$__mpe_code": {
-            "position": {
-                "x": 3058,
-                "y": 469
-            }
-        },
-        "next": [
-            "临时战斗"
-        ],
-        "focus": "◇ 点确认"
-    },
-    "设置": {
-        "recognition": {
-            "type": "TemplateMatch",
-            "param": {
-                "roi": [
-                    1202,
-                    60,
-                    57,
-                    55
-                ],
-                "template": [
-                    "设置.png"
-                ]
-            }
-        },
-        "action": {
-            "type": "Click"
-        },
-        "post_delay": 1110,
-        "timeout": 15000,
-        "next": [
-            "关闭",
-            "设置",
-            "托管"
-        ],
-        "$__mpe_code": {
-            "position": {
-                "x": 688,
-                "y": 888
-            }
-        }
-    },
-    "长时间未胜利投降": {
-        "recognition": {
-            "type": "TemplateMatch",
-            "param": {
-                "roi": [
-                    1209,
-                    221,
-                    48,
-                    62
-                ],
-                "template": [
-                    "长时间未胜利投降.png"
-                ]
-            }
-        },
-        "action": {
-            "type": "Click"
-        },
-        "post_delay": 1110,
-        "next": [
-            "长时间确认投降"
-        ],
-        "$__mpe_code": {
-            "position": {
-                "x": 1780,
-                "y": 1377
-            }
-        },
-        "focus": "◇ 太久，投降重开"
-    },
-    "长时间确认投降": {
-        "recognition": {
-            "type": "OCR",
-            "param": {
-                "roi": [
-                    490,
-                    441,
-                    98,
-                    36
-                ],
-                "expected": [
-                    "确认"
-                ]
-            }
-        },
-        "action": {
-            "type": "Click"
-        },
-        "next": [
-            "结算点空白兜底",
-            "点击空白下一步"
-        ],
-        "$__mpe_code": {
-            "position": {
-                "x": 2106,
-                "y": 1379
-            }
-        }
-    },
-    "验证托管": {
-        "recognition": {
-            "type": "OCR",
-            "param": {
-                "roi": [
-                    472,
-                    533,
-                    133,
-                    111
-                ],
-                "expected": [
-                    "离开中"
-                ]
-            }
-        },
-        "timeout": 60000,
-        "rate_limit": 3000,
-        "next": [
-            "结算点空白兜底",
-            "点击空白下一步",
-            "战斗内接续",
-            "下一步",
-            "继续战斗"
-        ],
-        "on_error": [
-            "长时间未胜利投降",
-            "战斗内接续",
-            "下一步",
-            "继续战斗"
-        ],
-        "$__mpe_code": {
-            "position": {
-                "x": 1484,
-                "y": 912
-            }
-        },
-        "focus": "⏳ 等待本场结束"
-    },
-    "打开作战面板": {
-        "recognition": {
-            "type": "OCR",
-            "param": {
-                "roi": [
-                    55,
-                    45,
-                    110,
-                    40
-                ],
-                "expected": [
-                    "第"
-                ]
-            }
-        },
-        "action": {
-            "type": "Click",
-            "param": {
-                "target": [
-                    1194,
-                    50,
-                    42,
-                    40
-                ]
-            }
-        },
-        "post_delay": 1200,
-        "max_hit": 999,
-        "next": [
-            "托管",
-            "战斗内接续",
-            "下一步",
-            "继续战斗"
-        ],
-        "focus": "▶ 打开作战面板"
-    },
-    "取消换手牌": {
-        "recognition": {
-            "type": "Custom",
-            "param": {
-                "custom_recognition": "probe_hand_change"
-            }
-        },
-        "action": {
-            "type": "Click",
-            "param": {
-                "target": [
-                    706,
-                    396,
-                    60,
-                    34
-                ]
-            }
-        },
-        "post_delay": 1000,
-        "next": [
-            "战斗内接续",
-            "下一步",
-            "继续战斗"
-        ],
-        "$__mpe_code": {
-            "position": {
-                "x": 2000,
-                "y": 700
-            }
-        },
-        "focus": "◇ 取消换手牌"
-    },
-    "战斗日常": {
-        "recognition": {
-            "type": "DirectHit",
-            "param": {
-                "roi": [
-                    636,
-                    356,
-                    8,
-                    8
-                ]
-            }
-        },
-        "action": {
-            "type": "Custom",
-            "param": {
-                "custom_action": "battle_daily",
-                "custom_action_param": {
-                    "max_refresh": 6,
-                    "floor_gap": "5"
-                }
-            }
-        },
-        "next": [
-            "战斗日常收尾",
-            "战斗内接续",
-            "临时战斗",
-            "下一步",
-            "继续战斗"
-        ],
-        "on_error": [
-            "战斗日常收尾",
-            "战斗内接续",
-            "临时战斗",
-            "下一步",
-            "继续战斗"
-        ],
-        "focus": "▶ 做日常任务"
-    },
-    "战斗日常收尾": {
-        "recognition": {
-            "type": "OCR",
-            "param": {
-                "roi": [
-                    472,
-                    533,
-                    133,
-                    111
-                ],
-                "expected": [
-                    "离开中"
-                ]
-            }
-        },
-        "timeout": 3000,
-        "next": [
-            "验证托管",
-            "战斗内接续",
-            "下一步",
-            "继续战斗"
-        ],
-        "on_error": [
-            "战斗内接续",
-            "临时战斗",
-            "下一步",
-            "继续战斗"
-        ],
-        "focus": "⏳ 等本场结束"
-    },
-    "关闭任务面板": {
-        "recognition": {
-            "type": "OCR",
-            "param": {
-                "roi": [
-                    500,
-                    150,
-                    700,
-                    520
-                ],
-                "expected": [
-                    "已完成",
-                    "成就"
-                ]
-            }
-        },
-        "action": {
-            "type": "Click",
-            "param": {
-                "target": [
-                    1231,
-                    72,
-                    42,
-                    38
-                ]
-            }
-        },
-        "post_delay": 1000,
-        "max_hit": 999,
-        "next": [
-            "打开作战面板"
-        ],
-        "focus": "◇ 关任务面板"
-    },
-    "已托管": {
-        "recognition": {
-            "type": "OCR",
-            "param": {
-                "roi": [
-                    472,
-                    533,
-                    133,
-                    111
-                ],
-                "expected": [
-                    "离开中"
-                ]
-            }
-        },
-        "next": [
-            "结算点空白兜底",
-            "点击空白下一步",
-            "战斗内接续",
-            "下一步",
-            "继续战斗"
-        ],
-        "post_delay": 2000,
-        "focus": "-"
-    },
-    "卡卡转盘": {
-        "recognition": {
-            "type": "OCR",
-            "param": {
-                "roi": [
-                    690,
-                    525,
-                    280,
-                    85
-                ],
-                "expected": [
-                    "停止转动"
-                ]
-            }
-        },
-        "action": {
-            "type": "Click"
-        },
-        "post_delay": 1200,
-        "max_hit": 5,
-        "next": [
-            "临时战斗",
-            "战斗内接续",
-            "下一步",
-            "继续战斗"
-        ],
-        "on_error": [
-            "临时战斗",
-            "战斗内接续",
-            "下一步",
-            "继续战斗"
-        ],
-        "focus": "◆ 卡卡转盘"
-    },
-    "卡卡转盘结果": {
-        "recognition": {
-            "type": "OCR",
-            "param": {
-                "roi": [
-                    440,
-                    190,
-                    520,
-                    220
-                ],
-                "expected": [
-                    "头奖",
-                    "普奖"
-                ]
-            }
-        },
-        "action": {
-            "type": "Click",
-            "param": {
-                "target": [
-                    800,
-                    480,
-                    280,
-                    120
-                ]
-            }
-        },
-        "post_delay": 1500,
-        "max_hit": 3,
-        "next": [
-            "临时战斗",
-            "战斗内接续",
-            "下一步",
-            "继续战斗"
-        ],
-        "on_error": [
-            "临时战斗",
-            "战斗内接续",
-            "下一步",
-            "继续战斗"
-        ],
-        "focus": "◆ 卡卡转盘：点空白继续"
+  "$__mpe_config_战斗": {
+    "$__mpe_code": {
+      "prefix": "",
+      "coordinateMode": "absolute-v1",
+      "lastSyncTime": 1783589144121,
+      "isModifiedExternally": false,
+      "filePath": "D:\\games\\Maa_mjs_ace\\assets\\resource\\pipeline\\battle\\战斗.json",
+      "savedViewport": {
+        "x": -48,
+        "y": -472,
+        "zoom": 0.76
+      },
+      "filename": "战斗",
+      "version": "v1.7.3"
     }
+  },
+  "下一步": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          548,
+          600,
+          230,
+          62
+        ],
+        "expected": [
+          "下一步"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 600,
+    "timeout": 6000,
+    "next": [
+      "确认",
+      "结算本局战绩",
+      "临时战斗",
+      "继续战斗"
+    ],
+    "on_error": [
+      "下一步"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 2746,
+        "y": 932
+      }
+    },
+    "focus": "◇ 点下一步"
+  },
+  "关闭": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          677,
+          409,
+          89,
+          51
+        ],
+        "expected": [
+          "关闭"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "next": [
+      "关闭",
+      "设置",
+      "托管"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 310,
+        "y": 927
+      }
+    }
+  },
+  "托管": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "battle_auto_ready"
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "ensure_tuoguan"
+      }
+    },
+    "post_delay": 800,
+    "next": [
+      "不在房间内提示",
+      "战斗日常",
+      "战斗内接续",
+      "下一步",
+      "继续战斗"
+    ],
+    "on_error": [
+      "不在房间内提示",
+      "结算本局战绩",
+      "下一步",
+      "结算点空白兜底",
+      "临时战斗",
+      "继续战斗"
+    ],
+    "focus": "▶ 开启托管",
+    "rate_limit": 12000
+  },
+  "点击空白下一步": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          520,
+          623,
+          236,
+          41
+        ],
+        "expected": [
+          "点击空白"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 600,
+    "next": [
+      "结算本局战绩",
+      "不在房间内提示",
+      "结算点空白兜底",
+      "临时战斗",
+      "点击空白下一步",
+      "继续战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 2327,
+        "y": 946
+      }
+    },
+    "focus": "◇ 结算：点空白"
+  },
+  "确认": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          520,
+          420,
+          300,
+          215
+        ],
+        "expected": [
+          "确认",
+          "确定"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 600,
+    "timeout": 6000,
+    "rate_limit": 2000,
+    "$__mpe_code": {
+      "position": {
+        "x": 3058,
+        "y": 469
+      }
+    },
+    "next": [
+      "临时战斗"
+    ],
+    "focus": "◇ 点确认"
+  },
+  "设置": {
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "roi": [
+          1202,
+          60,
+          57,
+          55
+        ],
+        "template": [
+          "设置.png"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 1110,
+    "timeout": 15000,
+    "next": [
+      "关闭",
+      "设置",
+      "托管"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 688,
+        "y": 888
+      }
+    }
+  },
+  "长时间未胜利投降": {
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "roi": [
+          1209,
+          221,
+          48,
+          62
+        ],
+        "template": [
+          "长时间未胜利投降.png"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 1110,
+    "next": [
+      "长时间确认投降"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 1780,
+        "y": 1377
+      }
+    },
+    "focus": "◇ 太久，投降重开"
+  },
+  "长时间确认投降": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          490,
+          441,
+          98,
+          36
+        ],
+        "expected": [
+          "确认"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "next": [
+      "结算点空白兜底",
+      "点击空白下一步"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 2106,
+        "y": 1379
+      }
+    }
+  },
+  "验证托管": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          472,
+          533,
+          133,
+          111
+        ],
+        "expected": [
+          "离开中"
+        ]
+      }
+    },
+    "timeout": 60000,
+    "rate_limit": 3000,
+    "next": [
+      "结算点空白兜底",
+      "点击空白下一步",
+      "战斗内接续",
+      "下一步",
+      "继续战斗"
+    ],
+    "on_error": [
+      "长时间未胜利投降",
+      "战斗内接续",
+      "下一步",
+      "继续战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 1484,
+        "y": 912
+      }
+    },
+    "focus": "⏳ 等待本场结束"
+  },
+  "打开作战面板": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "battle_panel_needed"
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          1224,
+          80,
+          16,
+          16
+        ]
+      }
+    },
+    "post_delay": 600,
+    "max_hit": 999,
+    "next": [
+      "不在房间内提示",
+      "结算确定",
+      "结算点空白兜底",
+      "托管",
+      "战斗内接续",
+      "下一步",
+      "继续战斗"
+    ],
+    "focus": "▶ 打开作战面板"
+  },
+  "取消换手牌": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "probe_hand_change"
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          706,
+          396,
+          60,
+          34
+        ]
+      }
+    },
+    "post_delay": 600,
+    "next": [
+      "战斗内接续",
+      "下一步",
+      "继续战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 2000,
+        "y": 700
+      }
+    },
+    "focus": "◇ 取消换手牌"
+  },
+  "战斗日常": {
+    "recognition": {
+      "type": "DirectHit",
+      "param": {
+        "roi": [
+          636,
+          356,
+          8,
+          8
+        ]
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "battle_daily",
+        "custom_action_param": {
+          "max_refresh": 6,
+          "floor_gap": "5"
+        }
+      }
+    },
+    "next": [
+      "战斗日常收尾",
+      "战斗内接续",
+      "临时战斗",
+      "下一步",
+      "继续战斗"
+    ],
+    "on_error": [
+      "战斗日常收尾",
+      "战斗内接续",
+      "临时战斗",
+      "下一步",
+      "继续战斗"
+    ],
+    "focus": "▶ 做日常任务"
+  },
+  "战斗日常收尾": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          442,
+          534,
+          405,
+          102
+        ],
+        "expected": [
+          "离开中",
+          "取消离开"
+        ]
+      }
+    },
+    "timeout": 3000,
+    "next": [
+      "验证托管",
+      "战斗内接续",
+      "下一步",
+      "继续战斗"
+    ],
+    "on_error": [
+      "战斗内接续",
+      "临时战斗",
+      "下一步",
+      "继续战斗"
+    ],
+    "focus": "⏳ 等本场结束"
+  },
+  "关闭任务面板": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          500,
+          150,
+          700,
+          520
+        ],
+        "expected": [
+          "已完成",
+          "成就"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          1231,
+          72,
+          42,
+          38
+        ]
+      }
+    },
+    "post_delay": 600,
+    "max_hit": 999,
+    "next": [
+      "打开作战面板"
+    ],
+    "focus": "◇ 关任务面板"
+  },
+  "已托管": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "battle_auto_active_probe"
+      }
+    },
+    "next": [
+      "不在房间内提示",
+      "结算点空白兜底",
+      "点击空白下一步",
+      "战斗内接续",
+      "下一步",
+      "继续战斗"
+    ],
+    "post_delay": 500,
+    "focus": "-"
+  },
+  "卡卡转盘": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          690,
+          525,
+          280,
+          85
+        ],
+        "expected": [
+          "停止转动"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 800,
+    "max_hit": 5,
+    "next": [
+      "临时战斗",
+      "战斗内接续",
+      "下一步",
+      "继续战斗"
+    ],
+    "on_error": [
+      "临时战斗",
+      "战斗内接续",
+      "下一步",
+      "继续战斗"
+    ],
+    "focus": "◆ 卡卡转盘"
+  },
+  "卡卡转盘结果": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          440,
+          190,
+          520,
+          220
+        ],
+        "expected": [
+          "头奖",
+          "普奖"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          800,
+          480,
+          280,
+          120
+        ]
+      }
+    },
+    "post_delay": 800,
+    "max_hit": 3,
+    "next": [
+      "临时战斗",
+      "战斗内接续",
+      "下一步",
+      "继续战斗"
+    ],
+    "on_error": [
+      "临时战斗",
+      "战斗内接续",
+      "下一步",
+      "继续战斗"
+    ],
+    "focus": "◆ 卡卡转盘：点空白继续"
+  }
 }

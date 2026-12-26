@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>名将杀助手</title>
 <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
-<link rel="stylesheet" href="/static/app.css" />
+<link rel="stylesheet" href="/static/app.css?v=20261226io" />
 </head>
 <body>
 <div class="app">
@@ -104,7 +104,15 @@
             <div class="panel-title">任务设置</div>
             <div class="panel-sub" id="taskDesc">选择一个任务</div>
           </div>
-          <div class="panel-tag" id="taskEntry"></div>
+          <div class="panel-head-right">
+            <div class="io-btns hidden" id="taskIoBtns">
+              <button class="btn mini" id="btnExportTask" type="button" title="把当前界面的无尽千里单骑任务参数 + 当前生效权重导出为一个 JSON 文件">导出配置</button>
+              <button class="btn mini" id="btnImportTask" type="button" title="选择导出的 JSON 文件，一键恢复任务参数和权重设置（立即生效，无需重启）">导入配置</button>
+            </div>
+            <input type="file" id="importTaskFile" accept=".json,application/json" style="display:none" />
+            <button class="btn weights-entry" id="btnWeights" title="调整事件选项权重，改完立即生效">权重设置</button>
+            <div class="panel-tag" id="taskEntry"></div>
+          </div>
         </div>
         <div class="form" id="form"></div>
       </div>
@@ -151,21 +159,49 @@
           <div class="panel-title">智能挂机</div>
           <span class="auto-count" id="restartCount">未触发</span>
         </div>
-        <label class="check"><input type="checkbox" id="autoRestart" /><span>中断后自动重启</span></label>
-        <label class="check"><input type="checkbox" id="soundDone" /><span>跑完一轮提示音</span></label>
-        <div class="auto-row">
-          <span>最多</span>
-          <input class="auto-num" id="restartMax" type="number" min="1" max="99" step="1" value="5" />
-          <span>次，间隔</span>
-          <input class="auto-num" id="restartDelay" type="number" min="3" max="600" step="1" value="12" />
-          <span>秒</span>
+        <div class="auto-body">
+          <div class="auto-opts">
+            <label class="check"><input type="checkbox" id="autoRestart" /><span>中断后自动重启</span></label>
+            <label class="check"><input type="checkbox" id="soundDone" /><span>跑完一轮提示音</span></label>
+            <div class="auto-row">
+              <span>最多</span>
+              <input class="auto-num" id="restartMax" type="number" min="1" max="99" step="1" value="5" />
+              <span>次，间隔</span>
+              <input class="auto-num" id="restartDelay" type="number" min="3" max="600" step="1" value="12" />
+              <span>秒</span>
+            </div>
+          </div>
+          <div class="auto-tools">
+            <button class="btn mini" id="btnOpenLogs" title="打开按重启时间归档的运行日志">打开日志文件夹</button>
+            <button class="btn mini" id="btnOpenRewards" title="打开每轮胜利/领取奖励截图">打开奖励文件夹</button>
+          </div>
         </div>
       </div>
     </aside>
   </main>
 </div>
 
+<!-- 二级页面：事件选项权重（从「千里总入口」任务卡旁的「权重」按钮进入） -->
+<div class="subpage hidden" id="weightsPage">
+  <div class="subpage-bar">
+    <button class="btn ghost" id="btnWeightsBack">← 返回</button>
+    <div class="subpage-title">事件选项权重</div>
+    <div class="subpage-actions">
+      <button class="btn mini" id="btnWeightsReset" title="把全部权重恢复为默认口径">恢复默认</button>
+      <button class="btn mini primary" id="btnWeightsSave" title="立即写入权重并生效">保存并立即生效</button>
+    </div>
+  </div>
+  <div class="subpage-body">
+    <div class="weights-intro">
+      改完自动保存，<b>不用停任务、不用重启助手</b>，下一次三选一 / 火堆 / 墨家选项判定就按新分值计算。
+      分值越高越优先；减分权重填到 −1000 及以下即一票否决；鼠标悬停每一项可看说明。
+    </div>
+    <div class="presets-bar" id="weightsPresets"></div>
+    <div class="weights-grid" id="weightsGrid"></div>
+  </div>
+</div>
+
 <div class="toast-wrap" id="toasts"></div>
-<script src="/static/app.js"></script>
+<script src="/static/app.js?v=20261226io"></script>
 </body>
 </html>
