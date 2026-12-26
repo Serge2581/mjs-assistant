@@ -1,0 +1,224 @@
+{
+  "$__mpe_config_千里开局": {
+    "$__mpe_code": {
+      "prefix": "",
+      "coordinateMode": "absolute-v1",
+      "lastSyncTime": 1783214371519,
+      "isModifiedExternally": false,
+      "filePath": "D:\\games\\Maa_mjs_qlzdq\\assets\\resource\\pipeline\\千里开局.json",
+      "savedViewport": {
+        "x": -252,
+        "y": 223,
+        "zoom": 1
+      },
+      "filename": "千里开局",
+      "version": "v1.7.3"
+    }
+  },
+  "$__mpe_external_临时战斗_千里开局": {
+    "$__mpe_code": {
+      "position": {
+        "x": 2225,
+        "y": 219
+      }
+    }
+  },
+  "初始战斗": {
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "roi": [
+          433,
+          282,
+          29,
+          24
+        ],
+        "template": [
+          "战斗图2.png",
+          "战斗.png"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target_offset": [
+          0,
+          -20,
+          0,
+          0
+        ]
+      }
+    },
+    "next": [
+      "对局",
+      "初始战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 1620,
+        "y": 143
+      }
+    }
+  },
+  "千里开局": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "start_endless_run",
+        "custom_recognition_param": {}
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          1056,
+          340,
+          107,
+          115
+        ]
+      }
+    },
+    "next": [
+      "点击空白",
+      "自定义选将"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": -18,
+        "y": 93
+      }
+    },
+    "focus": "▶ 进入千里单骑"
+  },
+  "对局": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          379,
+          590,
+          183,
+          46
+        ],
+        "expected": [
+          "开始对局"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "next": [
+      "临时战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 1908,
+        "y": 172
+      }
+    },
+    "focus": "▶ 对局开始"
+  },
+  "开始挑战": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "start_challenge",
+        "custom_recognition_param": {}
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "click_start_challenge",
+        "custom_action_param": {}
+      }
+    },
+    "next": [
+      "开始挑战",
+      "初始战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 974,
+        "y": 76
+      }
+    },
+    "focus": "▶ 点开始挑战"
+  },
+  "自定义选将": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "pick_hero",
+        "custom_recognition_param": {
+          "name": "祖逖"
+        }
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target_offset": [
+          0,
+          -40,
+          0,
+          19
+        ]
+      }
+    },
+    "next": [
+      "退出选将",
+      "自定义选将"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 332,
+        "y": 15
+      }
+    },
+    "focus": "▶ 选择武将"
+  },
+  "退出选将": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          500,
+          392,
+          320,
+          76
+        ],
+        "expected": [
+          "武将选择"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          463,
+          198,
+          509,
+          200
+        ]
+      }
+    },
+    "post_delay": 900,
+    "rate_limit": 800,
+    "next": [
+      "开始挑战",
+      "退出选将"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 652,
+        "y": 59
+      }
+    },
+    "focus": "▶ 关掉选将"
+  }
+}

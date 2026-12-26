@@ -1,0 +1,2084 @@
+{
+  "$__mpe_config_继续挑战": {
+    "$__mpe_code": {
+      "prefix": "",
+      "coordinateMode": "absolute-v1",
+      "lastSyncTime": 1783525445678,
+      "isModifiedExternally": false,
+      "filePath": "D:\\games\\Maa_mjs_ace\\assets\\resource\\pipeline\\继续挑战.json",
+      "savedViewport": {
+        "x": -248,
+        "y": -1049,
+        "zoom": 0.67
+      },
+      "filename": "继续挑战",
+      "version": "v1.7.3"
+    }
+  },
+  "$__mpe_external_临时战斗_继续挑战": {
+    "$__mpe_code": {
+      "position": {
+        "x": 2096,
+        "y": 1464
+      }
+    }
+  },
+  "事件战斗": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          466,
+          534,
+          370,
+          87
+        ],
+        "expected": [
+          "与"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "next": [
+      "临时战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 1558,
+        "y": 1928
+      }
+    },
+    "focus": "◆ 事件战斗"
+  },
+  "事件确认": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          572,
+          542,
+          121,
+          73
+        ],
+        "expected": [
+          "确认"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "next": [
+      "事件确认",
+      "继续战斗",
+      "临时战斗",
+      "属性变化",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 1982,
+        "y": 2201
+      }
+    }
+  },
+  "事件选项": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "event_three",
+        "custom_recognition_param": {}
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "event_choice"
+      }
+    },
+    "next": [
+      "事件选项",
+      "选择赠礼",
+      "属性变化",
+      "事件确认",
+      "继续战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 677,
+        "y": 2048
+      }
+    },
+    "focus": "◆ 事件三选一"
+  },
+  "停止转动": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          771,
+          533,
+          115,
+          56
+        ],
+        "expected": [
+          "停止转动"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "next": [
+      "继续战斗",
+      "停止转动"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 1763,
+        "y": 417
+      }
+    }
+  },
+  "偶遇朏朏": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          550,
+          173,
+          118,
+          303
+        ],
+        "expected": [
+          "我来帮你",
+          "讨价还价",
+          "快睡午觉"
+        ],
+        "order_by": "Expected"
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "next": [
+      "继续战斗",
+      "偶遇朏朏"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 999,
+        "y": 1771
+      }
+    }
+  },
+  "十常侍": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "map_node_guard",
+        "custom_recognition_param": {
+          "template": "十常侍.png",
+          "roi": [
+            407,
+            209,
+            374,
+            336
+          ],
+          "threshold": 0.8,
+          "limit": 3,
+          "cooldown": 1800
+        }
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "next": [
+      "十常侍选择事件",
+      "十常侍"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 332,
+        "y": 855
+      }
+    },
+    "focus": "◆ 遇到十常侍"
+  },
+  "十常侍的蛊惑": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          523,
+          173,
+          544,
+          374
+        ],
+        "expected": [
+          "你获得的战法牌全部转化为天雷",
+          "你无法获得太平百钱",
+          "你无法打出桃",
+          "你无法打出装备牌"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "next": [
+      "继续战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 1353,
+        "y": 812
+      }
+    },
+    "focus": "◇ 十常侍选蛊惑"
+  },
+  "十常侍选择事件": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          385,
+          585,
+          182,
+          56
+        ],
+        "expected": [
+          "选择事件"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "next": [
+      "十常侍选择事件",
+      "十常侍领奖"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 725,
+        "y": 900
+      }
+    }
+  },
+  "取消购买": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          603,
+          173,
+          75,
+          29
+        ],
+        "expected": [
+          "购买"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          741,
+          483,
+          69,
+          25
+        ]
+      }
+    },
+    "next": [
+      "退出商店",
+      "继续战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 729,
+        "y": -426
+      }
+    }
+  },
+  "吕不韦": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "shop_money_gate",
+        "custom_recognition_param": {
+          "template": "吕不韦.png",
+          "min": 60,
+          "roi": [
+            398,
+            201,
+            390,
+            351
+          ],
+          "threshold": 0.8
+        }
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 1000,
+    "rate_limit": 1000,
+    "next": [
+      "购买信物",
+      "购买行囊",
+      "退出商店",
+      "吕不韦",
+      "取消购买",
+      "继续战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 353,
+        "y": -361
+      }
+    },
+    "focus": "◆ 商店：吕不韦"
+  },
+  "属性变化": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          563,
+          114,
+          143,
+          60
+        ],
+        "expected": [
+          "武将技能"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          268,
+          533,
+          780,
+          121
+        ]
+      }
+    },
+    "next": [
+      "事件确认",
+      "继续战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "武将事件",
+      "临时战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 1574,
+        "y": 1544
+      }
+    }
+  },
+  "巴清": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "shop_money_gate",
+        "custom_recognition_param": {
+          "template": "巴清.png",
+          "min": 60,
+          "roi": [
+            398,
+            201,
+            390,
+            351
+          ],
+          "threshold": 0.8
+        }
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 1000,
+    "rate_limit": 1000,
+    "next": [
+      "购买信物",
+      "购买行囊",
+      "退出商店",
+      "巴清",
+      "取消购买",
+      "继续战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 344,
+        "y": -41
+      }
+    },
+    "focus": "◆ 商店：巴清"
+  },
+  "开始对局": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          376,
+          588,
+          189,
+          46
+        ],
+        "expected": [
+          "开始对局"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "next": [
+      "临时战斗",
+      "开始对局"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 803,
+        "y": 1425
+      }
+    }
+  },
+  "战斗事件": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          61,
+          541,
+          1115,
+          71
+        ],
+        "expected": [
+          "还是走吧",
+          "连夜抓紧",
+          "给钱吧",
+          "不予搭理",
+          "径直离去",
+          "人间之事"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "next": [
+      "事件确认",
+      "事件战斗",
+      "战斗事件",
+      "继续战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 686,
+        "y": 2595
+      }
+    }
+  },
+  "拒绝投喂": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          540,
+          305,
+          320,
+          36
+        ],
+        "expected": [
+          "随便给点"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "next": [
+      "停止转动",
+      "拒绝投喂",
+      "继续战斗",
+      "继续挑战入口",
+      "临时战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 1225,
+        "y": 383
+      }
+    },
+    "focus": "◆ 狗卡：给 5 碎银转盘"
+  },
+  "朏朏": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "map_node_guard",
+        "custom_recognition_param": {
+          "template": "朏朏.png",
+          "roi": [
+            407,
+            209,
+            374,
+            336
+          ],
+          "threshold": 0.8,
+          "limit": 3,
+          "cooldown": 1800
+        }
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "next": [
+      "朏朏选择事件",
+      "朏朏"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 327,
+        "y": 1730
+      }
+    },
+    "focus": "◆ 遇到朏朏"
+  },
+  "朏朏选择事件": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          385,
+          585,
+          182,
+          56
+        ],
+        "expected": [
+          "选择事件"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "next": [
+      "偶遇朏朏",
+      "朏朏选择事件"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 690,
+        "y": 1759
+      }
+    }
+  },
+  "本次登录不再提示": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          582,
+          415,
+          146,
+          40
+        ],
+        "expected": [
+          "不再提示"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          559,
+          425,
+          15,
+          13
+        ]
+      }
+    },
+    "$__mpe_code": {
+      "position": {
+        "x": 2226,
+        "y": 1011
+      }
+    }
+  },
+  "火堆": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "map_node_guard",
+        "custom_recognition_param": {
+          "template": "火堆.png",
+          "roi": [
+            407,
+            209,
+            374,
+            336
+          ],
+          "threshold": 0.8,
+          "limit": 3,
+          "cooldown": 1800
+        }
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "next": [
+      "火堆选择",
+      "战斗内接续",
+      "火堆"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 332,
+        "y": 574
+      }
+    },
+    "focus": "◆ 遇到火堆"
+  },
+  "火堆选择": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          85,
+          533,
+          519,
+          44
+        ],
+        "expected": [
+          "以逸待劳",
+          "稳中求进",
+          "固本培元",
+          "劫营速战"
+        ],
+        "order_by": "Expected"
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 1000,
+    "timeout": 3000,
+    "next": [
+      "事件战斗",
+      "事件确认",
+      "继续战斗",
+      "战斗内接续",
+      "属性变化"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 741,
+        "y": 572
+      }
+    }
+  },
+  "点击继续": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          553,
+          595,
+          186,
+          71
+        ],
+        "expected": [
+          "请点击继续"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 2220,
+    "next": [
+      "点击继续",
+      "属性变化",
+      "继续战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 1343,
+        "y": 1162
+      }
+    }
+  },
+  "狗卡": {
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "roi": [
+          407,
+          209,
+          374,
+          336
+        ],
+        "template": [
+          "狗卡.png"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "next": [
+      "狗卡选择事件",
+      "狗卡"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 333,
+        "y": 293
+      }
+    },
+    "focus": "◆ 遇到狗卡",
+    "enabled": false
+  },
+  "狗卡选择事件": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          401,
+          589,
+          147,
+          49
+        ],
+        "expected": [
+          "选择事件"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "next": [
+      "拒绝投喂",
+      "狗卡选择事件"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 712,
+        "y": 319
+      }
+    }
+  },
+  "福袋": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "map_node_guard",
+        "custom_recognition_param": {
+          "template": "福袋.png",
+          "roi": [
+            407,
+            209,
+            374,
+            336
+          ],
+          "threshold": 0.8,
+          "limit": 3,
+          "cooldown": 1800
+        }
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "next": [
+      "治国之道",
+      "事件选项",
+      "福袋",
+      "项羽事件",
+      "战斗事件"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 332,
+        "y": 2014
+      }
+    },
+    "focus": "◆ 遇到福袋"
+  },
+  "突发更新": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          240,
+          120,
+          800,
+          450
+        ],
+        "expected": [
+          "可下载",
+          "重启更新",
+          "更新资源",
+          "顶号",
+          "重连失败"
+        ]
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "dismiss_popup"
+      }
+    },
+    "focus": "◇ 关掉资源更新弹窗",
+    "next": [
+      "登录页点击",
+      "关闭仓库抽屉",
+      "关闭战役方案",
+      "选择赠礼",
+      "继续战斗",
+      "继续挑战入口",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 1846,
+        "y": 855
+      }
+    }
+  },
+  "关闭战役方案": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          900,
+          555,
+          240,
+          80
+        ],
+        "expected": [
+          "推荐方案",
+          "保存方案"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          1208,
+          52,
+          52,
+          40
+        ]
+      }
+    },
+    "focus": "◇ 关掉战役方案页",
+    "post_delay": 800,
+    "next": [
+      "进入千里",
+      "进入千里定位",
+      "进入战役",
+      "继续挑战入口",
+      "千里开局",
+      "启动过渡等待",
+      "临时战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 1846,
+        "y": 960
+      }
+    }
+  },
+  "继续战斗": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          560,
+          140,
+          620,
+          55
+        ],
+        "expected": [
+          "休息"
+        ]
+      }
+    },
+    "post_delay": 1000,
+    "next": [
+      "登录页点击",
+      "突发更新",
+      "地图空转看门狗",
+      "上报层数",
+      "关闭本局增益",
+      "领取本层奖励",
+      "治国之道",
+      "信物收纳",
+      "小狗挡道",
+      "切换宠物",
+      "十常侍",
+      "默认战斗",
+      "吕不韦",
+      "巴清",
+      "朏朏",
+      "诸葛亮",
+      "福袋",
+      "火堆",
+      "事件战斗",
+      "关闭武将详情",
+      "属性变化",
+      "狗卡选择事件",
+      "拒绝投喂",
+      "武将事件"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": -142,
+        "y": 1399
+      }
+    },
+    "focus": "▶ 地图：选下一节点"
+  },
+  "抢红包检测": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "probe_red_packet",
+        "custom_recognition_param": {
+          "roi": [
+            18,
+            428,
+            120,
+            110
+          ],
+          "minArea": 150,
+          "maxArea": 900
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "grab_red_packet",
+        "custom_action_param": {
+          "chatPoint": [
+            48,
+            485
+          ],
+          "collapsePoint": [
+            707,
+            340
+          ],
+          "popupClose": [
+            855,
+            129
+          ],
+          "listRoi": [
+            150,
+            120,
+            530,
+            480
+          ]
+        }
+      }
+    },
+    "focus": "◆ 抢红包",
+    "next": [
+      "结算点空白兜底",
+      "战斗内接续",
+      "点击空白下一步",
+      "继续挑战入口",
+      "继续战斗",
+      "进入战役",
+      "进入千里",
+      "进入千里定位",
+      "千里开局",
+      "临时战斗"
+    ],
+    "enabled": false
+  },
+  "诸葛亮": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "map_node_guard",
+        "custom_recognition_param": {
+          "template": "诸葛亮.png",
+          "roi": [
+            407,
+            209,
+            374,
+            336
+          ],
+          "threshold": 0.8,
+          "limit": 3,
+          "cooldown": 1800
+        }
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "next": [
+      "选择武将",
+      "诸葛亮"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 332,
+        "y": 1136
+      }
+    },
+    "focus": "◆ 遇到诸葛亮"
+  },
+  "诸葛亮事件": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          696,
+          144,
+          400,
+          168
+        ],
+        "expected": [
+          "占星术士"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          886,
+          295,
+          81,
+          116
+        ]
+      }
+    },
+    "next": [
+      "点击继续",
+      "诸葛亮事件"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 971,
+        "y": 1175
+      }
+    }
+  },
+  "退出商店": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          623,
+          251,
+          577,
+          301
+        ],
+        "expected": [
+          "武将牌"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          1202,
+          79,
+          51,
+          24
+        ]
+      }
+    },
+    "next": [
+      "关闭武将详情",
+      "退出商店",
+      "取消购买",
+      "退出提示",
+      "继续战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 714,
+        "y": -65
+      }
+    },
+    "focus": "◇ 退出商店"
+  },
+  "退出提示": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          465,
+          418,
+          210,
+          86
+        ],
+        "expected": [
+          "确认",
+          "确定"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          516,
+          438,
+          66,
+          46
+        ]
+      }
+    },
+    "post_delay": 900,
+    "next": [
+      "继续战斗",
+      "退出提示"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 1269,
+        "y": -82
+      }
+    }
+  },
+  "选择武将": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          382,
+          588,
+          184,
+          46
+        ],
+        "expected": [
+          "选择武将"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "next": [
+      "诸葛亮事件",
+      "选择武将"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 668,
+        "y": 1164
+      }
+    }
+  },
+  "项羽事件": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          62,
+          541,
+          1099,
+          49
+        ],
+        "expected": [
+          "坚持留下"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "next": [
+      "临时战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 682,
+        "y": 2343
+      }
+    }
+  },
+  "默认战斗": {
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "roi": [
+          398,
+          203,
+          390,
+          349
+        ],
+        "template": [
+          "战斗.png"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target_offset": [
+          0,
+          -20,
+          0,
+          0
+        ]
+      }
+    },
+    "next": [
+      "开始对局",
+      "默认战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 340,
+        "y": 1393
+      }
+    },
+    "focus": "◆ 进入普通战斗"
+  },
+  "继续战斗总入口": {
+    "recognition": {
+      "type": "DirectHit",
+      "param": {
+        "roi": [
+          636,
+          356,
+          8,
+          8
+        ]
+      }
+    },
+    "next": [
+      "继续战斗",
+      "继续挑战入口",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": -142,
+        "y": 1180
+      }
+    }
+  },
+  "继续挑战入口": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          1020,
+          585,
+          220,
+          60
+        ],
+        "expected": [
+          "继续挑战"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 2500,
+    "next": [
+      "上报层数",
+      "信物收纳",
+      "选择赠礼",
+      "继续战斗",
+      "武将事件"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": -142,
+        "y": 1290
+      }
+    },
+    "focus": "▶ 点继续挑战"
+  },
+  "信物收纳": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "probe_stash_pending",
+        "custom_recognition_param": {
+          "tidy_gap": "0"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "stash_xinwu",
+        "custom_action_param": {
+          "cat1_list": "{cat1_list}",
+          "tidy_gap": "0"
+        }
+      }
+    },
+    "next": [
+      "继续战斗",
+      "选择赠礼",
+      "动态选择赠礼",
+      "战斗内接续",
+      "继续挑战入口",
+      "千里开局",
+      "武将事件",
+      "临时战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": -400,
+        "y": 1290
+      }
+    },
+    "focus": "◇ 信物收纳"
+  },
+  "战斗内接续": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          55,
+          45,
+          110,
+          40
+        ],
+        "expected": [
+          "第"
+        ]
+      }
+    },
+    "next": [
+      "战斗卡死看门狗",
+      "上报层数",
+      "下一步",
+      "结算本局战绩",
+      "不在房间内提示",
+      "结算点空白兜底",
+      "点击空白下一步",
+      "卡卡转盘",
+      "卡卡转盘结果",
+      "取消换手牌",
+      "战斗结束确认",
+      "领取奖励截图",
+      "重复确认",
+      "已托管",
+      "托管",
+      "打开作战面板",
+      "继续战斗",
+      "继续挑战入口",
+      "临时战斗",
+      "战斗内接续"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": -142,
+        "y": 1080
+      }
+    },
+    "focus": "▶ 战斗中，接替操作"
+  },
+  "登录页点击": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          480,
+          460,
+          360,
+          140
+        ],
+        "expected": [
+          "点击登录"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 3000,
+    "next": [
+      "千里总入口"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": -420,
+        "y": 760
+      }
+    },
+    "focus": "◇ 登录页：点登录"
+  },
+  "千里总入口": {
+    "recognition": {
+      "type": "DirectHit",
+      "param": {
+        "roi": [
+          636,
+          356,
+          8,
+          8
+        ]
+      }
+    },
+    "next": [
+      "千里前往最新",
+      "登录页点击",
+      "关闭武将详情",
+      "关闭仓库抽屉",
+      "关闭本局增益",
+      "突发更新",
+      "关闭战役方案",
+      "结算确定",
+      "选择赠礼",
+      "继续战斗",
+      "继续挑战入口",
+      "千里开局",
+      "进入战役",
+      "进入千里",
+      "进入千里定位",
+      "战斗内接续",
+      "启动过渡等待",
+      "武将事件",
+      "临时战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": -142,
+        "y": 980
+      }
+    },
+    "focus": "▶ 启动：识别界面"
+  },
+  "十常侍领奖": {
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_ten_reward"
+      }
+    },
+    "next": [
+      "继续战斗",
+      "十常侍的蛊惑",
+      "开始对局",
+      "战斗内接续"
+    ],
+    "on_error": [
+      "十常侍的蛊惑"
+    ],
+    "focus": "◇ 十常侍领奖"
+  },
+  "购买信物": {
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_shop_priority",
+        "custom_action_param": {
+          "cat1_list": "{cat1_list}",
+          "cat2_list": "{cat2_list}"
+        }
+      }
+    },
+    "next": [
+      "购买行囊",
+      "退出商店",
+      "继续战斗"
+    ],
+    "on_error": [
+      "购买行囊"
+    ],
+    "focus": "◇ 买信物"
+  },
+  "购买行囊": {
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_shop_bag"
+      }
+    },
+    "next": [
+      "关闭武将详情",
+      "退出商店",
+      "继续战斗"
+    ],
+    "on_error": [
+      "退出商店"
+    ],
+    "focus": "◇ 购买行囊"
+  },
+  "切换宠物": {
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "roi": [
+          280,
+          470,
+          130,
+          90
+        ],
+        "template": [
+          "宠物切换.png"
+        ],
+        "threshold": 0.8
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "switch_pet",
+        "custom_action_param": {
+          "pet": "混沌",
+          "qilin": "false",
+          "qilin_gap": "10"
+        }
+      }
+    },
+    "max_hit": 1,
+    "focus": "◆ 切换宠物",
+    "next": [
+      "关伙伴界面",
+      "继续战斗",
+      "继续挑战入口",
+      "进入战役",
+      "进入千里",
+      "进入千里定位",
+      "武将事件",
+      "临时战斗"
+    ]
+  },
+  "关伙伴界面": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          40,
+          40,
+          240,
+          60
+        ],
+        "expected": [
+          "伙伴"
+        ]
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "close_pet_panel",
+        "custom_action_param": {}
+      }
+    },
+    "max_hit": 3,
+    "post_delay": 900,
+    "focus": "-",
+    "next": [
+      "关伙伴界面",
+      "继续战斗",
+      "继续挑战入口",
+      "进入战役",
+      "进入千里",
+      "进入千里定位",
+      "武将事件",
+      "临时战斗"
+    ]
+  },
+  "武将事件": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "map_event",
+        "custom_recognition_param": {}
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_map_event"
+      }
+    },
+    "next": [
+      "事件战斗",
+      "关闭武将详情",
+      "上报层数",
+      "关闭本局增益",
+      "领取本层奖励",
+      "选择赠礼",
+      "小狗挡道",
+      "继续战斗",
+      "拒绝投喂",
+      "停止转动",
+      "事件选项",
+      "事件确认",
+      "属性变化",
+      "继续挑战入口",
+      "武将事件"
+    ],
+    "focus": "◆ 遇到武将/事件"
+  },
+  "小狗挡道": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          380,
+          570,
+          560,
+          80
+        ],
+        "expected": [
+          "被卡卡拦住"
+        ]
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_map_event"
+      }
+    },
+    "next": [
+      "继续战斗",
+      "继续挑战入口",
+      "武将事件",
+      "临时战斗",
+      "属性变化",
+      "事件选项"
+    ],
+    "on_error": [
+      "继续战斗",
+      "临时战斗"
+    ],
+    "focus": "◆ 小狗挡道：三选一"
+  },
+  "启动过渡等待": {
+    "recognition": {
+      "type": "DirectHit",
+      "param": {
+        "roi": [
+          636,
+          356,
+          8,
+          8
+        ]
+      }
+    },
+    "post_delay": 2000,
+    "next": [
+      "事件弹窗",
+      "选择赠礼",
+      "继续挑战入口",
+      "千里开局",
+      "进入战役",
+      "进入千里",
+      "进入千里定位",
+      "继续战斗",
+      "战斗内接续",
+      "武将事件",
+      "启动过渡等待2"
+    ],
+    "focus": "⏳ 等界面加载"
+  },
+  "启动过渡等待2": {
+    "recognition": {
+      "type": "DirectHit",
+      "param": {
+        "roi": [
+          636,
+          356,
+          8,
+          8
+        ]
+      }
+    },
+    "post_delay": 2500,
+    "next": [
+      "事件弹窗",
+      "选择赠礼",
+      "继续挑战入口",
+      "千里开局",
+      "进入战役",
+      "进入千里",
+      "进入千里定位",
+      "继续战斗",
+      "战斗内接续",
+      "武将事件",
+      "临时战斗"
+    ],
+    "focus": "⏳ 等界面加载"
+  },
+  "治国之道": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          560,
+          110,
+          700,
+          60
+        ],
+        "expected": [
+          "治国之道"
+        ]
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_map_event"
+      }
+    },
+    "post_delay": 800,
+    "next": [
+      "治国之道",
+      "事件确认",
+      "继续挑战入口",
+      "战斗内接续",
+      "武将事件",
+      "临时战斗"
+    ],
+    "on_error": [
+      "继续挑战入口",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 治国之道：三选一",
+    "$__mpe_code": {
+      "position": {
+        "x": 1050,
+        "y": 2260
+      }
+    }
+  },
+  "事件弹窗": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          300,
+          540,
+          720,
+          150
+        ],
+        "expected": [
+          "选择事件",
+          "选择武将"
+        ]
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_map_event"
+      }
+    },
+    "post_delay": 800,
+    "next": [
+      "小狗挡道",
+      "停止转动",
+      "事件选项",
+      "事件确认",
+      "武将事件",
+      "临时战斗"
+    ],
+    "on_error": [
+      "临时战斗"
+    ],
+    "focus": "◆ 事件弹窗：选择事件"
+  },
+  "关闭仓库抽屉": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          925,
+          20,
+          225,
+          45
+        ],
+        "expected": [
+          "背包与仓库"
+        ]
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "close_stash_panel"
+      }
+    },
+    "focus": "◇ 关掉背包仓库抽屉",
+    "next": [
+      "关闭仓库抽屉",
+      "关闭本局增益",
+      "关闭战役方案",
+      "选择赠礼",
+      "继续战斗",
+      "继续挑战入口",
+      "战斗内接续",
+      "武将事件",
+      "临时战斗"
+    ]
+  },
+  "关闭本局增益": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          540,
+          118,
+          360,
+          64
+        ],
+        "expected": [
+          "本局增益"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          1038,
+          128,
+          48,
+          44
+        ]
+      }
+    },
+    "focus": "◇ 关掉本局增益面板",
+    "next": [
+      "关闭仓库抽屉",
+      "关闭战役方案",
+      "选择赠礼",
+      "继续战斗",
+      "继续挑战入口",
+      "千里开局",
+      "进入战役",
+      "进入千里",
+      "进入千里定位",
+      "战斗内接续",
+      "启动过渡等待",
+      "武将事件",
+      "临时战斗",
+      "关闭本局增益"
+    ]
+  },
+  "领取本层奖励": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          540,
+          596,
+          270,
+          58
+        ],
+        "expected": [
+          "领取奖励"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          600,
+          604,
+          80,
+          46
+        ]
+      }
+    },
+    "post_delay": 800,
+    "focus": "◇ 领取本层奖励",
+    "next": [
+      "点击空白",
+      "关闭本局增益",
+      "千里开局",
+      "继续战斗",
+      "武将事件",
+      "继续挑战入口",
+      "临时战斗",
+      "领取本层奖励"
+    ]
+  },
+  "上报层数": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "report_floor"
+      }
+    },
+    "action": {
+      "type": "DoNothing",
+      "param": {}
+    },
+    "next": []
+  },
+  "战斗卡死看门狗": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "battle_stall"
+      }
+    },
+    "focus": "◇ 画面冻结检测"
+  },
+  "关闭武将详情": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          560,
+          108,
+          560,
+          60
+        ],
+        "expected": [
+          "武将技能",
+          "武将信息"
+        ]
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "close_hero_detail"
+      }
+    },
+    "post_delay": 600,
+    "next": [
+      "继续战斗",
+      "继续挑战入口",
+      "千里开局",
+      "武将事件",
+      "战斗内接续"
+    ],
+    "focus": "◇ 关闭武将详情"
+  },
+  "地图空转看门狗": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "map_stall"
+      }
+    },
+    "action": {
+      "type": "DoNothing",
+      "param": {}
+    },
+    "focus": "◇ 地图空转检测"
+  },
+  "占星占卜": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          400,
+          585,
+          560,
+          100
+        ],
+        "expected": [
+          "请点击卡牌完成卜卦"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          820,
+          290,
+          90,
+          160
+        ]
+      }
+    },
+    "post_delay": 1500,
+    "next": [
+      "占星占卜",
+      "点击继续"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 1300,
+        "y": 1310
+      }
+    },
+    "focus": "◆ 占星术士：点牌卜卦"
+  },
+  "千里前往最新": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          1050,
+          300,
+          180,
+          200
+        ],
+        "expected": [
+          "前往最新"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          1100,
+          330,
+          90,
+          110
+        ]
+      }
+    },
+    "post_delay": 1800,
+    "next": [
+      "继续战斗",
+      "千里前往最新",
+      "占星占卜",
+      "临时战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 1420,
+        "y": 1310
+      }
+    },
+    "focus": "◆ 千里层选：点「前往最新」"
+  }
+}

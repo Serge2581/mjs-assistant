@@ -1,0 +1,1015 @@
+"""MaaFramework 驱动层：控制器 / 资源 / 任务 / Agent 子进程。
+
+不依赖任何 GUI 框架，回调全部通过普通函数传出，方便被 Qt 或命令行复用。
+"""
+
+from __future__ import annotations
+
+import glob
+import json
+import os
+import random
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Callable, Dict, Optional
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from maa.controller import AdbController  # noqa: E402
+from maa.resource import Resource  # noqa: E402
+from maa.tasker import Tasker  # noqa: E402
+from maa.toolkit import Toolkit  # noqa: E402
+from maa.agent_client import AgentClient  # noqa: E402
+
+STATE_IDLE = "idle"
+STATE_CONNECTING = "connecting"
+STATE_READY = "ready"
+STATE_RUNNING = "running"
+STATE_STOPPING = "stopping"
+
+
+def _noop(*_args, **_kwargs):
+    pass
+
+
+def _as_int(value, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _clamp(value: int, low: int, high: int) -> int:
+    return low if value < low else high if value > high else value
+
+
+class DeviceProfile:
+    def __init__(self, adb_path: str, serial: str, screencap: int, input_methods: int, config: dict, name: str = ""):
+        self.adb_path = adb_path
+        self.serial = serial
+        self.screencap = screencap
+        self.input_methods = input_methods
+        self.config = config
+        self.name = name
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "name": self.name,
+            "adb_path": self.adb_path,
+            "serial": self.serial,
+            "screencap": self.screencap,
+            "input_methods": self.input_methods,
+            "config": self.config,
+        }
+
+    @property
+    def mumu_path(self) -> str:
+        """MuMu 安装目录（extras.mumu.path）。界面「设备设置」里可直接改。"""
+        try:
+            mumu = ((self.config or {}).get("extras") or {}).get("mumu") or {}
+            return str(mumu.get("path") or "")
+        except Exception:
+            return ""
+
+    @mumu_path.setter
+    def mumu_path(self, value: str):
+        cfg = self.config if isinstance(self.config, dict) else {}
+        extras = cfg.get("extras")
+        if not isinstance(extras, dict):
+            extras = {}
+            cfg["extras"] = extras
+        mumu = extras.get("mumu")
+        if not isinstance(mumu, dict):
+            mumu = {}
+            extras["mumu"] = mumu
+        mumu["path"] = str(value or "")
+        mumu.setdefault("enable", True)
+        mumu.setdefault("index", 0)
+        self.config = cfg
+
+    @staticmethod
+    def from_dict(d: Dict[str, Any]) -> "DeviceProfile":
+        cfg = d.get("config", {}) or {}
+        if isinstance(cfg, str):
+            try:
+                cfg = json.loads(cfg)
+            except Exception:
+                cfg = {}
+        return DeviceProfile(
+            adb_path=d.get("adb_path", ""),
+            serial=d.get("serial", ""),
+            screencap=int(d.get("screencap", 64) or 64),
+            input_methods=_norm_mask(d.get("input_methods", 0)),
+            config=cfg,
+            name=d.get("name", ""),
+        )
+
+
+def _norm_mask(value: Any) -> int:
+    """把 18446744073709551607 这类无符号掩码还原成 -9（MaaAdbInputMethod.Default）。"""
+    try:
+        v = int(value or 0)
+    except Exception:
+        return -9
+    if v > 2**63:
+        v -= 2**64
+    return v or -9
+
+
+class MaaBackend:
+    def __init__(
+        self,
+        root: str,
+        on_log: Callable[[str, str], None] = _noop,
+        on_state: Callable[[str, str], None] = _noop,
+        on_device: Callable[[bool, str], None] = _noop,
+        on_frame: Callable[[Any], None] = _noop,
+        on_focus: Callable[[str], None] = _noop,
+    ):
+        self.root = root
+        self._log = on_log
+        self._state_cb = on_state
+        self._device_cb = on_device
+        self._frame_cb = on_frame
+        self._focus_cb = on_focus
+
+        self.controller: Optional[AdbController] = None
+        self.resource: Optional[Resource] = None
+        self.tasker: Optional[Tasker] = None
+        self.agent: Optional[AgentClient] = None
+        self.agent_proc: Optional[subprocess.Popen] = None
+
+        self.state = STATE_IDLE
+        self.running = False
+        self.stopping = False
+        self.device_ok = False
+        self.resolution = (0, 0)
+
+        # 智能挂机：任务自己断了就重连重开，跑满一轮就把计数清零
+        self.auto_restart = True
+        self.restart_max = 5
+        self.restart_delay = 12
+        # 连试 5 次都没走通时不再永久放弃，改成每 restart_long 秒再探一次。
+        # 2026-11-09 02:29 实机：卡在「治国之道」面板，5 次重试后彻底停下，空转 6.5 小时没人管。
+        self.restart_long = 600
+        self.sound_on_done = True
+        self.restart_count = 0
+        self.restart_long_hits = 0
+        self.profile = None
+        self._last_entry = ""
+        self._last_override: Dict[str, Any] = {}
+        self._restart_cancel = threading.Event()
+        # 2026-12-01：用户点过「停止」之后，任何兜底都不许再把任务拉起来。
+        # 只要不是用户重新点「启动」，就一直保持 True。
+        self.manual_stop = False
+
+        self._lock = threading.Lock()
+        self._frame_thread: Optional[threading.Thread] = None
+        self._frame_stop = threading.Event()
+        self._last_focus_node = None
+        self._last_focus_text = ""
+        self._last_focus_time = 0.0
+        # 最近走过的几个节点名：中止时用来说明「卡在哪一步、前面在干什么」，
+        # 只靠 _last_focus_text 一条经常正好是空的
+        self._recent_nodes: list = []
+        # 同一条提示的最近打印时间：托管轮询这类循环节点每 2~3 秒命中一次，
+        # 不节流的话日志会一直重复刷屏
+        self._focus_seen: Dict[str, float] = {}
+        self._sink = None
+
+    # ------------------------------------------------------------------ 基础
+    def log(self, text: str, level: str = "info"):
+        try:
+            self._log(level, text)
+        except Exception:
+            pass
+
+    def set_state(self, state: str, text: str = ""):
+        self.state = state
+        try:
+            self._state_cb(state, text)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------- 设备配置
+    @staticmethod
+    def find_adb(prefer: str = "") -> str:
+        """找一个能用的 adb：给定路径 → PATH → 常见 MuMu 安装位置 → 盘符粗扫。
+
+        发布版踩坑：别人把 MuMu 装在 D 盘/自定义目录，默认硬编码路径不存在，
+        点「连接设备」只报「adb 路径无效」。这里按顺序找一遍，找不到才报错。
+        """
+        if prefer and os.path.isfile(prefer):
+            return prefer
+        found = shutil.which("adb")
+        if found:
+            return found
+        for c in (
+            r"D:/Program Files/Netease/MuMu/nx_main/adb.exe",
+            r"C:/Program Files/Netease/MuMu/nx_main/adb.exe",
+            r"E:/Program Files/Netease/MuMu/nx_main/adb.exe",
+            r"D:/Program Files/Netease/MuMu Player 12/shell/adb.exe",
+            r"C:/Program Files/Netease/MuMu Player 12/shell/adb.exe",
+            r"D:/Program Files/Netease/MuMuPlayer-12.0/shell/adb.exe",
+            r"C:/Program Files/Netease/MuMuPlayer-12.0/shell/adb.exe",
+        ):
+            if os.path.isfile(c):
+                return c
+        patterns = (
+            "Program Files/Netease/MuMu*/nx_main/adb.exe",
+            "Program Files/Netease/MuMu*/shell/adb.exe",
+            "Program Files*/Netease/MuMu*/nx_main/adb.exe",
+            "Program Files*/Netease/MuMu*/shell/adb.exe",
+            "Netease/MuMu*/nx_main/adb.exe",
+            "Netease/MuMu*/shell/adb.exe",
+            "MuMu*/nx_main/adb.exe",
+            "MuMu*/shell/adb.exe",
+        )
+        for drive in ("C:/", "D:/", "E:/", "F:/"):
+            for pat in patterns:
+                try:
+                    hits = glob.glob(drive + pat)
+                except Exception:  # noqa: BLE001
+                    hits = []
+                if hits:
+                    return hits[0]
+        return ""
+
+    def load_profile(self) -> DeviceProfile:
+        """优先读取 MFAAvalonia 保存的实例配置，读不到就用已知的 MuMu 默认值。"""
+        candidates = sorted(glob.glob(os.path.join(self.root, "config", "instances", "*.json")))
+        for path in candidates:
+            if ".bak" in os.path.basename(path) or "merge_bak" in path:
+                continue
+            try:
+                with open(path, "r", encoding="utf-8") as fp:
+                    data = json.load(fp)
+            except Exception:
+                continue
+            adb = (data.get("AdbDevice") or {}).get("AdbDevice") or data.get("AdbDevice") or {}
+            if isinstance(adb, dict) and adb.get("AdbPath"):
+                cfg = adb.get("Config") or {}
+                if isinstance(cfg, str):
+                    try:
+                        cfg = json.loads(cfg)
+                    except Exception:
+                        cfg = {}
+                return DeviceProfile(
+                    adb_path=str(adb.get("AdbPath", "")),
+                    serial=str(adb.get("AdbSerial", "")),
+                    screencap=int(adb.get("ScreencapMethods", 64) or 64),
+                    input_methods=_norm_mask(adb.get("InputMethods", 0)),
+                    config=cfg,
+                    name=str(adb.get("Name", "")),
+                )
+        return DeviceProfile(
+            adb_path="D:/Program Files/Netease/MuMu/nx_main/adb.exe",
+            serial="127.0.0.1:16384",
+            screencap=64,
+            input_methods=-9,
+            config={"extras": {"mumu": {"enable": True, "index": 0, "path": "D:/Program Files/Netease/MuMu"}}},
+            name="MuMu模拟器",
+        )
+
+    # ---------------------------------------------------------------- 连接
+    def _sync_mumu_path(self, profile: DeviceProfile):
+        """按 adb 的实际位置纠正 extras.mumu.path。
+
+        发布包里的 profile.json 是打包那台机器的路径（D 盘）。别人把 MuMu 装在
+        C 盘/别的目录时，adb 路径会自动找到并纠正，但 MuMu 专属通道（截图/点击走
+        MuMuManager，比 adb 快）仍按旧的 D 盘初始化，于是出现「命令行 adb 一切正常、
+        引擎死活连不上」——2026-12-05 VMware 全新环境踩的就是这个。
+
+        只在「配置里的目录不存在」时纠正：用户在设备设置里手填的路径优先，不覆盖。
+        """
+        try:
+            old = str(profile.mumu_path or "").replace("\\", "/").rstrip("/")
+            if old and os.path.isdir(old):
+                return
+            root = self.mumu_root(profile.adb_path)
+            if not root:
+                return
+            profile.mumu_path = root
+            self.log(f"MuMu 路径已纠正：{old or '(空)'} → {root}")
+        except Exception:
+            pass
+
+    @staticmethod
+    def mumu_root(adb_path: str) -> str:
+        """从 adb 路径反推 MuMu 安装目录：.../MuMu/nx_main/adb.exe → .../MuMu。"""
+        adb = str(adb_path or "").replace("\\", "/")
+        for marker in ("/nx_main/", "/shell/"):
+            if marker in adb:
+                root = adb.split(marker)[0]
+                if os.path.isdir(root):
+                    return root
+        return ""
+
+    @staticmethod
+    def detect_mumu() -> Dict[str, str]:
+        """扫描本机 MuMu：给界面「自动检测」用，换盘符/换机器靠它一键填好。"""
+        adb = MaaBackend.find_adb("")
+        root = MaaBackend.mumu_root(adb)
+        serial = ""
+        mgr = os.path.join(root, "nx_main", "MuMuManager.exe") if root else ""
+        if mgr and os.path.isfile(mgr):
+            try:
+                out = subprocess.run(
+                    [mgr, "info", "-v", "all"],
+                    capture_output=True, text=True, timeout=20,
+                    creationflags=0x08000000,
+                ).stdout
+                for item in (json.loads(out or "{}") or {}).values():
+                    port = (item or {}).get("adb_port") or (item or {}).get("adbPort")
+                    if port:
+                        serial = f"127.0.0.1:{port}"
+                        break
+            except Exception:
+                pass
+        return {
+            "adbPath": adb,
+            "serial": serial or "127.0.0.1:16384",
+            "mumuPath": root,
+        }
+
+    def _adb_dial(self, profile: DeviceProfile) -> None:
+        """先替 Maa 把 adb 拨号打上。
+
+        MuMu 的 127.0.0.1:16384 是「手动连接」型设备：adb 守护进程一旦被外部重启
+        （比如别的程序 kill-server、或进程随会话被回收），这条连接就从 devices 列表里消失，
+        而 Maa 的 post_connection 不会自己补 `adb connect` → 报「设备连接失败」。
+        这里用同一个 adb 亲自拨一次，守护进程的父进程就变成 studio，能一直活着。
+        """
+        try:
+            r = subprocess.run(
+                [profile.adb_path, "connect", profile.serial],
+                capture_output=True, text=True, timeout=12,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            out = ((r.stdout or "") + (r.stderr or "")).strip().replace("\r", " ").replace("\n", " ")
+            if out and ("connected" in out.lower() or "already" in out.lower()):
+                self.log(f"adb 拨号：{out[:120]}")
+            elif out:
+                self.log(f"adb 拨号返回：{out[:120]}", "warn")
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"adb 拨号失败（不影响后续重试）：{exc}", "warn")
+
+    def connect(self, profile: DeviceProfile) -> bool:
+        self.profile = profile
+        self.set_state(STATE_CONNECTING, "正在连接设备…")
+        if not profile.adb_path or not os.path.exists(profile.adb_path):
+            found = self.find_adb(profile.adb_path)
+            if found:
+                profile.adb_path = found
+                self.log(f"自动找到 adb：{found}")
+            else:
+                self.log(f"找不到 adb（试过 PATH 和常见 MuMu 目录）：{profile.adb_path}", "error")
+                self.log("把 MuMu 装到默认路径，或把 adb 所在目录加进系统 PATH 再重连", "error")
+                self.set_state(STATE_IDLE, "未连接")
+                self._device_cb(False, "adb 路径无效")
+                return False
+        self._sync_mumu_path(profile)
+        # 重连会新建 AdbController：旧 Tasker 还绑在旧控制器上，post_task 只会报
+        # 「Tasker not inited」→ 任务 1 秒即「流程未走通」。必须丢掉旧 Tasker 重建。
+        # （2026-12-21 凌晨：设备掉线整夜后重连，界面/设备都正常但任务连试 5 次全秒退）
+        self.tasker = None
+        try:
+            self.controller = AdbController(
+                adb_path=profile.adb_path,
+                address=profile.serial,
+                screencap_methods=profile.screencap or 64,
+                input_methods=profile.input_methods or 0,
+                config=profile.config or {},
+            )
+        except Exception as exc:  # noqa: BLE001
+            msg = str(exc)
+            self.log(f"创建控制器失败：{msg}", "error")
+            # 1114 = DLL 初始化例程失败、126 = 找不到模块：几乎都是缺 VC++ 运行库。
+            # 包里已自带 msvcp140/vcruntime140（v3.0.7 起），这两句是最后的兜底提示。
+            if "1114" in msg or "126" in msg:
+                self.log("缺少系统运行库或 DLL 被拦：先装 vc_redist.x64.exe 再重试；"
+                         "老 CPU（不支持 AVX2）或 Win7/8 也报这个", "error")
+            self.set_state(STATE_IDLE, "未连接")
+            self._device_cb(False, str(exc))
+            return False
+
+        self.log(f"连接 {profile.serial}（{profile.adb_path}）"
+                 f" screencap={profile.screencap or 64} input={profile.input_methods or 0}")
+        self._adb_dial(profile)
+        job = self.controller.post_connection()
+        job.wait()
+        ok = job.succeeded
+        if not ok:
+            # 模拟器刚启动时第一次 adb 连接经常失败（adbd 还没就绪、旧连接还在断），
+            # 隔 1.5 秒再试一次基本都能成；连续两次失败才算真的连不上。
+            self.log(f"首次连接未成功（job={job.job_id} status={job.status}），1.5s 后重试", "warn")
+            time.sleep(1.5)
+            job2 = self.controller.post_connection()
+            job2.wait()
+            ok = job2.succeeded
+            if ok:
+                self.log("重试后连接成功")
+            else:
+                self.log(f"重试仍失败（job={job2.job_id} status={job2.status}）", "error")
+        if not ok:
+            self.log("设备连接失败：请确认模拟器已启动、ADB 端口正确", "error")
+            self.set_state(STATE_IDLE, "未连接")
+            self._device_cb(False, "连接失败")
+            return False
+
+        self.device_ok = True
+        try:
+            self.resolution = tuple(self.controller.resolution)
+        except Exception:
+            self.resolution = (0, 0)
+        self.log(f"设备已连接（{profile.serial}）", "ok")
+        self._device_cb(True, f"{profile.serial}")
+        self.set_state(STATE_READY, "就绪")
+        self._start_frame_loop()
+        return True
+
+    # ---------------------------------------------------------------- 资源
+    def load_resource(self) -> bool:
+        if self.resource is not None and self.resource.loaded:
+            return True
+        self.resource = Resource()
+        path = os.path.join(self.root, "resource")
+        self.log(f"加载资源 {path}")
+        job = self.resource.post_bundle(path)
+        job.wait()
+        if not job.succeeded:
+            self.log("资源加载失败（pipeline 可能有重复节点或语法错误）", "error")
+            return False
+        self.log("资源加载完成", "ok")
+        return True
+
+    # ---------------------------------------------------------------- Agent
+    def start_agent(self) -> bool:
+        """启动自定义动作子进程（agent/main.py），与 MFAAvalonia 的做法一致。"""
+        if self.agent_proc and self.agent_proc.poll() is None:
+            return True
+        if not self.load_resource():
+            return False
+        try:
+            self.agent = AgentClient()
+            identifier = self.agent.identifier
+            self.agent.bind(self.resource)
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"创建 AgentClient 失败：{exc}", "error")
+            return False
+
+        if not identifier:
+            self.log("未能取得 Agent 连接标识", "error")
+            return False
+
+        python = os.path.join(self.root, "python", "python.exe")
+        script = os.path.join(self.root, "agent", "main.py")
+        if not os.path.exists(python):
+            python = sys.executable
+        cmd = [python, "-u", script, identifier]
+        env = dict(os.environ)
+        env["PYTHONIOENCODING"] = "utf-8"
+        self.log("启动自定义动作进程 agent/main.py")
+        try:
+            self.agent_proc = subprocess.Popen(
+                cmd,
+                cwd=self.root,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"启动 agent 失败：{exc}", "error")
+            return False
+
+        threading.Thread(target=self._pump_agent_output, daemon=True).start()
+        self.log(f"自定义动作进程已拉起（pid={self.agent_proc.pid}）")
+
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            # agent.connect() 在部分版本会一直阻塞（子进程根本没连上时不返回），
+            # 放到子线程里带超时等，主循环才能及时发现子进程已退出。
+            box = {"ok": False}
+
+            def _try(box=box):
+                try:
+                    box["ok"] = bool(self.agent.connect())
+                except Exception:
+                    box["ok"] = False
+
+            th = threading.Thread(target=_try, daemon=True)
+            th.start()
+            th.join(1.0)
+            if box["ok"]:
+                break
+            # 子进程要是几秒内就退了（DLL 加载失败、脚本异常等），别在这干等 20 秒
+            if self.agent_proc and self.agent_proc.poll() is not None:
+                code = self.agent_proc.returncode
+                self.log(f"自定义动作进程已退出（退出码 {code}）", "error")
+                if code and code < 0:
+                    self.log("负退出码一般是 DLL 加载失败（0xC0000135 缺模块 / 0xC0000005 崩溃）", "error")
+                break
+            time.sleep(0.3)
+        alive = self.agent.connected
+        if alive:
+            self.log("自定义动作已就绪", "ok")
+        else:
+            self.log("自定义动作连接超时（选将/赠礼等功能可能不可用）", "warn")
+        return alive
+
+    def _pump_agent_output(self):
+        proc = self.agent_proc
+        if not proc or not proc.stdout:
+            return
+        import re as _re
+
+        stamp = _re.compile(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]\s*")
+        for line in proc.stdout:
+            line = stamp.sub("", line.rstrip())
+            if not line:
+                continue
+            level = "info"
+            if line[:1] in ("◇", "◆", "▶", "⏳"):
+                # agent 里想当流程提示说的话，用同样的符号开头即可
+                if self._emit_focus(line):
+                    continue
+                level = "focus"
+            elif line.startswith("[PickHero]") or line.startswith("[ShopGate]"):
+                level = "custom"
+            elif "Error" in line or "Traceback" in line or "error" in line.lower():
+                level = "warn"
+            self.log(line, level)
+
+    # ---------------------------------------------------------------- 任务
+    def ensure_tasker(self) -> bool:
+        if self.tasker is not None:
+            return True
+        if not self.device_ok:
+            self.log("设备未连接，无法启动任务", "error")
+            return False
+        if not self.start_agent():
+            return False
+        self.tasker = Tasker()
+        if not self.tasker.bind(self.resource, self.controller):
+            self.log("绑定 Tasker 失败", "error")
+            self.tasker = None
+            return False
+        self._attach_sink()
+        return True
+
+    def _attach_sink(self):
+        from maa.tasker import TaskerEventSink
+
+        backend = self
+
+        class Sink(TaskerEventSink):
+            def on_raw_notification(self, tasker, msg: str, details: dict):
+                backend._on_notification(msg, details)
+
+        self._sink = Sink()
+        try:
+            self.tasker.add_sink(self._sink)
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"注册事件回调失败：{exc}", "warn")
+
+    def _on_notification(self, msg: str, details: dict):
+        try:
+            entry = str(details.get("entry") or "")
+            if entry in ("MaaTaskerPostStop", "MaaTaskerPostTask"):
+                return
+            if msg == "Tasker.Task.Starting":
+                self.log(f"任务开始：{entry}")
+                return
+            if msg in ("Tasker.Task.Succeeded", "Tasker.Task.Failed"):
+                # 引擎这两个通知只表示「这条 task 收尾了」，不代表真的跑通。
+                # 真实结局（走完 / 手动停止 / 半路断链）统一在 _wait_task 里判定并只输出一句，
+                # 这里不再打日志，避免结尾出现两条意思重叠的话。
+                return
+            if not msg.startswith("Node."):
+                return
+            parts = msg.split(".")
+            if len(parts) != 3:
+                return
+            name = details.get("name") or ""
+            focus = details.get("focus") or ""
+            node_id = details.get("node_id")
+            if focus:
+                if node_id != self._last_focus_node:
+                    self._last_focus_node = node_id
+                    self._emit_focus(focus)
+            elif parts[2] == "Starting" and name:
+                self._emit_focus(self._node_focus(name) or f"→ {name}", level="node", follow=False)
+        except Exception:
+            pass
+
+    # ==================== 拟人节奏（防封号） ====================
+    # MaaFramework 的 pre_delay / post_delay 只认整数，没有「区间」写法，
+    # 所以每轮开跑前现算一份随机 override：每个点击节点的等待时间和落点都不一样，
+    # 不会出现「每隔 200ms 精准点一下」这种机器节奏。
+    HUMAN_MODE = True
+    HUMAN_PRE = (0.80, 1.55)      # pre_delay 抖动系数
+    HUMAN_POST = (0.85, 1.65)     # post_delay 抖动系数
+    HUMAN_EXTRA = (0, 260)        # 每次额外随机毫秒
+    HUMAN_NAP_HIT = 0.05          # 5% 的节点被塞一次「走神」停顿
+    HUMAN_NAP = (900, 2600)       # 走神时长
+    HUMAN_OFFSET = 3              # 落点抖动半径（1280x720 画布像素）
+    HUMAN_WARMUP = (0.8, 2.4)     # 开跑前的犹豫时间
+
+    def _humanize(self, override: Dict[str, Any]) -> Dict[str, Any]:
+        """给这一轮每个动作节点换上一套不重复的节奏和落点。"""
+        if not self.HUMAN_MODE or not self.resource:
+            return override or {}
+        out: Dict[str, Any] = {
+            k: (dict(v) if isinstance(v, dict) else v) for k, v in (override or {}).items()
+        }
+        nodes = list(getattr(self.resource, "node_list", None) or [])
+        if not nodes:
+            return out
+        touched = 0
+        for name in nodes:
+            try:
+                node = self.resource.get_node_data(name) or {}
+            except Exception:  # noqa: BLE001
+                continue
+            action = node.get("action") or {}
+            kind = action.get("type") or "DoNothing"
+            # 纯路由节点（没有动作）不加延迟，否则会把识别循环拖慢
+            if kind == "DoNothing":
+                continue
+            patch = out.setdefault(name, {})
+            if not isinstance(patch, dict):
+                continue
+            pre = _as_int(node.get("pre_delay"), 200)
+            post = _as_int(node.get("post_delay"), 200)
+            if "pre_delay" not in patch:
+                patch["pre_delay"] = _clamp(
+                    int(pre * random.uniform(*self.HUMAN_PRE) + random.uniform(*self.HUMAN_EXTRA)), 60, 6000
+                )
+            if "post_delay" not in patch:
+                new_post = int(post * random.uniform(*self.HUMAN_POST) + random.uniform(*self.HUMAN_EXTRA))
+                if random.random() < self.HUMAN_NAP_HIT:
+                    new_post += random.randint(*self.HUMAN_NAP)
+                patch["post_delay"] = _clamp(new_post, 120, 9000)
+            # 落点抖动：target_offset 是在识别框基础上做的偏移，框架会在扩出来的
+            # 小矩形里随机挑一点，等于人手每次都差几个像素
+            if kind == "Click" and "action" not in patch:
+                r = self.HUMAN_OFFSET
+                patch["action"] = {
+                    "param": {
+                        "target_offset": [
+                            random.randint(-r, r),
+                            random.randint(-r, r),
+                            random.randint(0, r * 2),
+                            random.randint(0, r * 2),
+                        ]
+                    }
+                }
+            touched += 1
+        self.log(f"拟人模式：{touched} 个动作节点的间隔/落点已随机化", "info")
+        return out
+
+    def run_task(self, entry: str, override: Dict[str, Any]) -> bool:
+        if self.running:
+            self.log("已有任务在运行", "warn")
+            return False
+        if not self.ensure_tasker():
+            return False
+        try:
+            self.running = True
+            self.stopping = False
+            self.manual_stop = False
+            self._clear_manual_stop()
+            self._agent_stop_flag(False)
+            self._restart_cancel.clear()
+            self._last_focus_node = None
+            self._last_focus_text = ""
+            self._last_focus_time = 0.0
+            self._recent_nodes = []
+            self._focus_seen.clear()
+            self._last_entry = entry
+            self._last_override = dict(override or {})
+            override = self._humanize(override)
+            self.set_state(STATE_RUNNING, "运行中")
+            self.log(f"启动任务 {entry}，覆盖 {len(override)} 个节点")
+            if self.HUMAN_MODE:
+                time.sleep(random.uniform(*self.HUMAN_WARMUP))
+                if self.stopping:
+                    self.running = False
+                    self.stopping = False
+                    self.set_state(STATE_READY, "就绪")
+                    self.log("已取消启动", "warn")
+                    return False
+            job = self.tasker.post_task(entry, override)
+            self._task_id = job.job_id
+        except Exception as exc:  # noqa: BLE001
+            self.running = False
+            self.set_state(STATE_READY, "就绪")
+            self.log(f"启动任务失败：{exc}", "error")
+            return False
+
+        threading.Thread(target=self._watch_nodes, args=(job.job_id,), daemon=True).start()
+        threading.Thread(target=self._wait_task, args=(job,), daemon=True).start()
+        return True
+
+    def _node_focus(self, name: str) -> str:
+        if not self.resource or not name:
+            return ""
+        try:
+            data = self.resource.get_node_data(name) or {}
+            return str(data.get("focus") or "")
+        except Exception:
+            return ""
+
+    # 同一条提示的节流窗口（秒）。托管/等结算这类循环节点 2~3 秒就命中一次，
+    # 不节流日志会一直重复刷屏。
+    FOCUS_THROTTLE = 20.0
+
+    def _emit_focus(self, text: str, level: str = "focus", follow: bool = True) -> bool:
+        """统一的节点提示出口。
+
+        - pipeline 里把 focus 写成 "-" 表示这个节点纯轮询、不进日志
+        - 同一条文案 FOCUS_THROTTLE 秒内只打一次
+        """
+        text = (text or "").strip()
+        if not text or text == "-":
+            return False
+        now = time.time()
+        if now - self._focus_seen.get(text, 0.0) < self.FOCUS_THROTTLE:
+            return False
+        self._focus_seen[text] = now
+        self._last_focus_text = text
+        self._last_focus_time = now
+        if follow:
+            try:
+                self._focus_cb(text)
+            except Exception:
+                pass
+        self.log(text, level)
+        return True
+
+    def _remember_node(self, name: str):
+        """记下最近走过的节点（最多留 8 个），中止时报给用户看。"""
+        if not name:
+            return
+        self._recent_nodes.append(name)
+        if len(self._recent_nodes) > 8:
+            del self._recent_nodes[:-8]
+
+    def _watch_nodes(self, task_id: int):
+        """实时跟随执行节点，把 pipeline 里的 focus 文案推给界面。"""
+        seen = 0
+        while self.running:
+            try:
+                detail = self.tasker.get_task_detail(task_id) if self.tasker else None
+                ids = list(getattr(detail, "node_id_list", []) or [])
+                while seen < len(ids):
+                    nd = self.tasker.get_node_detail(ids[seen])
+                    seen += 1
+                    if nd is None:
+                        continue
+                    name = getattr(nd, "name", "") or ""
+                    focus = self._node_focus(name)
+                    if focus:
+                        self._remember_node(name)
+                        self._emit_focus(focus)
+                    elif name.strip():
+                        # 空名字的节点（Maa 内部节点）以前也会 emit 成 "→"，
+                        # 于是中止时「最后卡在：」后面一片空白
+                        self._remember_node(name)
+                        self._emit_focus(f"→ {name}", level="node", follow=False)
+            except Exception:
+                pass
+            time.sleep(0.35)
+
+    def _wait_task(self, job):
+        ok = False
+        stopped = False
+        errored = False
+        last = ""
+        try:
+            job.wait()
+            ok = job.succeeded
+        except Exception as exc:  # noqa: BLE001
+            errored = True
+            self.log(f"任务异常：{exc}", "error")
+        finally:
+            # stopping 必须在复位前取值，否则永远判断不出是不是手动停的
+            stopped = self.stopping
+            last = self._last_focus_text or ""
+            self.running = False
+            self.stopping = False
+            self.set_state(STATE_READY, "就绪")
+        if ok:
+            self.restart_count = 0
+            self.restart_long_hits = 0
+            self.log("任务结束：全部流程走完", "ok")
+            self._beep()
+            return
+        if stopped:
+            self.log("任务已停止（手动）", "warn")
+            return
+        if errored:
+            self._schedule_restart("任务异常")
+            return
+        self.log("任务中止：流程未走通", "warn")
+        tail = (last or "").lstrip("▶◆◇⏳→ ")
+        trail = " → ".join(self._recent_nodes[-3:]) if self._recent_nodes else ""
+        if tail:
+            self.log(f"最后卡在：{tail}", "warn")
+        elif trail:
+            self.log(f"最后卡在：{trail}", "warn")
+        else:
+            self.log("最后卡在：（没记录到节点名，看上面几条日志）", "warn")
+        if trail and tail and trail.split(" → ")[-1] not in tail:
+            self.log(f"前几步：{trail}", "warn")
+        self._schedule_restart("流程中断")
+
+    def _beep(self):
+        """跑完一轮给个响，挂机时不用一直盯着屏幕。"""
+        if not self.sound_on_done:
+            return
+        try:
+            import winsound
+
+            winsound.PlaySound("SystemAsterisk", winsound.SND_ALIAS | winsound.SND_ASYNC)
+        except Exception:
+            pass
+
+    def _wait_cancel(self, seconds: float) -> bool:
+        end = time.time() + seconds
+        while time.time() < end:
+            if self._restart_cancel.is_set():
+                return True
+            time.sleep(0.2)
+        return False
+
+    def _schedule_restart(self, reason: str = ""):
+        """挂机兜底：任务自己断了就等一会儿重连重开，跑通一轮后计数清零。"""
+        if self.manual_stop:
+            self.log("手动停止过 → 不再自动重启", "warn")
+            return
+        if not self.auto_restart or not self._last_entry:
+            return
+        long_wait = self.restart_count >= self.restart_max
+        if long_wait:
+            # 连试 5 次都没走通 → 不永久放弃，降到每 restart_long 秒探一次，
+            # 夜里卡在某个不认识的界面也能自己活过来（02:29 那次就是停死到早上）。
+            self.restart_count = 0
+            self.restart_long_hits += 1
+            self.log(
+                f"智能重启：连试 {self.restart_max} 次未成功，改为每 "
+                f"{int(self.restart_long)} 秒再探一次（第 {self.restart_long_hits} 轮）",
+                "warn",
+            )
+        self.restart_count += 1
+        attempt = self.restart_count
+        delay = max(3, int(self.restart_long if long_wait else self.restart_delay))
+        if long_wait:
+            self.log(f"智能重启：{delay} 秒后再探一次（{reason or '流程未走通'}）", "warn")
+        else:
+            self.log(f"智能重启：{delay} 秒后第 {attempt}/{self.restart_max} 次重试", "warn")
+
+        def worker():
+            if self._wait_cancel(delay):
+                self.log("智能重启：已取消", "warn")
+                return
+            if self.running or self._restart_cancel.is_set():
+                return
+            if not self.device_ok:
+                self.log("智能重启：设备掉线，正在重连…", "warn")
+                try:
+                    if self.profile and self.connect(self.profile):
+                        self.log("智能重启：设备已重连", "ok")
+                except Exception as exc:  # noqa: BLE001
+                    self.log(f"智能重启：重连异常 {exc}", "error")
+                if self.running:
+                    return
+                if not self.device_ok:
+                    self.log("智能重启：设备仍不可用，稍后再试", "warn")
+                    self._schedule_restart("重连失败")
+                    return
+            self.log("智能重启：重新启动任务", "warn")
+            self.run_task(self._last_entry, self._last_override)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # 2026-12-01：agent 子进程里的 custom action 收到 stop 不会立刻退出
+    # （它只是一段普通 Python 函数），标志文件让它在下一个动作间隔就掀桌子。
+    AGENT_STOP_FLAG = os.path.join(ROOT, "agent", "_stop.flag")
+
+    def _agent_stop_flag(self, on: bool):
+        try:
+            if on:
+                with open(self.AGENT_STOP_FLAG, "w", encoding="utf-8") as fp:
+                    fp.write("stop")
+            elif os.path.exists(self.AGENT_STOP_FLAG):
+                os.remove(self.AGENT_STOP_FLAG)
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"停止标志写入失败：{exc}", "warn")
+
+    # 2026-12-15：把「用户手动停止」落一个戳文件，看门狗看到它就不自动拉起任务
+    # （12-15 20:37 用户手动停了想自己玩，看门狗 2 分钟后又把千里拉起来抢操作）。
+    MANUAL_STOP_FILE = os.path.join(ROOT, "tools", "tmp", "manual_stop.json")
+
+    def _mark_manual_stop(self):
+        try:
+            os.makedirs(os.path.dirname(self.MANUAL_STOP_FILE), exist_ok=True)
+            with open(self.MANUAL_STOP_FILE, "w", encoding="utf-8") as fp:
+                json.dump({"ts": time.time(), "entry": self._last_entry or ""}, fp)
+        except Exception:
+            pass
+
+    def _clear_manual_stop(self):
+        try:
+            if os.path.exists(self.MANUAL_STOP_FILE):
+                os.remove(self.MANUAL_STOP_FILE)
+        except Exception:
+            pass
+
+    def stop_task(self):
+        self._restart_cancel.set()
+        # 手动停止 = 用户意图，之后一律不许自动拉起；同时叫 agent 立刻收手
+        self.manual_stop = True
+        self._mark_manual_stop()
+        self._agent_stop_flag(True)
+        if not self.tasker:
+            return
+        if not self.running:
+            # 还在智能重启的倒计时里，点停止就只取消重试
+            if self.restart_count:
+                self.log("已取消智能重启", "warn")
+            self.set_state(STATE_READY, "就绪")
+            return
+        self.stopping = True
+        self.set_state(STATE_STOPPING, "正在停止…")
+        self.log("请求停止任务", "warn")
+        try:
+            self.tasker.post_stop()
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"停止失败：{exc}", "error")
+
+    # ---------------------------------------------------------------- 截图
+    def _start_frame_loop(self):
+        if self._frame_thread and self._frame_thread.is_alive():
+            return
+        self._frame_stop.clear()
+        self._frame_thread = threading.Thread(target=self._frame_loop, daemon=True)
+        self._frame_thread.start()
+
+    def _frame_loop(self):
+        while not self._frame_stop.is_set():
+            if self.controller and self.device_ok:
+                try:
+                    job = self.controller.post_screencap()
+                    job.wait()
+                    if job.succeeded:
+                        img = self.controller.cached_image
+                        if img is not None:
+                            h, w = img.shape[0], img.shape[1]
+                            if (w, h) != self.resolution:
+                                self.resolution = (w, h)
+                                self._device_cb(True, f"{self.controller.uuid or ''} · {w}x{h}")
+                            self._frame_cb(img)
+                except Exception:
+                    pass
+            self._frame_stop.wait(0.45)
+
+    def snapshot(self):
+        if not self.controller or not self.device_ok:
+            return None
+        try:
+            job = self.controller.post_screencap()
+            job.wait()
+            return self.controller.cached_image
+        except Exception:
+            return None
+
+    # -------------------------------------------------------------- 关闭
+    def shutdown(self):
+        self._frame_stop.set()
+        try:
+            if self.tasker and self.running:
+                self.stopping = True
+                self.tasker.post_stop()
+        except Exception:
+            pass
+        try:
+            if self.agent:
+                self.agent.disconnect()
+        except Exception:
+            pass
+        try:
+            if self.agent_proc and self.agent_proc.poll() is None:
+                self.agent_proc.terminate()
+        except Exception:
+            pass

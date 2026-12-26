@@ -1,0 +1,18 @@
+# 开发环境核心依赖（版本以完整发布包 python/ 与 tools/pylibs/ 为准）
+# 自建环境：Python 3.12
+maafw==5.10.4
+MaaAgentBinary==1.0.1
+rapidocr_onnxruntime==1.4.4
+onnxruntime==1.32.0
+numpy>=2.0
+opencv-python
+pillow==13.0.0
+pyyaml==6.0.4
+pyclipper==1.4.0
+shapely==2.2.0
+openpyxl==3.1.5
+protobuf==7.36.2
+flatbuffers==25.12.19
+colorama==0.4.6
+six==1.17.0
+packaging==26.4

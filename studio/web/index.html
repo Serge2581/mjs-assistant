@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>名将杀助手</title>
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
+<link rel="stylesheet" href="/static/app.css" />
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <div class="brand-mark">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <path d="M12 2.5 4.5 5.6v6.1c0 4.6 3.1 8.2 7.5 9.8 4.4-1.6 7.5-5.2 7.5-9.8V5.6L12 2.5Z"
+                  fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+            <path d="M8.6 12.2l2.3 2.3 4.5-4.6" fill="none" stroke="currentColor" stroke-width="1.6"
+                  stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title">名将杀助手</div>
+          <div class="brand-sub" id="brandSub">自动化控制台</div>
+        </div>
+      </div>
+
+      <nav class="quick">
+        <a class="quick-link" id="lnkWinrate" href="#" target="_blank" rel="noopener"
+           title="打开官方胜率专题页（两周一更新）">胜率表</a>
+        <button class="btn mini" id="btnWinrateLink" title="换一期官方链接">改链接</button>
+        <button class="btn mini" id="btnWinrateUpdate" title="读官网胜率接口 → 算名单 → 直接写进表格（旧表自动备份 .bak）">更新表</button>
+        <button class="btn mini" id="btnWinrateFile" title="用 Excel / WPS 打开本地名单表（归隐名单及胜率表.xlsx）">归隐名单及胜率表</button>
+        <button class="btn mini" id="btnPickOverlay" title="在游戏画面旁显示选将胜率面板">打开选将胜率</button>
+      </nav>
+    </div>
+
+    <div class="topbar-right">
+      <div class="pill" id="devicePill">
+        <span class="dot" id="deviceDot"></span>
+        <span id="deviceText">未连接</span>
+      </div>
+      <button class="btn ghost" id="btnConnect">连接设备</button>
+      <button class="btn primary" id="btnStart">开始任务</button>
+      <button class="btn danger hidden" id="btnStop">停止</button>
+      <button class="btn icon" id="btnQuit" title="退出">
+        <svg viewBox="0 0 24 24" width="16" height="16"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main class="body">
+    <!-- 左：任务 + 设备 -->
+    <aside class="col-left">
+      <div class="section-head"><span>任务</span><span class="count" id="taskCount">0</span></div>
+      <div class="task-list" id="taskList"></div>
+
+      <div class="section-head mt"><span>设备</span></div>
+      <div class="panel device-panel">
+        <div class="dev-row"><span>模拟器</span><b id="devName">MuMu</b></div>
+        <div class="dev-row"><span>连接地址</span><b class="mono" id="devSerial">-</b></div>
+        <div class="dev-row"><span>分辨率</span><b class="mono" id="devRes">-</b></div>
+        <div class="dev-path" id="devAdb">-</div>
+
+        <div class="dev-set hidden" id="devSet">
+          <div class="dev-field">
+            <label>adb 路径</label>
+            <input type="text" id="setAdb" spellcheck="false" placeholder="…/MuMu/nx_main/adb.exe" />
+          </div>
+          <div class="dev-field">
+            <label>连接地址</label>
+            <input type="text" id="setSerial" spellcheck="false" placeholder="127.0.0.1:16384" />
+          </div>
+          <div class="dev-field">
+            <label>MuMu 目录</label>
+            <input type="text" id="setMumu" spellcheck="false" placeholder="D:/Program Files/Netease/MuMu" />
+          </div>
+          <div class="dev-set-actions">
+            <button class="btn mini" id="btnDetect" title="在本机找一遍 MuMu，自动填好上面三项">自动检测</button>
+            <button class="btn mini primary" id="btnSaveDev">保存</button>
+          </div>
+          <div class="dev-hint">MuMu 没装在默认路径、或换了模拟器，在这里改；保存后点「重新连接」。</div>
+        </div>
+
+        <button class="btn ghost wide" id="btnReconnect">重新连接</button>
+        <button class="btn ghost wide" id="btnDevSet">设备设置</button>
+      </div>
+
+      <div class="panel meta-panel">
+        <div class="meta-row"><span>引擎</span><b id="metaEngine">MaaFramework</b></div>
+        <div class="meta-row"><span>界面版本</span><b id="metaVersion">-</b></div>
+        <div class="meta-keys"><kbd>Ctrl</kbd>+<kbd>Enter</kbd> 开始任务　<kbd>Esc</kbd> 停止</div>
+      </div>
+    </aside>
+
+    <!-- 中：设置 + 日志 -->
+    <section class="col-mid">
+      <div class="panel settings-panel">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">任务设置</div>
+            <div class="panel-sub" id="taskDesc">选择一个任务</div>
+          </div>
+          <div class="panel-tag" id="taskEntry"></div>
+        </div>
+        <div class="form" id="form"></div>
+      </div>
+    </section>
+
+    <!-- 右：实时画面 + 状态 -->
+    <aside class="col-right">
+      <div class="panel screen-panel">
+        <div class="panel-head tight">
+          <div class="panel-title">实时画面</div>
+          <div class="live-tag" id="liveTag"><span class="dot"></span>待机</div>
+        </div>
+        <div class="screen">
+          <img id="screen" alt="实时画面" />
+          <div class="screen-empty" id="screenEmpty">
+            <svg viewBox="0 0 24 24" width="34" height="34"><rect x="3" y="5" width="18" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 12h8M12 8v8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            <p>连接设备后显示游戏画面</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel status-panel">
+        <div class="status-label">当前步骤</div>
+        <div class="status-step" id="statusStep">等待启动</div>
+        <div class="status-grid">
+          <div><span>任务</span><b id="statusTask">-</b></div>
+          <div><span>已运行</span><b class="mono" id="statusTimer">00:00:00</b></div>
+        </div>
+      </div>
+
+      <div class="panel log-panel">
+        <div class="panel-head tight">
+          <div class="panel-title">运行日志</div>
+          <div class="log-tools">
+            <label class="check"><input type="checkbox" id="onlyKey" /><span>只看关键步骤</span></label>
+            <button class="btn mini" id="btnClear">清空</button>
+          </div>
+        </div>
+        <div class="log" id="log"></div>
+      </div>
+
+      <div class="panel auto-panel">
+        <div class="panel-head tight">
+          <div class="panel-title">智能挂机</div>
+          <span class="auto-count" id="restartCount">未触发</span>
+        </div>
+        <label class="check"><input type="checkbox" id="autoRestart" /><span>中断后自动重启</span></label>
+        <label class="check"><input type="checkbox" id="soundDone" /><span>跑完一轮提示音</span></label>
+        <div class="auto-row">
+          <span>最多</span>
+          <input class="auto-num" id="restartMax" type="number" min="1" max="99" step="1" value="5" />
+          <span>次，间隔</span>
+          <input class="auto-num" id="restartDelay" type="number" min="3" max="600" step="1" value="12" />
+          <span>秒</span>
+        </div>
+      </div>
+    </aside>
+  </main>
+</div>
+
+<div class="toast-wrap" id="toasts"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

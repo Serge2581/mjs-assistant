@@ -1,0 +1,20 @@
+{
+  "日常购买总入口": {
+    "recognition": "DirectHit",
+    "action": "DoNothing",
+    "next": "日常购买执行"
+  },
+  "日常购买执行": {
+    "recognition": "DirectHit",
+    "action": "Custom",
+    "custom_action": "handle_daily_purchase",
+    "custom_action_param": {
+      "wheel": "true",
+      "recruit": "true",
+      "danqing": "false",
+      "only": ""
+    },
+    "focus": "▶ 每日日常",
+    "post_delay": 500
+  }
+}

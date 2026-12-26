@@ -1,0 +1,15 @@
+{
+    "答题总入口": {
+        "recognition": {
+            "type": "DirectHit"
+        },
+        "action": {
+            "type": "Custom",
+            "param": {
+                "custom_action": "quiz_entry"
+            }
+        },
+        "focus": "▶ 智能答题",
+        "next": []
+    }
+}

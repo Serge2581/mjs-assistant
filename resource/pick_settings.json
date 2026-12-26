@@ -1,0 +1,17 @@
+{
+  "columns": [
+    "solo:楚汉争霸",
+    "binglin:城主:荆州",
+    "binglin:城主:徐州",
+    "binglin:城主:巨鹿",
+    "binglin:联军:荆州",
+    "binglin:联军:徐州",
+    "binglin:联军:巨鹿",
+    "solo:身份",
+    "solo:巅峰楚汉",
+    "solo:巅峰双龙"
+  ],
+  "sort": "solo:楚汉争霸",
+  "size": 1.77,
+  "opacity": 0.94
+}

@@ -1,0 +1,15 @@
+{
+    "归隐总入口": {
+        "recognition": {
+            "type": "DirectHit"
+        },
+        "action": {
+            "type": "Custom",
+            "param": {
+                "custom_action": "auto_guixiang"
+            }
+        },
+        "focus": "▶ 自动归隐",
+        "next": []
+    }
+}

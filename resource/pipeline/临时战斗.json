@@ -1,0 +1,566 @@
+{
+  "$__mpe_config_临时战斗": {
+    "$__mpe_code": {
+      "prefix": "",
+      "coordinateMode": "absolute-v1",
+      "lastSyncTime": 1783589050601,
+      "isModifiedExternally": false,
+      "filePath": "D:\\games\\Maa_mjs_ace\\assets\\resource\\pipeline\\临时战斗.json",
+      "savedViewport": {
+        "x": -575,
+        "y": -291,
+        "zoom": 0.57
+      },
+      "filename": "临时战斗",
+      "version": "v1.7.3"
+    }
+  },
+  "$__mpe_external_事件战斗_临时战斗": {
+    "$__mpe_code": {
+      "position": {
+        "x": 2090,
+        "y": 551
+      }
+    }
+  },
+  "$__mpe_external_关闭_临时战斗": {
+    "$__mpe_code": {
+      "position": {
+        "x": 2087,
+        "y": 720
+      }
+    }
+  },
+  "$__mpe_external_千里开局_临时战斗": {
+    "$__mpe_code": {
+      "position": {
+        "x": 3390,
+        "y": 1054
+      }
+    }
+  },
+  "$__mpe_external_属性变化_临时战斗": {
+    "$__mpe_code": {
+      "position": {
+        "x": 2081,
+        "y": 882
+      }
+    }
+  },
+  "$__mpe_external_开始对局_临时战斗": {
+    "$__mpe_code": {
+      "position": {
+        "x": 2082,
+        "y": 642
+      }
+    }
+  },
+  "$__mpe_external_继续战斗_临时战斗": {
+    "$__mpe_code": {
+      "position": {
+        "x": 2044,
+        "y": 1870
+      }
+    }
+  },
+  "$__mpe_external_选择赠礼_临时战斗": {
+    "$__mpe_code": {
+      "position": {
+        "x": 2081,
+        "y": 805
+      }
+    }
+  },
+  "临时战斗": {
+    "next": [
+      "登录页点击",
+      "千里前往最新",
+      "占星占卜",
+      "突发更新",
+      "结算确定",
+      "事件弹窗",
+      "下一步",
+      "结算本局战绩",
+      "结算页颜色兜底",
+      "不在房间内提示",
+      "结算点空白兜底",
+      "关闭聊天面板",
+      "赤玉分配",
+      "赤玉分配提示",
+      "山河争锋返回",
+      "小狗挡道",
+      "斗地主大厅",
+      "取消换手牌",
+      "卡卡转盘",
+      "卡卡转盘结果",
+      "战斗内接续",
+      "开始对局",
+      "[JumpBack]关闭",
+      "选择赠礼",
+      "属性变化",
+      "战斗结束确认",
+      "领取奖励截图",
+      "重复确认",
+      "事件战斗",
+      "点击空白下一步"
+    ],
+    "on_error": [
+      "关闭任务面板",
+      "战斗内接续",
+      "继续战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 1730,
+        "y": 1024
+      }
+    }
+  },
+  "战斗结束确认": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          498,
+          500,
+          268,
+          78
+        ],
+        "expected": [
+          "确认"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "next": [
+      "战斗结束确认",
+      "属性变化"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 2067,
+        "y": 1269
+      }
+    },
+    "focus": "◇ 战斗结束确认"
+  },
+  "点击空白": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          530,
+          490,
+          217,
+          81
+        ],
+        "expected": [
+          "点击空白"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          780,
+          569,
+          301,
+          86
+        ]
+      }
+    },
+    "post_delay": 1110,
+    "rate_limit": 3000,
+    "next": [
+      "点击空白",
+      "千里开局"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 2919,
+        "y": 979
+      }
+    }
+  },
+  "重复确认": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          545,
+          585,
+          190,
+          70
+        ],
+        "expected": [
+          "确认"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 1000,
+    "timeout": 6000,
+    "rate_limit": 3000,
+    "next": [
+      "临时战斗"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 2061,
+        "y": 1505
+      }
+    },
+    "focus": "◇ 重复确认"
+  },
+  "领取奖励": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          544,
+          596,
+          192,
+          62
+        ],
+        "expected": [
+          "领取奖励"
+        ]
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "claim_reward"
+      }
+    },
+    "post_delay": 1000,
+    "next": [
+      "领取奖励",
+      "点击空白"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 2454,
+        "y": 968
+      }
+    },
+    "focus": "◇ 领取奖励"
+  },
+  "领取奖励截图": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          544,
+          596,
+          192,
+          62
+        ],
+        "expected": [
+          "领取奖励"
+        ]
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "save_reward_screenshot"
+      }
+    },
+    "next": [
+      "领取奖励"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": 2074,
+        "y": 982
+      }
+    }
+  },
+  "斗地主大厅": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          18,
+          36,
+          300,
+          56
+        ],
+        "expected": [
+          "斗地主"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          1198,
+          74,
+          34,
+          30
+        ]
+      }
+    },
+    "post_delay": 1600,
+    "next": [
+      "临时战斗",
+      "战斗内接续"
+    ],
+    "focus": "▶ 退出斗地主"
+  },
+  "赤玉分配": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "expected": [
+          "赤玉分配"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          488,
+          532,
+          93,
+          40
+        ]
+      }
+    },
+    "post_delay": 1200,
+    "next": [
+      "赤玉分配提示",
+      "临时战斗"
+    ],
+    "focus": "◆ 赤玉分配：点确定"
+  },
+  "赤玉分配提示": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "expected": [
+          "被放至城外",
+          "溢出部分"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          490,
+          440,
+          92,
+          40
+        ]
+      }
+    },
+    "post_delay": 1200,
+    "next": [
+      "临时战斗",
+      "战斗内接续"
+    ],
+    "focus": "◆ 赤玉溢出提示：点确定"
+  },
+  "山河争锋返回": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "expected": [
+          "本公会城池总数"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          1204,
+          44,
+          82,
+          72
+        ]
+      }
+    },
+    "post_delay": 1500,
+    "next": [
+      "临时战斗"
+    ],
+    "focus": "◆ 山河争锋：返回战役页"
+  },
+  "不在房间内提示": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          380,
+          290,
+          520,
+          200
+        ],
+        "expected": [
+          "不在房间内",
+          "不在房间"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [
+          580,
+          435,
+          120,
+          45
+        ]
+      }
+    },
+    "post_delay": 1500,
+    "next": [
+      "千里总入口",
+      "临时战斗",
+      "战斗内接续"
+    ],
+    "focus": "◆ 不在房间内：确定"
+  },
+  "结算确定": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          430,
+          570,
+          430,
+          150
+        ],
+        "expected": [
+          "确定"
+        ]
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "settle_confirm"
+      }
+    },
+    "post_delay": 300,
+    "rate_limit": 1000,
+    "next": [
+      "临时战斗",
+      "下一步",
+      "选择赠礼",
+      "继续战斗"
+    ],
+    "focus": "◇ 结算：点确定"
+  },
+  "结算本局战绩": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          560,
+          55,
+          660,
+          200
+        ],
+        "expected": [
+          "本局战绩",
+          "本局奖励"
+        ]
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "settle_confirm"
+      }
+    },
+    "post_delay": 300,
+    "rate_limit": 2000,
+    "next": [
+      "临时战斗",
+      "结算确定",
+      "结算点空白兜底",
+      "结算本局战绩"
+    ],
+    "focus": "◆ 结算：本局战绩→点确定"
+  },
+  "结算点空白兜底": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          420,
+          545,
+          440,
+          175
+        ],
+        "expected": [
+          "点击空白",
+          "下一步",
+          "确定"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 1200,
+    "next": [
+      "结算确定",
+      "结算本局战绩",
+      "临时战斗",
+      "下一步",
+      "继续战斗"
+    ],
+    "focus": "◆ 结算：点空白兜底"
+  },
+  "关闭聊天面板": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "chat_panel_open"
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "close_chat_panel"
+      }
+    },
+    "post_delay": 600,
+    "next": [
+      "临时战斗",
+      "战斗内接续"
+    ],
+    "focus": "◆ 收起聊天面板"
+  },
+  "结算页颜色兜底": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "probe_settle"
+      }
+    },
+    "action": {
+      "type": "DoNothing"
+    },
+    "post_delay": 300,
+    "rate_limit": 1500,
+    "next": [
+      "结算确定",
+      "结算点空白兜底",
+      "临时战斗"
+    ],
+    "focus": "◆ 结算：颜色兜底→确定"
+  }
+}

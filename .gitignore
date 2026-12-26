@@ -1,0 +1,28 @@
+# 运行环境与第三方库（体积很大，仓库不放，完整版见 Releases）
+python/
+tools/pylibs/
+resource/model/
+
+# 本机状态与个人配置
+studio/profile.json
+studio/logs/
+agent/logs/
+agent/debug/
+tools/tmp/
+resource/overlay_pos.json
+*.stop
+only_step.txt
+
+# 备份、临时文件与缓存
+*.bak
+*.bak*
+*.log
+*.tmp
+**/__pycache__/
+*.pyc
+*.pyo
+Thumbs.db
+.DS_Store
+.workbuddy/
+.idea/
+.vscode/

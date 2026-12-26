@@ -1,0 +1,1989 @@
+{
+  "interface_version": 2,
+  "name": "名将杀助手",
+  "title": "名将杀助手 v3.0.18",
+  "label": "名将杀助手",
+  "description": "名将杀自动化助手：千里走单骑全流程，自动选将、赠礼、买行囊、战斗托管与领奖。",
+  "contact": "",
+  "license": "MIT",
+  "welcome": "",
+  "github": "https://github.com/2451123316/Maa_mjs_ace",
+  "version": "v3.0.18",
+  "controller": [
+    {
+      "name": "安卓端",
+      "type": "Adb",
+      "display_short_side": 720
+    },
+    {
+      "name": "桌面端",
+      "type": "Win32",
+      "win32": {
+        "class_regex": ".*",
+        "window_regex": "Visual Studio",
+        "screencap": "PrintWindow",
+        "mouse": "PostMessageWithCursorPos",
+        "keyboard": "PostMessageWithCursorPos"
+      }
+    }
+  ],
+  "resource": [
+    {
+      "name": "官服",
+      "path": [
+        "./resource"
+      ]
+    }
+  ],
+  "option": {
+    "选将": {
+      "type": "input",
+      "label": "选将",
+      "description": "优先选它，需在名册第一页；留空不自动选",
+      "inputs": [
+        {
+          "name": "选将",
+          "label": "默认武将",
+          "default": "祖逖",
+          "pipeline_type": "string",
+          "description": "优先选它，需在名册第一页；留空不自动选将"
+        },
+        {
+          "name": "宠物",
+          "label": "默认宠物",
+          "default": "混沌",
+          "pipeline_type": "string",
+          "description": ""
+        }
+      ],
+      "pipeline_override": {
+        "自定义选将": {
+          "recognition": {
+            "type": "Custom",
+            "param": {
+              "custom_recognition": "pick_hero",
+              "custom_recognition_param": {
+                "name": "{选将}"
+              }
+            }
+          }
+        },
+        "切换宠物": {
+          "action": {
+            "param": {
+              "custom_action_param": {
+                "pet": "{宠物}"
+              }
+            }
+          }
+        }
+      }
+    },
+    "赠礼配置": {
+      "type": "input",
+      "label": "赠礼配置",
+      "description": "信物最高优先，驰援次之；自定义 > 驰援 > 资助 > 信物 > 武将牌 > 黑名单",
+      "inputs": [
+        {
+          "name": "cat1_list",
+          "label": "信物武将（最高优先）",
+          "default": "司马懿,甘宁,刘表,张角,甄姬,马超,吕布,关羽,黄忠,孙策,龙且,章邯",
+          "pipeline_type": "string"
+        },
+        {
+          "name": "cat2_list",
+          "label": "驰援武将（次优先）",
+          "default": "刘禅,孙权,萧何,马超,曹丕,周勃,张宝",
+          "pipeline_type": "string"
+        }
+      ],
+      "pipeline_override": {
+        "动态选择赠礼": {
+          "action": {
+            "type": "Custom",
+            "custom_action": "handle_gift_selection",
+            "custom_action_param": {
+              "cat1_list": "{cat1_list}",
+              "cat2_list": "{cat2_list}"
+            }
+          }
+        },
+        "购买信物": {
+          "action": {
+            "type": "Custom",
+            "custom_action": "handle_shop_priority",
+            "custom_action_param": {
+              "cat1_list": "{cat1_list}",
+              "cat2_list": "{cat2_list}"
+            }
+          }
+        }
+      }
+    },
+    "战斗中做日常": {
+      "type": "switch",
+      "label": "战斗中做日常",
+      "description": "托管时顺手领日常奖励，不打断战斗",
+      "default_case": "Yes",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "开启",
+          "pipeline_override": {
+            "战斗日常": {
+              "enabled": true
+            },
+            "托管": {
+              "next": [
+                "战斗日常"
+              ]
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "关闭",
+          "pipeline_override": {
+            "战斗日常": {
+              "enabled": false
+            },
+            "托管": {
+              "next": [
+                "验证托管"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "战斗日常间隔": {
+      "type": "input",
+      "label": "战斗日常间隔",
+      "description": "战斗中做日常每几场做一次（一场战斗≈推进一层）；设 0 = 每场都做",
+      "inputs": [
+        {
+          "name": "日常层数",
+          "label": "间隔(场)",
+          "default": "5",
+          "pipeline_type": "string",
+          "description": "战斗日常每几场做一次，设 0 每场都做"
+        }
+      ],
+      "pipeline_override": {
+        "战斗日常": {
+          "action": {
+            "param": {
+              "custom_action_param": {
+                "max_refresh": 6,
+                "floor_gap": "{日常层数}"
+              }
+            }
+          }
+        }
+      }
+    },
+    "购买行囊": {
+      "type": "switch",
+      "label": "购买行囊",
+      "description": "太平百钱 ≥60 才买",
+      "default_case": "Yes",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "购买",
+          "pipeline_override": {
+            "购买行囊": {
+              "enabled": true
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "不买",
+          "pipeline_override": {
+            "购买行囊": {
+              "enabled": false
+            }
+          }
+        }
+      ]
+    },
+    "龚行天罚次数": {
+      "type": "input",
+      "label": "龚行天罚次数",
+      "description": "亲率武将手动放中间，按虎符数量填",
+      "inputs": [
+        {
+          "name": "亲率次数",
+          "label": "亲率次数",
+          "default": "2",
+          "pipeline_type": "string"
+        },
+        {
+          "name": "运行次数",
+          "label": "运行次数",
+          "default": "2",
+          "pipeline_type": "int"
+        }
+      ],
+      "pipeline_override": {}
+    },
+    "是否使用虎符增加统率值": {
+      "type": "switch",
+      "label": "虎符加统率",
+      "description": "亲率时用虎符加统率",
+      "default_case": "No",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "是",
+          "pipeline_override": {
+            "亲率武将": {
+              "enabled": true
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "否",
+          "pipeline_override": {
+            "亲率武将": {
+              "enabled": false
+            }
+          }
+        }
+      ]
+    },
+    "自动抢红包": {
+      "type": "switch",
+      "label": "自动抢红包",
+      "description": "聊天冒红包角标自动抢，到上限自动停",
+      "default_case": "No",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "开启",
+          "pipeline_override": {
+            "抢红包检测": {
+              "enabled": true
+            },
+            "战斗内接续": {
+              "next": [
+                "结算点空白兜底",
+                "抢红包检测",
+                "点击空白下一步",
+                "卡卡转盘",
+                "已托管",
+                "托管",
+                "打开作战面板",
+                "取消换手牌",
+                "继续战斗",
+                "继续挑战入口",
+                "战斗内接续"
+              ]
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "关闭",
+          "pipeline_override": {
+            "抢红包检测": {
+              "enabled": false
+            }
+          }
+        }
+      ]
+    },
+    "赠礼黑名单": {
+      "label": "赠礼黑名单",
+      "description": "填武将名，逗号分隔",
+      "type": "input",
+      "inputs": [
+        {
+          "name": "block_xinwu",
+          "label": "信物黑名单",
+          "default": "",
+          "description": "整理背包开启时照拿、之后挪仓库；关闭时不拿"
+        },
+        {
+          "name": "block_chiyuan",
+          "label": "驰援黑名单",
+          "default": "典韦",
+          "description": "不选这些武将的驰援，逗号分隔"
+        },
+        {
+          "name": "block_zizhu",
+          "label": "资助黑名单",
+          "default": "孙权,孙策",
+          "description": "不选这些武将的资助，逗号分隔"
+        }
+      ],
+      "pipeline_override": {
+        "动态选择赠礼": {
+          "action": {
+            "custom_action_param": {
+              "block_xinwu": "{block_xinwu}",
+              "block_chiyuan": "{block_chiyuan}",
+              "block_zizhu": "{block_zizhu}"
+            }
+          }
+        }
+      }
+    },
+    "麒麟扫荡（未实装）": {
+      "type": "switch",
+      "label": "麒麟扫荡（未实装）",
+      "description": "（未实装）每 10 层看一次资源，够了换麒麟出战",
+      "default_case": "No",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "开启",
+          "pipeline_override": {
+            "切换宠物": {
+              "action": {
+                "param": {
+                  "custom_action_param": {
+                    "pet": "{宠物}",
+                    "qilin": "true",
+                    "qilin_gap": "{麒麟层数}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "关闭",
+          "pipeline_override": {
+            "切换宠物": {
+              "action": {
+                "param": {
+                  "custom_action_param": {
+                    "pet": "{宠物}",
+                    "qilin": "false",
+                    "qilin_gap": "{麒麟层数}"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "检查间隔": {
+      "type": "input",
+      "label": "麒麟扫荡周期",
+      "description": "麒麟扫荡每几层检查一次，太频繁会反复开关背包",
+      "inputs": [
+        {
+          "name": "麒麟层数",
+          "label": "间隔(层)",
+          "default": "10",
+          "pipeline_type": "string",
+          "description": "麒麟扫荡每几层检查一次，太频繁会反复开关背包"
+        }
+      ],
+      "pipeline_override": {
+        "切换宠物": {
+          "action": {
+            "param": {
+              "custom_action_param": {
+                "pet": "{宠物}",
+                "qilin_gap": "{麒麟层数}"
+              }
+            }
+          }
+        }
+      }
+    },
+    "自动整理背包": {
+      "type": "switch",
+      "label": "自动整理背包",
+      "description": "拿到名单内信物才开背包，固定留 3 个空位",
+      "default_case": "Yes",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "开启",
+          "pipeline_override": {
+            "信物收纳": {
+              "enabled": true
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "关闭（只拿名单内信物）",
+          "pipeline_override": {
+            "信物收纳": {
+              "enabled": false
+            },
+            "动态选择赠礼": {
+              "action": {
+                "custom_action_param": {
+                  "cat1_list": "{cat1_list}",
+                  "cat2_list": "{cat2_list}",
+                  "block_xinwu": "{block_xinwu}",
+                  "block_chiyuan": "{block_chiyuan}",
+                  "block_zizhu": "{block_zizhu}",
+                  "tidy": "false"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "cat1_list": "{cat1_list}",
+                    "cat2_list": "{cat2_list}",
+                    "block_xinwu": "{block_xinwu}",
+                    "block_chiyuan": "{block_chiyuan}",
+                    "block_zizhu": "{block_zizhu}",
+                    "tidy": "false"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "整理背包间隔": {
+      "type": "input",
+      "label": "整理背包间隔",
+      "description": "设 0（默认）= 不做周期整理，只在拿到/买到信物时才开背包；设 N = 每 N 层整理一次",
+      "inputs": [
+        {
+          "name": "整理层数",
+          "label": "间隔(层)",
+          "default": "0",
+          "pipeline_type": "string",
+          "description": "0 = 不周期整理；N = 每 N 层整理一次"
+        }
+      ],
+      "pipeline_override": {
+        "信物收纳": {
+          "recognition": {
+            "param": {
+              "custom_recognition_param": {
+                "tidy_gap": "{整理层数}"
+              }
+            }
+          },
+          "action": {
+            "param": {
+              "custom_action_param": {
+                "cat1_list": "{cat1_list}",
+                "tidy_gap": "{整理层数}"
+              }
+            }
+          }
+        }
+      }
+    },
+    "黄金转盘": {
+      "type": "switch",
+      "label": "黄金转盘",
+      "description": "每天只转首次 2 折，涨价自动停",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "开启",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "wheel": "true"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "wheel": "true"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "关闭",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "wheel": "false"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "wheel": "false"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "Yes"
+    },
+    "每日招募": {
+      "type": "switch",
+      "label": "每日招募 · 含名将册",
+      "description": "黄金页 2 折 20 黄金，内含名将册×1（和「黄金买名将册」是同一件事，别分开勾）",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "开启",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "recruit": "true"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "recruit": "true"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "关闭",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "recruit": "false"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "recruit": "false"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "Yes"
+    },
+    "公会灵犀宝盒": {
+      "type": "switch",
+      "label": "灵犀宝盒",
+      "description": "公会商店的「10灵犀宝盒」，买满今日剩余（最多 21 次）",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "买",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "guild_box": "true"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "guild_box": "true"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "不买",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "guild_box": "false"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "guild_box": "false"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "Yes"
+    },
+    "主城商店灵犀宝盒": {
+      "type": "switch",
+      "label": "灵犀宝盒",
+      "description": "主城「商店」铜钱页的「10灵犀宝盒」（最多 11 次）",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "买",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "shop_box": "true"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "shop_box": "true"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "不买",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "shop_box": "false"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "shop_box": "false"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "Yes"
+    },
+    "战役商店灵犀宝盒": {
+      "type": "switch",
+      "label": "灵犀宝盒",
+      "description": "战役商店第 3 屏的「10灵犀宝盒」（最多 11 次）",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "买",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "camp_box": "true"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "camp_box": "true"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "不买",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "camp_box": "false"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "camp_box": "false"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "Yes"
+    },
+    "青梅商店灵犀宝盒": {
+      "type": "switch",
+      "label": "灵犀宝盒",
+      "description": "青梅商店的「10灵犀宝盒」（最多 11 次）",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "买",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "cook_box": "true"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "cook_box": "true"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "不买",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "cook_box": "false"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "cook_box": "false"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "Yes"
+    },
+    "丹青月令": {
+      "type": "switch",
+      "label": "丹青月令",
+      "description": "买了月令才勾",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "开启",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "danqing": "true"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "danqing": "true"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "关闭",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "danqing": "false"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "danqing": "false"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "No"
+    },
+    "购买天命令": {
+      "type": "switch",
+      "label": "公会·天命令",
+      "description": "公会商店第二行，今日剩 5",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "购买",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "tianming": "true"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "tianming": "true"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "不买",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "tianming": "false"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "tianming": "false"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "Yes"
+    },
+    "购买天罚令": {
+      "type": "switch",
+      "label": "公会·天罚令",
+      "description": "公会商店第二行，今日剩 5",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "购买",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "tianfa": "true"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "tianfa": "true"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "不买",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "tianfa": "false"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "tianfa": "false"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "Yes"
+    },
+    "天罚难度": {
+      "type": "select",
+      "label": "难度",
+      "description": "极限不给亲率；挑战/普通可以勾「亲率武将」用自己的武将上阵",
+      "cases": [
+        {
+          "name": "极限",
+          "label": "极限（不能亲率）",
+          "pipeline_override": {
+            "天罚_面板选极限": {
+              "recognition": {
+                "param": {
+                  "expected": [
+                    "极限"
+                  ]
+                }
+              }
+            },
+            "天罚_勾亲率": {
+              "recognition": {
+                "param": {
+                  "custom_recognition_param": {
+                    "difficulty": "极限"
+                  }
+                }
+              },
+              "action": {
+                "param": {
+                  "custom_action_param": {
+                    "difficulty": "极限"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "挑战",
+          "label": "挑战",
+          "pipeline_override": {
+            "天罚_面板选极限": {
+              "recognition": {
+                "param": {
+                  "expected": [
+                    "挑战"
+                  ]
+                }
+              }
+            },
+            "天罚_勾亲率": {
+              "recognition": {
+                "param": {
+                  "custom_recognition_param": {
+                    "difficulty": "挑战"
+                  }
+                }
+              },
+              "action": {
+                "param": {
+                  "custom_action_param": {
+                    "difficulty": "挑战"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "普通",
+          "label": "普通",
+          "pipeline_override": {
+            "天罚_面板选极限": {
+              "recognition": {
+                "param": {
+                  "expected": [
+                    "普通"
+                  ]
+                }
+              }
+            },
+            "天罚_勾亲率": {
+              "recognition": {
+                "param": {
+                  "custom_recognition_param": {
+                    "difficulty": "普通"
+                  }
+                }
+              },
+              "action": {
+                "param": {
+                  "custom_action_param": {
+                    "difficulty": "普通"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "极限"
+    },
+    "天罚亲率武将": {
+      "type": "switch",
+      "label": "亲率武将",
+      "description": "挑战/普通难度勾上，用自己编好的武将上阵（极限没这个选项，选极限会自动跳过）",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "亲率",
+          "pipeline_override": {
+            "天罚_勾亲率": {
+              "recognition": {
+                "param": {
+                  "custom_recognition_param": {
+                    "qinlv": "true"
+                  }
+                }
+              },
+              "action": {
+                "param": {
+                  "custom_action_param": {
+                    "qinlv": "true"
+                  }
+                }
+              }
+            },
+            "天罚_亲率武将": {
+              "recognition": {
+                "param": {
+                  "custom_recognition_param": {
+                    "qinlv": "true",
+                    "hero": "{天罚亲率武将名}"
+                  }
+                }
+              },
+              "action": {
+                "param": {
+                  "custom_action_param": {
+                    "hero": "{天罚亲率武将名}"
+                  }
+                }
+              }
+            },
+            "天罚_亲率选将": {
+              "recognition": {
+                "param": {
+                  "custom_recognition_param": {
+                    "qinlv": "true",
+                    "hero": "{天罚亲率武将名}"
+                  }
+                }
+              },
+              "action": {
+                "param": {
+                  "custom_action_param": {
+                    "hero": "{天罚亲率武将名}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "不亲率",
+          "pipeline_override": {
+            "天罚_勾亲率": {
+              "recognition": {
+                "param": {
+                  "custom_recognition_param": {
+                    "qinlv": "false"
+                  }
+                }
+              },
+              "action": {
+                "param": {
+                  "custom_action_param": {
+                    "qinlv": "false"
+                  }
+                }
+              }
+            },
+            "天罚_亲率武将": {
+              "recognition": {
+                "param": {
+                  "custom_recognition_param": {
+                    "qinlv": "false",
+                    "hero": ""
+                  }
+                }
+              },
+              "action": {
+                "param": {
+                  "custom_action_param": {
+                    "hero": ""
+                  }
+                }
+              }
+            },
+            "天罚_亲率选将": {
+              "recognition": {
+                "param": {
+                  "custom_recognition_param": {
+                    "qinlv": "false",
+                    "hero": ""
+                  }
+                }
+              },
+              "action": {
+                "param": {
+                  "custom_action_param": {
+                    "hero": ""
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "No"
+    },
+    "天罚虎符换统率": {
+      "type": "switch",
+      "label": "虎符换统率",
+      "description": "亲率每选一次要扣 1 点统率，统率靠虎符 1:1 换（上限 5）。勾上则统率不足时自动用 1 个虎符换 1 点；关掉则统率为 0 时亲率不生效，游戏随机给将",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "自动换",
+          "pipeline_override": {
+            "天罚_亲率武将": {
+              "action": {
+                "param": {
+                  "custom_action_param": {
+                    "hufu": "true"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "不花虎符",
+          "pipeline_override": {
+            "天罚_亲率武将": {
+              "action": {
+                "param": {
+                  "custom_action_param": {
+                    "hufu": "false"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "Yes"
+    },
+    "天罚配置": {
+      "type": "input",
+      "label": "天罚配置",
+      "description": "伙伴与次数；难度在上面的下拉框选（极限/挑战/普通）",
+      "inputs": [
+        {
+          "name": "天罚一号位伙伴",
+          "label": "一号位伙伴",
+          "default": "混沌",
+          "pipeline_type": "string"
+        },
+        {
+          "name": "天罚亲率武将名",
+          "label": "亲率武将（名字）",
+          "default": "偃师",
+          "pipeline_type": "string",
+          "description": "挑战/普通难度才生效；勾了亲率后房间页底部点「亲率武将」→ 1 号位设成这个人"
+        },
+        {
+          "name": "天罚二号位伙伴",
+          "label": "二号位伙伴",
+          "default": "年年",
+          "pipeline_type": "string"
+        },
+        {
+          "name": "天罚三号位伙伴",
+          "label": "三号位伙伴",
+          "default": "傀儡子",
+          "pipeline_type": "string"
+        },
+        {
+          "name": "天罚次数",
+          "label": "开局次数（0 = 一直刷）",
+          "default": "0",
+          "pipeline_type": "int"
+        }
+      ],
+      "pipeline_override": {
+        "天罚_房间设置": {
+          "recognition": {
+            "param": {
+              "custom_recognition_param": {
+                "pet1": "{天罚一号位伙伴}",
+                "pet2": "{天罚二号位伙伴}",
+                "pet3": "{天罚三号位伙伴}"
+              }
+            }
+          },
+          "action": {
+            "param": {
+              "custom_action_param": {
+                "pet1": "{天罚一号位伙伴}",
+                "pet2": "{天罚二号位伙伴}",
+                "pet3": "{天罚三号位伙伴}"
+              }
+            }
+          }
+        }
+      }
+    },
+    "青梅商店天命令": {
+      "type": "switch",
+      "label": "青梅·天命令",
+      "description": "50 青梅币，今日剩 10",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "开启",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "cook_tianming": "true"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "cook_tianming": "true"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "关闭",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "cook_tianming": "false"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "cook_tianming": "false"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "Yes"
+    },
+    "青梅商店天罚令": {
+      "type": "switch",
+      "label": "青梅·天罚令",
+      "description": "50 青梅币，今日剩 10",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "开启",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "cook_tianfa": "true"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "cook_tianfa": "true"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "关闭",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "cook_tianfa": "false"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "cook_tianfa": "false"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "Yes"
+    },
+    "巅峰楚汉": {
+      "type": "switch",
+      "label": "巅峰楚汉",
+      "description": "胜率最高 33 个归隐（反着来）",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "执行",
+          "pipeline_override": {
+            "归隐总入口": {
+              "action": {
+                "custom_action_param": {
+                  "gx_dfc": "true"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "gx_dfc": "true"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "跳过",
+          "pipeline_override": {
+            "归隐总入口": {
+              "action": {
+                "custom_action_param": {
+                  "gx_dfc": "false"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "gx_dfc": "false"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "Yes"
+    },
+    "巅峰双龙": {
+      "type": "switch",
+      "label": "巅峰双龙",
+      "description": "胜率最低 33 个归隐",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "执行",
+          "pipeline_override": {
+            "归隐总入口": {
+              "action": {
+                "custom_action_param": {
+                  "gx_dfs": "true"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "gx_dfs": "true"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "跳过",
+          "pipeline_override": {
+            "归隐总入口": {
+              "action": {
+                "custom_action_param": {
+                  "gx_dfs": "false"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "gx_dfs": "false"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "Yes"
+    },
+    "楚汉争霸": {
+      "type": "switch",
+      "label": "楚汉争霸",
+      "description": "胜率最低 33 个归隐",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "执行",
+          "pipeline_override": {
+            "归隐总入口": {
+              "action": {
+                "custom_action_param": {
+                  "gx_chb": "true"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "gx_chb": "true"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "跳过",
+          "pipeline_override": {
+            "归隐总入口": {
+              "action": {
+                "custom_action_param": {
+                  "gx_chb": "false"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "gx_chb": "false"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "Yes"
+    },
+    "身份模式": {
+      "type": "switch",
+      "label": "身份模式",
+      "description": "8 人身份胜率最低 33 个",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "执行",
+          "pipeline_override": {
+            "归隐总入口": {
+              "action": {
+                "custom_action_param": {
+                  "gx_sfm": "true"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "gx_sfm": "true"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "跳过",
+          "pipeline_override": {
+            "归隐总入口": {
+              "action": {
+                "custom_action_param": {
+                  "gx_sfm": "false"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "gx_sfm": "false"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "Yes"
+    },
+    "兵临城下": {
+      "type": "switch",
+      "label": "兵临城下",
+      "description": "荆州/徐州/巨鹿 综合最差 33 个",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "执行",
+          "pipeline_override": {
+            "归隐总入口": {
+              "action": {
+                "custom_action_param": {
+                  "gx_blc": "true"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "gx_blc": "true"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "跳过",
+          "pipeline_override": {
+            "归隐总入口": {
+              "action": {
+                "custom_action_param": {
+                  "gx_blc": "false"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "gx_blc": "false"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "Yes"
+    },
+    "龚行天罚": {
+      "type": "switch",
+      "label": "龚行天罚",
+      "description": "非六合武将（初~肆）",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "执行",
+          "pipeline_override": {
+            "归隐总入口": {
+              "action": {
+                "custom_action_param": {
+                  "gx_tf": "true"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "gx_tf": "true"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "跳过",
+          "pipeline_override": {
+            "归隐总入口": {
+              "action": {
+                "custom_action_param": {
+                  "gx_tf": "false"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "gx_tf": "false"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "Yes"
+    },
+    "山河争锋": {
+      "type": "switch",
+      "label": "山河争锋",
+      "description": "非六合武将（初~肆）",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "执行",
+          "pipeline_override": {
+            "归隐总入口": {
+              "action": {
+                "custom_action_param": {
+                  "gx_sh": "true"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "gx_sh": "true"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "跳过",
+          "pipeline_override": {
+            "归隐总入口": {
+              "action": {
+                "custom_action_param": {
+                  "gx_sh": "false"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "gx_sh": "false"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "Yes"
+    },
+    "虎牢关": {
+      "type": "switch",
+      "label": "虎牢关",
+      "description": "非六合武将（初~肆）",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "执行",
+          "pipeline_override": {
+            "归隐总入口": {
+              "action": {
+                "custom_action_param": {
+                  "gx_hl": "true"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "gx_hl": "true"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "跳过",
+          "pipeline_override": {
+            "归隐总入口": {
+              "action": {
+                "custom_action_param": {
+                  "gx_hl": "false"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "gx_hl": "false"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "Yes"
+    },
+    "自动识别非六合": {
+      "type": "switch",
+      "label": "自动识别非六合",
+      "description": "开始任务前先进「武将→筛选→六合品阶」逐档扫一遍，把品阶写回表格（初~肆=非六合，伍备选，陆=六合）",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "先识别",
+          "pipeline_override": {
+            "归隐总入口": {
+              "action": {
+                "custom_action_param": {
+                  "gx_grade": "true"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "gx_grade": "true"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "跳过",
+          "pipeline_override": {
+            "归隐总入口": {
+              "action": {
+                "custom_action_param": {
+                  "gx_grade": "false"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "gx_grade": "false"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "No"
+    },
+    "每日问对": {
+      "type": "switch",
+      "label": "每日问对",
+      "description": "开券答题，每轮 3 题，答完接着开；答错会自己学答案",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "执行",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "quiz": "true"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "quiz": "true"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "跳过",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "quiz": "false"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "quiz": "false"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "Yes"
+    },
+    "秦诏罚令": {
+      "type": "switch",
+      "label": "秦诏罚令",
+      "description": "每周四轮换活动：选困难难度，接累计击败/造成伤害/战法牌/武将技能 + 参与3局千里单骑；不接武将招募",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "执行",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "qinzhao": "true"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "qinzhao": "true"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "跳过",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "qinzhao": "false"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "qinzhao": "false"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "Yes"
+    },
+    "高级军需": {
+      "type": "switch",
+      "label": "高级军需",
+      "description": "买了 30 元高级军需月令才勾；每天另领 1 份（认不到「已激活」绝不点）",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "领取",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "premium": "true"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "premium": "true"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "跳过",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "premium": "false"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "premium": "false"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "No"
+    },
+    "每日送鲜花": {
+      "type": "switch",
+      "label": "每日送鲜花 · 给好友送 100 油菜花",
+      "description": "主城好友 → 送礼 → 选油菜花 → 赠送×100 → 把油菜花拖到好友头像上；每天 1 次",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "送",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "flower": "true"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "flower": "true"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "不送",
+          "pipeline_override": {
+            "日常购买执行": {
+              "action": {
+                "custom_action_param": {
+                  "flower": "false"
+                },
+                "param": {
+                  "custom_action_param": {
+                    "flower": "false"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "default_case": "Yes"
+    },
+    "送花好友": {
+      "type": "input",
+      "label": "送花好友名",
+      "description": "好友列表里要送花的人的名字（送之前会核对，防送错人）；换小号在这儿改",
+      "inputs": [
+        {
+          "name": "送花好友",
+          "label": "好友名",
+          "default": "",
+          "pipeline_type": "string",
+          "description": "好友列表显示的昵称（自己填；留空则送给列表第一位好友）"
+        }
+      ],
+      "pipeline_override": {
+        "日常购买执行": {
+          "action": {
+            "custom_action_param": {
+              "flower_friend": "{送花好友}"
+            },
+            "param": {
+              "custom_action_param": {
+                "flower_friend": "{送花好友}"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "agent": {
+    "child_exec": "python/python.exe",
+    "child_args": [
+      "-u",
+      "agent/main.py"
+    ]
+  },
+  "preset": [
+    {
+      "name": "ace全能助手",
+      "task": [
+        {
+          "name": "无尽千里单骑"
+        },
+        {
+          "name": "龚行天罚"
+        },
+        {
+          "name": "每日日常"
+        },
+        {
+          "name": "自动归隐"
+        }
+      ]
+    }
+  ],
+  "task": [
+    {
+      "name": "无尽千里单骑",
+      "entry": "千里总入口",
+      "option": [
+        "选将",
+        "赠礼配置",
+        "赠礼黑名单",
+        "自动抢红包",
+        "战斗中做日常",
+        "战斗日常间隔",
+        "购买行囊",
+        "自动整理背包",
+        "整理背包间隔",
+        "麒麟扫荡（未实装）",
+        "检查间隔"
+      ],
+      "description": "一个入口通吃：首页 / 千里主页 / 地图 / 战斗 / 结算，停在哪都能启动。"
+    },
+    {
+      "name": "龚行天罚",
+      "entry": "天罚总入口",
+      "option": [
+        "天罚难度",
+        "天罚亲率武将",
+        "天罚虎符换统率",
+        "天罚配置"
+      ],
+      "description": "主城启动。建房 → 难度 → 换伙伴 → 选将 → 托管 → 结算，自动下一局。"
+    },
+    {
+      "name": "每日日常（建议 WorkBuddy 托管）",
+      "entry": "日常购买总入口",
+      "option": [
+        "黄金转盘",
+        "高级军需",
+        "每日招募",
+        "主城商店灵犀宝盒",
+        "购买天命令",
+        "购买天罚令",
+        "公会灵犀宝盒",
+        "战役商店灵犀宝盒",
+        "青梅商店天命令",
+        "青梅商店天罚令",
+        "青梅商店灵犀宝盒",
+        "丹青月令",
+        "每日问对",
+        "秦诏罚令",
+        "每日送鲜花",
+        "送花好友"
+      ],
+      "description": "建议通过 WorkBuddy 托管（有引导与自动排障）。主城启动。公会 → 活动（卦象/问对/秦诏罚令/军需月令/高级军需/转盘）→ 商店（黄金页/铜钱页/金兰页）→ 丹青阁（礼包/丹青月令）→ 战役 → 煮酒 → 战令 → 邮件一键领取 → 好友送花（给好友送 100 油菜花）；只买白名单。"
+    },
+    {
+      "name": "自动归隐（建议 WorkBuddy 托管）",
+      "entry": "归隐总入口",
+      "option": [
+        "自动识别非六合",
+        "巅峰楚汉",
+        "巅峰双龙",
+        "楚汉争霸",
+        "身份模式",
+        "兵临城下",
+        "龚行天罚",
+        "山河争锋",
+        "虎牢关"
+      ],
+      "description": "建议通过 WorkBuddy 托管（会读表格、按模式写入）。主城启动。按「归隐名单及胜率表」归隐，每模式 33 个；巅峰楚汉取最高，其余取最低。"
+    },
+    {
+      "name": "2V2巅峰自动投降（未实装）",
+      "entry": "开始巅峰赛挑战",
+      "option": [],
+      "description": "2V2 巅峰赛自动投降（未实装，先占位）。"
+    }
+  ]
+}
