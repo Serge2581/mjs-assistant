@@ -717,7 +717,8 @@ def _taken_of(name) -> set:
 def _reward_prio(name, reward, cat1_list=None, cat2_list=None, blocked=None, tidy_on=None) -> int:
     """**唯一的打分函数**：某个武将的某一类奖励，现在该排第几（数字小的先拿）。
 
-    主链：李斯首资 5 > 龙且/范增驰援 8 > 高优先信物 10 > 高优先驰援 20
+    主链：李斯首资 5 > 范增驰援 8 > 龙且驰援 8（范增到手后；未到手按 41）
+          > 高优先信物 10 > 高优先驰援 20
           > 未录入归属信物 25 > 驰援 30 > 资助 40 > 信物 50
           > 武将牌 60 > 并肩作战 70 > 已拿过 80 > 黑名单 90。
     """
@@ -756,6 +757,11 @@ def _reward_prio(name, reward, cat1_list=None, cat2_list=None, blocked=None, tid
 
     if reward == "驰援":
         if clean in CHIYUAN_TOP_XINWU:
+            # 范增必须先于龙且拿：范增的驰援还没到手时，龙且的驰援不占 8 分顶档
+            # （按 41 排：资助 40 之后、信物 50 之前；等范增到手后龙且恢复 8 分）
+            _need = CHIYUAN_NEED_FIRST.get(clean)
+            if _need and "驰援" not in _taken_of(_need):
+                return PRIO_ZIZHU + 1
             return PRIO_TOP_CHIYUAN
         if _in_named_list(clean, cat2, CAT2_DEFAULT):
             return PRIO_CAT2_CHIYUAN
@@ -2897,7 +2903,8 @@ class HandleGiftSelection(CustomAction):
             _h2 = _general_hits(context, "cat2", cat2_list, rank_by_tier=True)
             # 龙且/范增的驰援还没拿（且未被黑名单挡）时，不论他是否在 cat1/cat2 名单里，
             # 都作为独立候选跟各名单头名比顺位（范增不在名单也能被优先点进来拿驰援）。
-            _ht = [(n, b) for n, b in _general_hits(context, "cat2", ",".join(CHIYUAN_TOP_XINWU))
+            _ht = [(n, b) for n, b in _general_hits(context, "cat2", ",".join(CHIYUAN_TOP_XINWU),
+                                                    rank_by_tier=True)
                    if _reward_prio(n, "驰援") == PRIO_TOP_CHIYUAN]
             _hu = _unrecorded_xinwu_hits(context)
             _choices = []
@@ -16836,7 +16843,12 @@ def _unrecorded_xinwu_hits(context):
 #   现在**只有这一个函数**：`_reward_prio()` 算出每一档的分，别处一律排序，不许再写死顺序。
 # 2026-12-24 用户口径：龙且与范增的「驰援」高于所有武将信物（含高优先信物 10 / 普通信物 50）。
 # 分设为 8：仅次于李斯本局首次资助(5)，高于高优先信物(10)；仍受黑名单(90)和已拿过(80)约束。
-CHIYUAN_TOP_XINWU = ("龙且", "范增")
+# 2026-12-26 用户口径补回（「范增不是必须在龙且前面拿吗」）：
+#   范增的驰援必须先于龙且拿到。两人同屏一律先范增（名单顺序 + 档位 1<2 双保险）；
+#   范增的驰援还没到手时，龙且的驰援不占 8 分顶档 → 按 41（资助 40 之后、信物 50 之前）排，
+#   等范增拿到后龙且才恢复 8 分。这就是注释里提到的旧「范增特例」，别再去掉。
+CHIYUAN_TOP_XINWU = ("范增", "龙且")
+CHIYUAN_NEED_FIRST = {"龙且": "范增"}   # 驰援拿到前者(值)之前，后者(键)的驰援不占 8 分顶档
 
 
 PRIO_TOP_CHIYUAN = 8     # 龙且/范增驰援（高于一切信物）
