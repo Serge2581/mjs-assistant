@@ -40,6 +40,7 @@ class OptionSpec:
     default_case: str = ""
     pipeline_override: Dict[str, Any] = field(default_factory=dict)
     open_file: str = ""     # 非空时前端会显示「打开文件」按钮（相对项目根目录）
+    inline_with: str = ""   # 非空时前端把本输入项并进同名开关那一行（如军令状上限并进允许使用军令状）
 
 
 @dataclass
@@ -140,6 +141,7 @@ class Interface:
             default_case=default_case,
             pipeline_override=opt.get("pipeline_override") or {},
             open_file=str(opt.get("open") or ""),
+            inline_with=str(opt.get("inline_with") or ""),
         )
 
     def task(self, name: str) -> TaskSpec | None:

@@ -360,6 +360,7 @@ class App:
                         ],
                         "cases": [{"name": c.name, "label": c.label} for c in o.cases],
                         "open": getattr(o, "open_file", "") or "",
+                        "inlineWith": getattr(o, "inline_with", "") or "",
                     }
                 )
             saved = self.values.get(t.name) or {}

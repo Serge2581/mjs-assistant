@@ -413,6 +413,15 @@ function flushSave() {
 }
 
 /* ---------------------------------------------------------------- 设置表单 */
+// 数字设置项并进对应开关行（「战斗中做日常」+ 间隔、「允许使用军令状」+ 上限 等）。
+// interface.json 里也配了 inline_with；这里留一份兜底，服务端没重启时刷新页面也能生效。
+const INLINE_WITH_FALLBACK = {
+  "战斗日常间隔": "战斗中做日常",
+  "军令状使用上限": "允许使用军令状",
+  "整理背包间隔": "自动整理背包",
+  "检查间隔": "麒麟扫荡（未实装）",
+};
+
 function renderForm(task) {
   const form = $("#form");
   form.innerHTML = "";
@@ -420,8 +429,16 @@ function renderForm(task) {
     form.innerHTML = `<div class="panel-sub">该任务没有可配置项，直接点击「开始任务」即可。</div>`;
     return;
   }
+  const names = new Set(task.options.map((o) => o.name));
+  const inlineKids = {};
+  task.options.forEach((opt) => {
+    const parent = opt.inlineWith || INLINE_WITH_FALLBACK[opt.name] || "";
+    if (parent && names.has(parent)) (inlineKids[parent] = inlineKids[parent] || []).push(opt);
+  });
+  const inlined = new Set(Object.values(inlineKids).flat());
   let lastGroup = "";
   task.options.forEach((opt) => {
+    if (inlined.has(opt)) return;
     if (opt.group && opt.group !== lastGroup) {
       const cap = document.createElement("div");
       cap.className = "opt-group";
@@ -432,11 +449,29 @@ function renderForm(task) {
     if (opt.kind === "select") {
       form.appendChild(selectRow(opt));
     } else if (opt.kind === "switch") {
-      form.appendChild(switchRow(opt));
+      form.appendChild(switchRow(opt, inlineKids[opt.name] || []));
     } else {
       opt.inputs.forEach((f) => form.appendChild(inputField(f, opt)));
     }
   });
+}
+
+/* 开关行右侧的数字输入框（如「间隔(场)」「上限(张)」），和开关同一行 */
+function inlineField(f, opt) {
+  const box = document.createElement("label");
+  box.className = "inline-field";
+  box.title = f.description || (opt && opt.description) || "";
+  const cap = document.createElement("span");
+  cap.textContent = f.label;
+  const input = document.createElement("input");
+  input.type = "text";
+  input.value = S.values[f.name] ?? f.default ?? "";
+  input.spellcheck = false;
+  input.dataset.key = f.name;
+  input.oninput = () => { S.values[f.name] = input.value; scheduleSave(input); };
+  input.onblur = () => { commitSave(); };
+  box.append(cap, input);
+  return box;
 }
 
 function inputField(f, opt) {
@@ -495,7 +530,7 @@ function selectRow(opt) {
   return row;
 }
 
-function switchRow(opt) {
+function switchRow(opt, extras) {
   const row = document.createElement("div");
   row.className = "switch-row";
   const text = document.createElement("div");
@@ -514,7 +549,13 @@ function switchRow(opt) {
     S.values[opt.name] = target ? target.name : "";
     scheduleSave(sw);
   };
-  row.append(text, sw);
+  const side = document.createElement("div");
+  side.className = "switch-side";
+  (extras || []).forEach((extra) => {
+    (extra.inputs || []).forEach((f) => side.appendChild(inlineField(f, extra)));
+  });
+  side.appendChild(sw);
+  row.append(text, side);
   return row;
 }
 
