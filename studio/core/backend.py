@@ -169,6 +169,9 @@ class MaaBackend:
         self.manual_stop = False
 
         self._lock = threading.Lock()
+        # 手动「重载动作进程」与「开始任务」共用互斥锁：防止一边重建一边开跑
+        self._agent_lock = threading.Lock()
+        self.restarting_agent = False
         self._frame_thread: Optional[threading.Thread] = None
         self._frame_stop = threading.Event()
         self._last_focus_node = None
@@ -527,6 +530,13 @@ class MaaBackend:
             self.log("自定义动作连接超时（选将/赠礼等功能可能不可用）", "warn")
         return alive
 
+    def _stop_on_bug(self, msg: str):
+        """测试期 fail-fast：新功能出 bug / agent 崩溃 → 停止任务、保留现场、不自动重启。"""
+        self.log(msg, "error")
+        self._emit_focus("◆ " + msg)
+        if self.running and not self.stopping:
+            threading.Thread(target=self.stop_task, daemon=True).start()
+
     def _pump_agent_output(self):
         proc = self.agent_proc
         if not proc or not proc.stdout:
@@ -538,6 +548,15 @@ class MaaBackend:
             line = stamp.sub("", line.rstrip())
             if not line:
                 continue
+            if line.startswith("[STOP_BY_EVENT]"):
+                # agent 认到指定事件或新功能出 bug 后请求停止：按手动停止处理
+                msg = line[len("[STOP_BY_EVENT]"):].strip() or "遇到指定事件"
+                self.log(msg, "warn")
+                self._emit_focus("◆ " + msg)
+                threading.Thread(target=self.stop_task, daemon=True).start()
+                continue
+            if line.startswith("Traceback (most recent call last)"):
+                self._stop_on_bug("自定义动作抛异常 → 停止任务，请查看日志")
             level = "info"
             if line[:1] in ("◇", "◆", "▶", "⏳"):
                 # agent 里想当流程提示说的话，用同样的符号开头即可
@@ -549,6 +568,9 @@ class MaaBackend:
             elif "Error" in line or "Traceback" in line or "error" in line.lower():
                 level = "warn"
             self.log(line, level)
+        # agent 子进程意外退出时，MaaFramework 会继续空跑，直接停掉保留现场
+        if self.running and not self.stopping and proc.poll() is not None:
+            self._stop_on_bug(f"自定义动作进程退出（码 {proc.returncode}）→ 停止任务")
 
     # ---------------------------------------------------------------- 任务
     def ensure_tasker(self) -> bool:
@@ -679,13 +701,28 @@ class MaaBackend:
         return out
 
     def run_task(self, entry: str, override: Dict[str, Any]) -> bool:
-        if self.running:
-            self.log("已有任务在运行", "warn")
-            return False
-        if not self.ensure_tasker():
+        if not self._agent_lock.acquire(blocking=False):
+            self.log("自定义动作环境正在重建中，请等重载完成后再点开始", "warn")
             return False
         try:
-            self.running = True
+            try:
+                if self.restarting_agent:
+                    self.log("自定义动作环境正在重建中，请稍候", "warn")
+                    return False
+                if self.running:
+                    self.log("已有任务在运行", "warn")
+                    return False
+                if not self.ensure_tasker():
+                    return False
+                self.running = True
+            finally:
+                self._agent_lock.release()
+        except Exception as exc:  # noqa: BLE001
+            self.running = False
+            self.set_state(STATE_READY, "就绪")
+            self.log(f"启动任务失败：{exc}", "error")
+            return False
+        try:
             self.stopping = False
             self.manual_stop = False
             self._clear_manual_stop()
@@ -957,6 +994,109 @@ class MaaBackend:
             self.tasker.post_stop()
         except Exception as exc:  # noqa: BLE001
             self.log(f"停止失败：{exc}", "error")
+
+    # -------------------------------------------------------- 手动重载三件套
+    def restart_agent_stack(self) -> Dict[str, Any]:
+        """仅在空闲时重建 resource + agent + tasker 三件套（方案 C）。
+
+        - 平时「停止 → 开始」完全不走这里，保持常驻复用、零冷启动；
+        - 模拟器连接 controller 不动、不重连，MuMu 游戏不受影响；
+        - 新 resource 先在局部变量预加载成功后才拆旧三件套：若 pipeline JSON
+          有语法错误，旧进程环境原样保留，还能继续跑；
+        - 全程持有 _agent_lock（非阻塞抢锁），与 run_task 互斥，杜绝重建途中开跑。
+        """
+        if not self._agent_lock.acquire(blocking=False):
+            return {"ok": False, "msg": "自定义动作环境正在重建或启动中，请稍候"}
+        try:
+            if self.running or self.stopping or self.state in (STATE_RUNNING, STATE_STOPPING):
+                return {"ok": False, "msg": "任务正在运行或停止中，请先停止并等它完全停下"}
+            try:
+                if self.tasker is not None and self.tasker.running:
+                    return {"ok": False, "msg": "任务引擎仍有节点在执行，请等几秒再试"}
+            except Exception:
+                pass
+            if not self.device_ok or self.controller is None:
+                return {"ok": False, "msg": "设备未连接，请先连接设备后再重载"}
+
+            self.restarting_agent = True
+            t0 = time.time()
+            # 取消可能还在倒计时的智能重启，防止重建途中被后台 worker 拉起任务
+            self._restart_cancel.set()
+            if self.restart_count:
+                self.log("已取消待执行的智能重启倒计时", "info")
+            self.log("开始重建 resource + agent + tasker（模拟器连接保持不变）…", "warn")
+
+            # 1) 预加载新 resource（失败则不拆旧环境，直接返回）
+            new_resource = Resource()
+            bundle_job = new_resource.post_bundle(os.path.join(self.root, "resource"))
+            bundle_job.wait()
+            if not bundle_job.succeeded:
+                self.log("新 resource 加载失败（pipeline 可能有语法错误），旧环境已保留未动", "error")
+                return {"ok": False, "msg": "资源包加载失败，请检查 pipeline 配置；原环境未受影响，仍可正常使用"}
+
+            # 2) 拆旧 tasker：清掉回调与缓存引用，避免旧通知打进来
+            old_tasker = self.tasker
+            self.tasker = None
+            if old_tasker is not None:
+                for fn_name in ("clear_sinks", "clear_context_sinks"):
+                    try:
+                        getattr(old_tasker, fn_name)()
+                    except Exception:
+                        pass
+
+            # 3) 拆旧 agent：先断开 client（子线程限时等，防 C++ 调用卡住），再确保子进程退出。
+            #    _pump_agent_output 退出循环末尾只在 self.running 为真时才报「进程崩溃」，
+            #    此处已确认不在运行态，所以旧进程退出不会触发 _stop_on_bug。
+            old_agent = self.agent
+            self.agent = None
+            if old_agent is not None:
+                try:
+                    th = threading.Thread(target=old_agent.disconnect, daemon=True)
+                    th.start()
+                    th.join(5.0)
+                except Exception:
+                    pass
+            old_proc = self.agent_proc
+            self.agent_proc = None
+            if old_proc is not None and old_proc.poll() is None:
+                try:
+                    old_proc.wait(timeout=5)
+                except Exception:
+                    try:
+                        old_proc.terminate()
+                        old_proc.wait(timeout=5)
+                    except Exception:
+                        try:
+                            old_proc.kill()
+                        except Exception:
+                            pass
+            self.resource = new_resource
+
+            # 4) 建新 agent（复用 start_agent 原流程：新子进程、新 bind、握手）
+            if not self.start_agent():
+                self.log("新自定义动作进程未能就绪：可再次点击「重载动作」重试，或查看上方报错", "error")
+                return {"ok": False, "msg": "新 agent 启动失败，请查看日志（可直接再点一次重载动作）"}
+
+            # 5) 建新 tasker（复用 ensure_tasker：绑新 resource + 当前 controller + sink）
+            if not self.ensure_tasker():
+                self.log("新 Tasker 创建失败：请查看日志", "error")
+                return {"ok": False, "msg": "新 Tasker 创建失败，请查看日志"}
+
+            self._agent_stop_flag(False)
+            cost = time.time() - t0
+            pid = self.agent_proc.pid if self.agent_proc else None
+            self.log(
+                f"重建完成（耗时 {cost:.1f}s）：新 agent/main.py 与 pipeline 已加载，"
+                f"新进程 pid={pid} 已待命，可直接点开始任务",
+                "ok",
+            )
+            return {"ok": True, "msg": "重建完成", "pid": pid}
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"重建自定义动作环境异常：{type(exc).__name__}: {exc}", "error")
+            return {"ok": False, "msg": f"重建异常：{exc}"}
+        finally:
+            self.restarting_agent = False
+            self._agent_lock.release()
 
     # ---------------------------------------------------------------- 截图
     def _start_frame_loop(self):

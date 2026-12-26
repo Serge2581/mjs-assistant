@@ -1,14 +1,14 @@
 {
   "interface_version": 2,
   "name": "名将杀助手",
-  "title": "名将杀助手 v3.0.19",
+  "title": "名将杀助手 v3.1.0",
   "label": "名将杀助手",
   "description": "名将杀自动化助手：千里走单骑全流程，自动选将、赠礼、买行囊、战斗托管与领奖。",
   "contact": "",
   "license": "MIT",
   "welcome": "",
   "github": "https://github.com/2451123316/Maa_mjs_ace",
-  "version": "v3.0.19",
+  "version": "v3.1.0",
   "controller": [
     {
       "name": "安卓端",
@@ -82,17 +82,17 @@
     "赠礼配置": {
       "type": "input",
       "label": "赠礼配置",
-      "description": "信物最高优先，驰援次之；自定义 > 驰援 > 资助 > 信物 > 武将牌 > 黑名单",
+      "description": "优先级：高优先信物10 > 高优先驰援20 > 未录入归属信物25 > 普通驰援30 > 资助40 > 普通信物50（最前另有李斯首资5、龙且/范增驰援8）",
       "inputs": [
         {
           "name": "cat1_list",
-          "label": "信物武将（最高优先）",
+          "label": "高优先信物",
           "default": "司马懿,甘宁,刘表,张角,甄姬,马超,吕布,关羽,黄忠,孙策,龙且,章邯",
           "pipeline_type": "string"
         },
         {
           "name": "cat2_list",
-          "label": "驰援武将（次优先）",
+          "label": "高优先驰援",
           "default": "刘禅,孙权,萧何,马超,曹丕,周勃,张宝",
           "pipeline_type": "string"
         }

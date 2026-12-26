@@ -214,46 +214,6 @@
     },
     "focus": "◆ 遇到十常侍"
   },
-  "十常侍的蛊惑": {
-    "recognition": {
-      "type": "OCR",
-      "param": {
-        "roi": [
-          520,
-          120,
-          560,
-          520
-        ],
-        "expected": [
-          "请选择一项蛊惑",
-          "十常侍的蛊惑"
-        ]
-      }
-    },
-    "action": {
-      "type": "Click",
-      "param": {
-        "target": [
-          640,
-          445,
-          320,
-          60
-        ]
-      }
-    },
-    "post_delay": 2000,
-    "next": [
-      "继续战斗",
-      "临时战斗"
-    ],
-    "$__mpe_code": {
-      "position": {
-        "x": 1353,
-        "y": 812
-      }
-    },
-    "focus": "◆ 十二阉人：选「蛊惑三」（太平百钱）"
-  },
   "十常侍选择事件": {
     "recognition": {
       "type": "OCR",
@@ -375,14 +335,10 @@
       }
     },
     "action": {
-      "type": "Click",
+      "type": "Custom",
       "param": {
-        "target": [
-          268,
-          533,
-          780,
-          121
-        ]
+        "custom_action": "record_attr_change",
+        "custom_action_param": {}
       }
     },
     "next": [
@@ -399,7 +355,10 @@
         "x": 1574,
         "y": 1544
       }
-    }
+    },
+    "post_delay": 800,
+    "timeout": 25000,
+    "focus": "◆ 属性变化：记录武将属性"
   },
   "巴清": {
     "recognition": {
@@ -440,19 +399,58 @@
     },
     "focus": "◆ 商店：巴清"
   },
+  "避开曹操": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "avoid_caocao",
+        "custom_recognition_param": {}
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 1500,
+    "next": [
+      "继续战斗",
+      "武将事件",
+      "默认战斗"
+    ],
+    "on_error": [
+      "继续战斗",
+      "武将事件"
+    ],
+    "focus": "◆ 前15层避开曹操：点再想一想"
+  },
+  "避开虞姬": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "avoid_yuji",
+        "custom_recognition_param": {}
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 1500,
+    "next": [
+      "继续战斗",
+      "武将事件",
+      "默认战斗"
+    ],
+    "on_error": [
+      "继续战斗",
+      "武将事件"
+    ],
+    "focus": "◆ 所有层数避开虞姬：点再想一想"
+  },
   "开始对局": {
     "recognition": {
-      "type": "OCR",
+      "type": "Custom",
       "param": {
-        "roi": [
-          376,
-          588,
-          189,
-          46
-        ],
-        "expected": [
-          "开始对局"
-        ]
+        "custom_recognition": "start_battle_guard",
+        "custom_recognition_param": {}
       }
     },
     "action": {
@@ -468,75 +466,6 @@
         "y": 1425
       }
     }
-  },
-  "战斗事件": {
-    "recognition": {
-      "type": "OCR",
-      "param": {
-        "roi": [
-          61,
-          541,
-          1115,
-          71
-        ],
-        "expected": [
-          "还是走吧",
-          "连夜抓紧",
-          "给钱吧",
-          "不予搭理",
-          "径直离去",
-          "人间之事"
-        ]
-      }
-    },
-    "action": {
-      "type": "Click"
-    },
-    "next": [
-      "事件确认",
-      "事件战斗",
-      "战斗事件",
-      "继续战斗"
-    ],
-    "$__mpe_code": {
-      "position": {
-        "x": 686,
-        "y": 2595
-      }
-    }
-  },
-  "拒绝投喂": {
-    "recognition": {
-      "type": "OCR",
-      "param": {
-        "roi": [
-          540,
-          305,
-          320,
-          36
-        ],
-        "expected": [
-          "随便给点"
-        ]
-      }
-    },
-    "action": {
-      "type": "Click"
-    },
-    "next": [
-      "停止转动",
-      "拒绝投喂",
-      "继续战斗",
-      "继续挑战入口",
-      "临时战斗"
-    ],
-    "$__mpe_code": {
-      "position": {
-        "x": 1225,
-        "y": 383
-      }
-    },
-    "focus": "◆ 狗卡：给 5 碎银转盘"
   },
   "朏朏": {
     "recognition": {
@@ -601,39 +530,6 @@
       }
     }
   },
-  "本次登录不再提示": {
-    "recognition": {
-      "type": "OCR",
-      "param": {
-        "roi": [
-          582,
-          415,
-          146,
-          40
-        ],
-        "expected": [
-          "不再提示"
-        ]
-      }
-    },
-    "action": {
-      "type": "Click",
-      "param": {
-        "target": [
-          559,
-          425,
-          15,
-          13
-        ]
-      }
-    },
-    "$__mpe_code": {
-      "position": {
-        "x": 2226,
-        "y": 1011
-      }
-    }
-  },
   "火堆": {
     "recognition": {
       "type": "Custom",
@@ -654,12 +550,18 @@
       }
     },
     "action": {
-      "type": "Click"
+      "type": "Custom",
+      "param": {
+        "custom_action": "map_icon_entry_click",
+        "custom_action_param": {
+          "kind": "fire"
+        }
+      }
     },
     "next": [
       "火堆选择",
       "战斗内接续",
-      "火堆"
+      "继续战斗"
     ],
     "$__mpe_code": {
       "position": {
@@ -667,45 +569,45 @@
         "y": 574
       }
     },
-    "focus": "◆ 遇到火堆"
+    "focus": "◆ 遇到火堆",
+    "post_delay": 300,
+    "timeout": 2500,
+    "on_error": [
+      "继续战斗"
+    ]
   },
   "火堆选择": {
     "recognition": {
-      "type": "OCR",
+      "type": "Custom",
       "param": {
-        "roi": [
-          85,
-          533,
-          519,
-          44
-        ],
-        "expected": [
-          "以逸待劳",
-          "稳中求进",
-          "固本培元",
-          "劫营速战"
-        ],
-        "order_by": "Expected"
+        "custom_recognition": "fire_panel",
+        "custom_recognition_param": {}
       }
     },
     "action": {
-      "type": "Click"
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fire_choice"
+      }
     },
     "post_delay": 1000,
-    "timeout": 3000,
+    "timeout": 8000,
     "next": [
       "事件战斗",
       "事件确认",
-      "继续战斗",
-      "战斗内接续",
-      "属性变化"
+      "属性变化",
+      "继续战斗"
     ],
+    "focus": "◆ 火堆：选择休息方式",
     "$__mpe_code": {
       "position": {
         "x": 741,
         "y": 572
       }
-    }
+    },
+    "on_error": [
+      "继续战斗"
+    ]
   },
   "点击继续": {
     "recognition": {
@@ -738,66 +640,6 @@
       }
     }
   },
-  "狗卡": {
-    "recognition": {
-      "type": "TemplateMatch",
-      "param": {
-        "roi": [
-          407,
-          209,
-          374,
-          336
-        ],
-        "template": [
-          "狗卡.png"
-        ]
-      }
-    },
-    "action": {
-      "type": "Click"
-    },
-    "next": [
-      "狗卡选择事件",
-      "狗卡"
-    ],
-    "$__mpe_code": {
-      "position": {
-        "x": 333,
-        "y": 293
-      }
-    },
-    "focus": "◆ 遇到狗卡",
-    "enabled": false
-  },
-  "狗卡选择事件": {
-    "recognition": {
-      "type": "OCR",
-      "param": {
-        "roi": [
-          401,
-          589,
-          147,
-          49
-        ],
-        "expected": [
-          "选择事件"
-        ]
-      }
-    },
-    "action": {
-      "type": "Click"
-    },
-    "next": [
-      "拒绝投喂",
-      "狗卡选择事件"
-    ],
-    "$__mpe_code": {
-      "position": {
-        "x": 712,
-        "y": 319
-      }
-    }
-  },
   "福袋": {
     "recognition": {
       "type": "Custom",
@@ -818,14 +660,45 @@
       }
     },
     "action": {
-      "type": "Click"
+      "type": "Custom",
+      "param": {
+        "custom_action": "map_icon_entry_click",
+        "custom_action_param": {
+          "kind": "fubai"
+        }
+      }
     },
     "next": [
+      "蜀汉二杰",
+      "仙人来访",
+      "汉家集市",
+      "造船大业",
+      "盗贼作祟",
+      "琴弦裂帛",
+      "世子之争",
+      "鸿门执剑",
+      "余音绕梁",
+      "醉酒奉孝",
+      "长坂孤灯",
+      "战前痛饮",
       "治国之道",
-      "事件选项",
-      "福袋",
-      "项羽事件",
-      "战斗事件"
+      "篝火狐鸣",
+      "遭遇黥布",
+      "垓下去留",
+      "奸雄相邀",
+      "重金买计",
+      "复仇烛火",
+      "铜雀春深",
+      "虎符在手",
+      "辕门射戟",
+      "窃符事泄",
+      "天公作法",
+      "锦帆夜渡",
+      "老将之忧",
+      "三顾茅庐",
+      "火噬连营",
+      "事件确认",
+      "继续战斗"
     ],
     "$__mpe_code": {
       "position": {
@@ -833,7 +706,408 @@
         "y": 2014
       }
     },
-    "focus": "◆ 遇到福袋"
+    "focus": "◆ 遇到福袋",
+    "post_delay": 300,
+    "timeout": 3000,
+    "on_error": [
+      "继续战斗"
+    ]
+  },
+  "蜀汉二杰": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "蜀汉二杰"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "蜀汉二杰"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "蜀汉二杰",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·蜀汉二杰（张飞）"
+  },
+  "仙人来访": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "仙人来访"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "仙人来访"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "仙人来访",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·仙人来访（左慈）"
+  },
+  "汉家集市": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "汉家集市"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "汉家集市"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "汉家集市",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·汉家集市（刘邦/刘备）"
+  },
+  "造船大业": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "造船大业"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "造船大业"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "造船大业",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·造船大业（甘宁）"
+  },
+  "盗贼作祟": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "盗贼作祟"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "盗贼作祟"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "盗贼作祟",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·盗贼作祟（蔡文姬）"
+  },
+  "琴弦裂帛": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "琴弦裂帛"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "琴弦裂帛"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "琴弦裂帛",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·琴弦裂帛（周瑜）"
+  },
+  "世子之争": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "世子之争"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "世子之争"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "世子之争",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·世子之争（扶苏）"
+  },
+  "鸿门执剑": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "鸿门执剑"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "鸿门执剑"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "鸿门执剑",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·鸿门执剑（范增）"
+  },
+  "余音绕梁": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "余音绕梁"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "余音绕梁"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "余音绕梁",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·余音绕梁（韩娥）"
+  },
+  "醉酒奉孝": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "醉酒奉孝"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "醉酒奉孝"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "醉酒奉孝",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·醉酒奉孝（郭嘉）"
+  },
+  "长坂孤灯": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "长坂孤灯"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "长坂孤灯"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "长坂孤灯",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·长坂孤灯（赵云）"
+  },
+  "战前痛饮": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "战前痛饮"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "战前痛饮"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "战前痛饮",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·战前痛饮（张飞）"
   },
   "突发更新": {
     "recognition": {
@@ -942,28 +1216,28 @@
     "next": [
       "登录页点击",
       "突发更新",
+      "记录武将属性",
+      "神秘修仙女",
+      "避开曹操",
+      "避开虞姬",
+      "避开高速敌将",
       "地图空转看门狗",
       "上报层数",
       "关闭本局增益",
       "领取本层奖励",
-      "治国之道",
       "信物收纳",
-      "小狗挡道",
       "切换宠物",
+      "福袋",
+      "朏朏",
+      "火堆",
       "十常侍",
-      "十常侍的蛊惑",
       "默认战斗",
       "吕不韦",
       "巴清",
-      "朏朏",
       "诸葛亮",
-      "福袋",
-      "火堆",
       "事件战斗",
       "关闭武将详情",
       "属性变化",
-      "狗卡选择事件",
-      "拒绝投喂",
       "武将事件"
     ],
     "$__mpe_code": {
@@ -1212,47 +1486,12 @@
       }
     }
   },
-  "项羽事件": {
-    "recognition": {
-      "type": "OCR",
-      "param": {
-        "roi": [
-          62,
-          541,
-          1099,
-          49
-        ],
-        "expected": [
-          "坚持留下"
-        ]
-      }
-    },
-    "action": {
-      "type": "Click"
-    },
-    "next": [
-      "临时战斗"
-    ],
-    "$__mpe_code": {
-      "position": {
-        "x": 682,
-        "y": 2343
-      }
-    }
-  },
   "默认战斗": {
     "recognition": {
-      "type": "TemplateMatch",
+      "type": "Custom",
       "param": {
-        "roi": [
-          398,
-          203,
-          390,
-          349
-        ],
-        "template": [
-          "战斗.png"
-        ]
+        "custom_recognition": "pick_map_battle_point",
+        "custom_recognition_param": {}
       }
     },
     "action": {
@@ -1267,6 +1506,9 @@
       }
     },
     "next": [
+      "避开曹操",
+      "避开虞姬",
+      "避开高速敌将",
       "开始对局",
       "默认战斗"
     ],
@@ -1277,31 +1519,6 @@
       }
     },
     "focus": "◆ 进入普通战斗"
-  },
-  "继续战斗总入口": {
-    "recognition": {
-      "type": "DirectHit",
-      "param": {
-        "roi": [
-          636,
-          356,
-          8,
-          8
-        ]
-      }
-    },
-    "next": [
-      "继续战斗",
-      "继续挑战入口",
-      "战斗内接续",
-      "临时战斗"
-    ],
-    "$__mpe_code": {
-      "position": {
-        "x": -142,
-        "y": 1180
-      }
-    }
   },
   "继续挑战入口": {
     "recognition": {
@@ -1420,36 +1637,6 @@
     },
     "focus": "▶ 战斗中，接替操作"
   },
-  "登录页点击": {
-    "recognition": {
-      "type": "OCR",
-      "param": {
-        "roi": [
-          480,
-          460,
-          360,
-          140
-        ],
-        "expected": [
-          "点击登录"
-        ]
-      }
-    },
-    "action": {
-      "type": "Click"
-    },
-    "post_delay": 3000,
-    "next": [
-      "千里总入口"
-    ],
-    "$__mpe_code": {
-      "position": {
-        "x": -420,
-        "y": 760
-      }
-    },
-    "focus": "◇ 登录页：点登录"
-  },
   "千里总入口": {
     "recognition": {
       "type": "DirectHit",
@@ -1499,13 +1686,9 @@
       }
     },
     "next": [
-      "继续战斗",
-      "十常侍的蛊惑",
-      "开始对局",
-      "战斗内接续"
-    ],
-    "on_error": [
-      "十常侍的蛊惑"
+      "战斗内接续",
+      "临时战斗",
+      "继续战斗"
     ],
     "focus": "◇ 十常侍领奖"
   },
@@ -1643,10 +1826,9 @@
       "上报层数",
       "关闭本局增益",
       "领取本层奖励",
+      "神秘修仙女",
       "选择赠礼",
-      "小狗挡道",
       "继续战斗",
-      "拒绝投喂",
       "停止转动",
       "事件选项",
       "事件确认",
@@ -1655,41 +1837,6 @@
       "武将事件"
     ],
     "focus": "◆ 遇到武将/事件"
-  },
-  "小狗挡道": {
-    "recognition": {
-      "type": "OCR",
-      "param": {
-        "roi": [
-          380,
-          570,
-          560,
-          80
-        ],
-        "expected": [
-          "被卡卡拦住"
-        ]
-      }
-    },
-    "action": {
-      "type": "Custom",
-      "param": {
-        "custom_action": "handle_map_event"
-      }
-    },
-    "next": [
-      "继续战斗",
-      "继续挑战入口",
-      "武将事件",
-      "临时战斗",
-      "属性变化",
-      "事件选项"
-    ],
-    "on_error": [
-      "继续战斗",
-      "临时战斗"
-    ],
-    "focus": "◆ 小狗挡道：三选一"
   },
   "启动过渡等待": {
     "recognition": {
@@ -1747,49 +1894,6 @@
     ],
     "focus": "⏳ 等界面加载"
   },
-  "治国之道": {
-    "recognition": {
-      "type": "OCR",
-      "param": {
-        "roi": [
-          560,
-          110,
-          700,
-          60
-        ],
-        "expected": [
-          "治国之道"
-        ]
-      }
-    },
-    "action": {
-      "type": "Custom",
-      "param": {
-        "custom_action": "handle_map_event"
-      }
-    },
-    "post_delay": 800,
-    "next": [
-      "治国之道",
-      "事件确认",
-      "继续挑战入口",
-      "战斗内接续",
-      "武将事件",
-      "临时战斗"
-    ],
-    "on_error": [
-      "继续挑战入口",
-      "战斗内接续",
-      "临时战斗"
-    ],
-    "focus": "◆ 治国之道：三选一",
-    "$__mpe_code": {
-      "position": {
-        "x": 1050,
-        "y": 2260
-      }
-    }
-  },
   "事件弹窗": {
     "recognition": {
       "type": "OCR",
@@ -1814,7 +1918,6 @@
     },
     "post_delay": 800,
     "next": [
-      "小狗挡道",
       "停止转动",
       "事件选项",
       "事件确认",
@@ -2009,6 +2112,649 @@
       "param": {}
     },
     "focus": "◇ 地图空转检测"
+  },
+  "治国之道": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "治国之道"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "治国之道"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "治国之道",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·治国之道（李斯）"
+  },
+  "篝火狐鸣": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "篝火狐鸣"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "篝火狐鸣"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "篝火狐鸣",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·篝火狐鸣（陈胜）"
+  },
+  "遭遇黥布": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "遭遇黥布"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "遭遇黥布"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "遭遇黥布",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·遭遇黥布（英布）"
+  },
+  "垓下去留": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "垓下去留"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "垓下去留"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "垓下去留",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·垓下去留（项羽）"
+  },
+  "奸雄相邀": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "奸雄相邀"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "奸雄相邀"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "奸雄相邀",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·奸雄相邀（曹操）"
+  },
+  "重金买计": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "重金买计"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "重金买计"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "重金买计",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·重金买计（陈平）"
+  },
+  "复仇烛火": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "复仇烛火"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "复仇烛火"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "复仇烛火",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·复仇烛火（王异）"
+  },
+  "铜雀春深": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "铜雀春深"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "铜雀春深"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "铜雀春深",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·铜雀春深（大乔）"
+  },
+  "虎符在手": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "虎符在手"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "虎符在手"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "虎符在手",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·虎符在手（信陵君）"
+  },
+  "辕门射戟": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "辕门射戟"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "辕门射戟"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "辕门射戟",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·辕门射戟（吕布）"
+  },
+  "窃符事泄": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "窃符事泄"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "窃符事泄"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "窃符事泄",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·窃符事泄（如姬）"
+  },
+  "天公作法": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "天公作法"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "天公作法"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "天公作法",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·天公作法（张角）"
+  },
+  "锦帆夜渡": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "锦帆夜渡"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "锦帆夜渡"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "锦帆夜渡",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·锦帆夜渡（甘宁）"
+  },
+  "老将之忧": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "老将之忧"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "老将之忧"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "老将之忧",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·老将之忧（廉颇）"
+  },
+  "三顾茅庐": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "三顾茅庐"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "三顾茅庐"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "三顾茅庐",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·三顾茅庐（诸葛亮）"
+  },
+  "火噬连营": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "fubai_event",
+        "custom_recognition_param": {
+          "event": "火噬连营"
+        }
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_fubai_event",
+        "custom_action_param": {
+          "event": "火噬连营"
+        }
+      }
+    },
+    "post_delay": 300,
+    "next": [
+      "火噬连营",
+      "事件确认",
+      "事件选项",
+      "继续战斗",
+      "事件战斗",
+      "初始战斗",
+      "开始对局",
+      "战斗内接续",
+      "临时战斗"
+    ],
+    "focus": "◆ 福袋·火噬连营（陆逊）"
+  },
+  "记录武将属性": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "probe_attr_resample",
+        "custom_recognition_param": {}
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "sample_hero_attr_after_reset"
+      }
+    },
+    "next": [
+      "继续战斗"
+    ],
+    "focus": "◆ 战斗计数归零后重记武将属性"
+  },
+  "神秘修仙女": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "mysterious_woman",
+        "custom_recognition_param": {}
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "handle_mysterious_woman",
+        "custom_action_param": {
+          "cat1_list": "{cat1_list}",
+          "cat2_list": "{cat2_list}"
+        }
+      }
+    },
+    "post_delay": 800,
+    "next": [
+      "继续战斗",
+      "选择赠礼",
+      "武将事件",
+      "临时战斗"
+    ],
+    "on_error": [
+      "继续战斗",
+      "武将事件"
+    ],
+    "focus": "◆ 神秘修仙女：记录选项",
+    "$__mpe_code": {
+      "position": {
+        "x": -320,
+        "y": 1480
+      }
+    }
+  },
+  "避开高速敌将": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "avoid_speed",
+        "custom_recognition_param": {}
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 1500,
+    "next": [
+      "继续战斗",
+      "武将事件",
+      "默认战斗"
+    ],
+    "on_error": [
+      "继续战斗",
+      "武将事件"
+    ],
+    "focus": "◆ 敌方速度超记录速度(>)：点再想一想并拉黑点位",
+    "$__mpe_code": {
+      "position": {
+        "x": 520,
+        "y": 1480
+      }
+    }
+  },
+  "登录页点击": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          480,
+          460,
+          360,
+          140
+        ],
+        "expected": [
+          "点击登录"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 3000,
+    "next": [
+      "千里总入口"
+    ],
+    "$__mpe_code": {
+      "position": {
+        "x": -420,
+        "y": 760
+      }
+    },
+    "focus": "◇ 登录页：点登录"
   },
   "占星占卜": {
     "recognition": {

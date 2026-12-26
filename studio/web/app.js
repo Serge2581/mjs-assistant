@@ -3,6 +3,7 @@ const S = {
   current: null,
   values: {},
   running: false,
+  agentReloading: false,
   state: "idle",
   step: "等待启动",
   startedAt: 0,
@@ -37,6 +38,7 @@ async function init() {
   applyDevice(boot.device);
   selectTask(S.tasks[0] ? S.tasks[0].name : null);
   (boot.logs || []).forEach((l) => pushLog(l, true));
+  S.agentReloading = !!(boot.agent && boot.agent.reloading);
   setState(boot.state, boot.stateText);
   setStep(boot.step || "等待启动");
   applySettings(boot.settings);
@@ -339,6 +341,10 @@ function switchRow(opt) {
 
 /* ---------------------------------------------------------------- 开始/停止 */
 async function startTask() {
+  if (S.agentReloading) {
+    toast("正在重载自定义动作环境，请等重载完成后再开始", "err");
+    return;
+  }
   if (!S.current) return;
   await commitSave();     // 先把刚改的设置落盘，再启动
   if (!S.connected) {
@@ -356,6 +362,26 @@ async function startTask() {
 
 async function stopTask() {
   await fetch("/api/stop", { method: "POST" });
+}
+
+async function restartAgent() {
+  if (S.agentReloading || S.running) return;
+  S.agentReloading = true;
+  setState(S.state, "");
+  toast("正在重建动作进程并重载配置，约需几秒（详见日志）…");
+  try {
+    const res = await fetch("/api/restart_agent", { method: "POST" }).then((r) => r.json());
+    if (res.ok) {
+      toast("重载完成：新代码与 pipeline 配置已生效，可直接开始任务", "ok");
+    } else {
+      toast(res.msg || "重载失败，请查看日志", "err");
+    }
+  } catch (e) {
+    toast("重载请求异常，请查看日志", "err");
+  } finally {
+    S.agentReloading = false;
+    setState(S.state, "");
+  }
 }
 
 async function connectDevice() {
@@ -481,7 +507,12 @@ function setState(state, text) {
   S.running = running;
   $("#btnStart").classList.toggle("hidden", running);
   $("#btnStop").classList.toggle("hidden", !running);
-  $("#btnStart").disabled = state === "connecting";
+  $("#btnStart").disabled = state === "connecting" || !!S.agentReloading;
+  const btnReload = $("#btnReloadAgent");
+  if (btnReload) {
+    btnReload.disabled = running || !!S.agentReloading || state === "connecting";
+    btnReload.textContent = S.agentReloading ? "重载中…" : "重载动作";
+  }
   $("#btnConnect").textContent = S.connected ? "重新连接" : "连接设备";
   const tag = $("#liveTag");
   tag.classList.toggle("running", running);
@@ -813,6 +844,11 @@ function openStream() {
     setState(d.state, d.text);
   });
   es.addEventListener("step", (e) => setStep(JSON.parse(e.data).text));
+  es.addEventListener("agent", (e) => {
+    const d = JSON.parse(e.data);
+    S.agentReloading = !!d.reloading;
+    setState(S.state, "");
+  });
   es.addEventListener("settings", (e) => applySettings(JSON.parse(e.data)));
   es.addEventListener("device", (e) => {
     const d = JSON.parse(e.data);
@@ -883,6 +919,7 @@ function toast(msg, kind) {
 /* ---------------------------------------------------------------- 事件绑定 */
 $("#btnStart").onclick = startTask;
 $("#btnStop").onclick = stopTask;
+$("#btnReloadAgent").onclick = restartAgent;
 $("#btnConnect").onclick = connectDevice;
 $("#btnReconnect").onclick = connectDevice;
 $("#btnDevSet").onclick = () => openDevSet();

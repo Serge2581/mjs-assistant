@@ -365,6 +365,7 @@ class App:
             },
             "state": self.state,
             "stateText": self.state_text,
+            "agent": self.agent_payload(),
             "step": self.step,
             "settings": self.settings_payload(),
             "pick": self.pick_state(),
@@ -422,20 +423,85 @@ class App:
         if self.backend.running:
             self._on_log("warn", "已有任务在运行，请先停止")
             return False
+        if getattr(self.backend, "restarting_agent", False):
+            self._on_log("warn", "自定义动作环境正在重建中，请等重载完成后再点开始")
+            return False
         # persist=False 用于脚本/自动化临时跑一轮：只作用于本次，不覆盖界面上保存的设置。
         # （以前无论谁调 /api/start 都会写回 profile.json，调试脚本把用户名单冲掉过）
         if persist:
             self.values[task.name] = dict(values)
             self._save_profile()
         override = self.itf.build_override(task, values)
+        self._remind_xinwu_lib_half()
         self.current_task = task.name
         self.started_at = time.time()
         self.step = "正在启动…"
         self.hub.push("step", {"text": self.step})
         return self.backend.run_task(task.entry, override)
 
+    def _remind_xinwu_lib_half(self):
+        """信物图标库收录过半时，在每次点击「开始任务」的运行日志里提醒。
+
+        2026-12-25 用户定稿：不加关闭开关、不自动切换逻辑——一直提醒到用户看到后
+        让助手修改补扫逻辑为止。
+        """
+        try:
+            import ast
+            main_py = os.path.join(ROOT, "agent", "main.py")
+            mtime = os.path.getmtime(main_py)
+            cache = getattr(self, "_xinwu_owner_ast_cache", None)
+            if not cache or cache[0] != mtime:
+                tree = ast.parse(open(main_py, encoding="utf-8").read())
+                keys = []
+                for node in tree.body:
+                    if isinstance(node, ast.AnnAssign) and getattr(node.target, "id", "") == "XINWU_OWNER":
+                        keys = list(ast.literal_eval(node.value).keys())
+                        break
+                cache = (mtime, keys)
+                self._xinwu_owner_ast_cache = cache
+            keys = cache[1]
+            if not keys:
+                return
+            tpl_dir = os.path.join(ROOT, "resource", "xinwu_tpl")
+            files = [f[:-4] for f in os.listdir(tpl_dir) if f.endswith(".png")]
+            valid = set(keys)
+            cnt = sum(1 for n in files if n in valid)
+            total = len(keys)
+            half = (total + 1) // 2
+            if cnt >= half:
+                self._on_log(
+                    "warn",
+                    f"[信物库提醒] 信物图标库已收录 {cnt}/{total} 件（已过半，过半线 {half} 件），"
+                    f"目前仍在执行「每前进10层扫描背包和仓库未入库信物」。"
+                    f"如需切换为「当获取未录入信物时再扫描」或调整补库逻辑，请直接告诉助手修改。",
+                )
+        except Exception as exc:  # noqa: BLE001
+            boot_log(f"xinwu lib remind failed: {exc}")
+
     def stop(self):
         self.backend.stop_task()
+
+    def agent_payload(self) -> dict:
+        be = self.backend
+        proc = getattr(be, "agent_proc", None)
+        return {
+            "reloading": bool(getattr(be, "restarting_agent", False)),
+            "agentAlive": bool(getattr(be.agent, "connected", False)) if be.agent else False,
+            "agentPid": proc.pid if proc and proc.poll() is None else None,
+        }
+
+    def restart_agent(self) -> dict:
+        """「重载动作」按钮入口：空闲时同步重建 resource + agent + tasker 并广播状态。"""
+        be = self.backend
+        if getattr(be, "restarting_agent", False):
+            return {"ok": False, "msg": "正在重建中，请稍候", **self.agent_payload(), "reloading": True}
+        if be.running or be.stopping or self.state in ("running", "stopping"):
+            return {"ok": False, "msg": "任务正在运行或停止中，请先停止并等它完全停下"}
+        self.hub.push("agent", {"reloading": True})
+        res = be.restart_agent_stack()
+        payload = {**res, **self.agent_payload(), "reloading": False}
+        self.hub.push("agent", payload)
+        return payload
 
     # ------------------------------------------------------------ 胜率表链接
     def winrate_payload(self) -> dict:
@@ -720,6 +786,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/stop":
             self.app.stop()
             return self._json({"ok": True})
+        if path == "/api/restart_agent":
+            return self._json(self.app.restart_agent())
         if path == "/api/save":
             task = body.get("task", "")
             values = body.get("values")

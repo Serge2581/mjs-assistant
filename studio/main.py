@@ -53,7 +53,13 @@ def find_windows(title: str = WINDOW_TITLE):
         if n:
             buf = ctypes.create_unicode_buffer(n + 1)
             user32.GetWindowTextW(hwnd, buf, n + 1)
-            if title in buf.value and user32.IsWindowVisible(hwnd):
+            # 必须精确同名，且排除资源管理器窗口（文件夹「名将杀助手」的标题也叫这个名字，
+            # 否则启动器会把文件夹窗口当助手窗口置前，真正的助手界面永远不弹出来）
+            cls = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(hwnd, cls, 128)
+            if cls.value in ("CabinetWClass", "ExploreWClass"):
+                return True
+            if buf.value.strip() == title and user32.IsWindowVisible(hwnd):
                 found.append(hwnd)
         return True
 
