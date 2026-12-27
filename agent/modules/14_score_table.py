@@ -214,13 +214,13 @@ def _st_int(v, default=None):
 
 def _st_default_weights():
     return {
-        "add": {"sha_damage": 100, "zhanfa_damage": 100, "draw": 100, "sha_count": 60,
+        "add": {"sha_damage": 100, "zhanfa_damage": 50, "draw": 100, "sha_count": 60,
                 "speed": 50, "hand": 50, "hplimit": 10, "handlimit": 5},
         "sub": {"sha_damage": -100, "sha_count": -100, "hand": -100, "draw": -50,
-                "zhanfa_damage": -50, "speed": -25, "hplimit": -10, "handlimit": -5},
+                "zhanfa_damage": -25, "speed": -25, "hplimit": -10, "handlimit": -5},
         "hp_add": 5, "hp_sub": -5,
         "deck": {"zhanfa": 10, "sha": 10, "yi": 10, "action": -10, "equip": -10},
-        "money_gain": 1, "money_loss": -2, "money_all": -50, "money_half": -25, "money_double": 100,
+        "money_gain": 1, "money_loss": -2, "money_all": -1000, "money_half": -25, "money_double": 100,
         "hero_card": -10, "xinwu": 25, "bingjian": 30, "xingnang": 10, "skill": 50,
         "battle": -10, "enhance_per": 5, "copy_per": 5,
         "random_attr_per": 30, "all_attr_per": 100,
@@ -759,6 +759,10 @@ def _st_score_core(t, W):
     skip = set()
     t = _st_text(t)
 
+    # 失去全部太平百钱：直接一票否决（固定 W["money_all"]，默认 -1000），不再叠加其它加减分
+    if "失去全部太平百钱" in t:
+        return W["money_all"], [f"失去全部太平百钱={W['money_all']:+d}（一票否决）"], {"失去全部", "失去"}
+
     # 所有属性 +N
     for m in re.finditer(r"(?:所有战役属性|所有属性)\+" + _ST_NUM, t):
         n = int(m.group(1))
@@ -813,12 +817,7 @@ def _st_score_core(t, W):
         skip.add("失去")
     t = re.sub(r"(?:失去|扣除|受到)" + _ST_NUM + r"点?体力|体力-" + _ST_NUM, "", t)
 
-    # 太平百钱
-    if "失去全部太平百钱" in t:
-        s += W["money_all"]
-        det.append(f"失去全部太平百钱={W['money_all']:+d}")
-        skip |= {"失去全部", "失去"}
-        t = t.replace("失去全部太平百钱", "")
+    # 太平百钱（「失去全部太平百钱」已在函数开头按一票否决直接返回）
     if "失去一半太平百钱" in t:
         s += W["money_half"]
         det.append(f"失去一半太平百钱={W['money_half']:+d}")
@@ -952,23 +951,21 @@ def _st_parse_table(sheets):
 
     # 选项索引：事件节点二级 + 福袋全部选项
     opt_index = {}
-    for g in nodes:
-        for o in g["opts"]:
-            k = _st_norm(o["text"])
-            if not k:
-                continue
-            opt_index.setdefault(k, []).append((o["score"], o["text"], "node"))
-    for it in fubai["flat"]:
-        k = _st_norm(it["text"])
+    opt_index_bare = {}
+    for src_items in ([{"text": o["text"], "score": o["score"], "src": "node"}
+                       for g in nodes for o in g["opts"]]
+                      + [{"text": it["text"], "score": it["score"], "src": "fubai"}
+                         for it in fubai["flat"]]):
+        raw_text = src_items["text"]
+        k = _st_norm(raw_text)
         if not k:
             continue
-        opt_index.setdefault(k, []).append((it["score"], it["text"], "fubai"))
-    # 去掉【标题】后的索引（给 OCR 丢标题时兜底）
-    opt_index_bare = {}
-    for k, entries in opt_index.items():
-        bare = re.sub(r"^【[^】]*】", "", k)
+        entry = (src_items["score"], raw_text, src_items["src"])
+        opt_index.setdefault(k, []).append(entry)
+        # 去掉开头【标题】后的索引（给 OCR 只读到说明、没读到标题时兜底）
+        bare = _st_norm(re.sub(r"^【[^】]*】\s*[：:]?\s*", "", raw_text))
         if bare and bare != k:
-            opt_index_bare.setdefault(bare, []).extend(entries)
+            opt_index_bare.setdefault(bare, []).append(entry)
 
     node_by_key = {}
     node_by_name = {}
@@ -1015,7 +1012,11 @@ def _st_lookup_option(tab, text):
     hit = _st_pick_entry(tab["opt_index"].get(key), None, None)
     if hit:
         return hit
-    bare = re.sub(r"^【[^】]*】", "", key)
+    # OCR 只读到说明、没读到【标题】：按去标题索引再查一次（表里同一条说明分值不一致时视为歧义）
+    hit = _st_pick_entry(tab["opt_index_bare"].get(key), None, None)
+    if hit:
+        return hit
+    bare = _st_norm(re.sub(r"^【[^】]*】\s*[：:]?\s*", "", raw))
     if bare and bare != key:
         hit = _st_pick_entry(tab["opt_index_bare"].get(bare), None, None)
         if hit:
