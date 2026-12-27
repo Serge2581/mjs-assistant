@@ -63,6 +63,7 @@ from weights import (  # noqa: E402
     DEFAULT_WEIGHTS, WEIGHTS_META, load_presets, load_weights,
     preset_apply, preset_delete, preset_save, reset_weights, save_weights,
 )
+import scoreboard as SB  # noqa: E402  （千里选点偏好：读写《赠礼节点选择评分表.xlsx》）
 
 
 def _now() -> str:
@@ -132,8 +133,32 @@ class App:
         self._wr_msg = ""
         self._wr_pos = 0
         self._load_profile()
+        self.sync_score_table()
 
     # ------------------------------------------------------------ 持久化
+    def score_values(self, task_name: str = SB.TASK_NAME) -> dict:
+        """当前任务参数（interface 默认值 + profile 已保存值），供评分表同步/回显用。"""
+        task = self.itf.task(task_name)
+        vals = dict(self.itf.default_values(task)) if task else {}
+        vals.update(self.values.get(task_name) or {})
+        return vals
+
+    def sync_score_table(self, values: dict | None = None):
+        """把前台参数里的黑名单 / 优先名单 / 朏朏序列同步到评分表；失败只记日志不打断操作。"""
+        try:
+            vals = self.score_values() if values is None else values
+            res = SB.sync_from_values(vals)
+            ch = (res or {}).get("changed") or []
+            if ch:
+                self._on_log("info", "[评分表] 已同步：" + "；".join(ch[:6]) + ("…" if len(ch) > 6 else ""))
+            return res
+        except Exception as exc:  # noqa: BLE001
+            try:
+                self._on_log("warn", f"[评分表] 同步失败：{exc}")
+            except Exception:
+                pass
+            return None
+
     def _load_profile(self):
         try:
             with open(PROFILE_PATH, "r", encoding="utf-8") as fp:
@@ -340,6 +365,10 @@ class App:
         for t in self.itf.tasks:
             opts = []
             for o in t.options:
+                # hidden：不在任务卡设置区显示（黑名单 / 朏朏设置统一在「千里选点偏好」页维护），
+                # 但仍保留在 task.options 里，default_values / build_override 照常注入给 agent。
+                if getattr(o, "hidden", False):
+                    continue
                 opts.append(
                     {
                         "name": o.name,
@@ -460,6 +489,16 @@ class App:
         if persist:
             self.values[task.name] = dict(values)
             self._save_profile()
+        # 2026-12-27：脚本/API 直接调用 /api/start 时若传空或部分 values，
+        # 先用界面保存值补齐，避免未传的开关静默回落 interface.json 的 default_case
+        # （曾导致界面「黄金转盘=关」，但空 values 启动时按默认「开」抽了转盘）。
+        saved = self.values.get(task.name) or {}
+        if saved:
+            values = {**saved, **(values or {})}
+        if task.name == SB.TASK_NAME:
+            full = self.score_values(task.name)
+            full.update(values or {})
+            self.sync_score_table(full)
         override = self.itf.build_override(task, values)
         self._remind_xinwu_lib_half()
         self._order_params = {}
@@ -775,6 +814,41 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return {}
 
+    # -------------------------------------------------------- 千里选点偏好（评分表联动）
+    def _score_get(self):
+        try:
+            vals = self.app.score_values()
+            self.app.sync_score_table(vals)
+            return self._json(SB.score_payload(vals))
+        except SB.ScoreTableError as e:
+            return self._json({"ok": False, "error": str(e)}, 409)
+        except Exception as e:  # noqa: BLE001
+            return self._json({"ok": False, "error": str(e)}, 500)
+
+    def _score_post(self, body: dict):
+        try:
+            if body.get("preset"):
+                p = body["preset"]
+                action = p.get("action", "save")
+                slot = p.get("slot")
+                if action == "save":
+                    rows = SB.preset_save(slot, p.get("name"), p.get("weights"))
+                elif action == "apply":
+                    rows = SB.preset_apply(slot)
+                elif action == "delete":
+                    rows = SB.preset_delete(slot)
+                else:
+                    raise ValueError("未知预设操作：" + str(action))
+                return self._json({"ok": True, "presets": rows, "weights": SB.read_weights()})
+            w = SB.reset_weights() if body.get("reset") else SB.save_weights(body.get("weights") or {})
+            return self._json({"ok": True, "weights": w, "presets": SB.load_presets()})
+        except ValueError as e:
+            return self._json({"ok": False, "error": str(e)}, 400)
+        except SB.ScoreTableError as e:
+            return self._json({"ok": False, "error": str(e)}, 409)
+        except Exception as e:  # noqa: BLE001
+            return self._json({"ok": False, "error": str(e)}, 500)
+
     # -------------------------------------------------------- 路由
     def do_GET(self):
         path = urlparse(self.path).path
@@ -783,14 +857,22 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/bootstrap":
             self.app.last_seen = time.time()   # 页面还在（刷新/重连）就看这个
             return self._json(self.app.bootstrap())
-        if path == "/api/weights":
-            return self._json({
-                "ok": True,
-                "weights": load_weights(),
-                "default": dict(DEFAULT_WEIGHTS),
-                "meta": WEIGHTS_META,
-                "presets": load_presets(),
-            })
+        if path in ("/api/weights", "/api/score"):
+            return self._score_get()
+        if path == "/api/score/feifei":
+            try:
+                vals = self.app.score_values()
+                boost = SB._normalize_boost(vals.get("node_feifei_boost"))
+                return self._json({"ok": True, "boost": boost, "feifei": {"boost": boost}})
+            except Exception as e:  # noqa: BLE001
+                return self._json({"ok": False, "error": str(e)}, 400)
+        if path == "/api/score/blacklist":
+            vals = self.app.score_values()
+            return self._json({"ok": True, "blacklist": {
+                k: str(vals.get(k, "") or "")
+                for k in ("block_xinwu", "block_chiyuan", "block_zizhu",
+                          "block_manu_skills", "block_battle_heroes")
+            }})
         if path == "/api/pick":
             return self._json(self.app.pick_state())
         if path == "/api/wr":
@@ -836,31 +918,50 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True})
         if path == "/api/restart_agent":
             return self._json(self.app.restart_agent())
-        if path == "/api/weights":
+        if path in ("/api/weights", "/api/score"):
+            return self._score_post(body)
+        if path == "/api/score/feifei":
             try:
-                if body.get("preset"):
-                    p = body["preset"]
-                    action = p.get("action", "save")
-                    slot = p.get("slot")
-                    if action == "save":
-                        rows = preset_save(slot, p.get("name"), p.get("weights"))
-                    elif action == "apply":
-                        rows = preset_apply(slot)
-                    elif action == "delete":
-                        rows = preset_delete(slot)
-                    else:
-                        raise ValueError("未知预设操作：" + str(action))
-                    return self._json({"ok": True, "presets": rows, "weights": load_weights()})
-                w = reset_weights() if body.get("reset") else save_weights(body.get("weights") or {})
-                return self._json({"ok": True, "weights": w, "presets": load_presets()})
-            except ValueError as e:
-                return self._json({"ok": False, "error": str(e)}, 400)
+                cur_vals = self.app.score_values()
+                boost = (SB._normalize_boost(body.get("boost"))
+                         if "boost" in body else SB._normalize_boost(cur_vals.get("node_feifei_boost")))
+                # 先写表格说明，再写 profile；表格被占用时不改 profile。拿取顺序固定 先战斗后商店（N=0 即 战斗→商店）
+                SB.write_feifei_note(boost)
+                tv = self.app.values.setdefault(SB.TASK_NAME, {})
+                tv["node_feifei_seq"] = SB._FEIFEI_SEQ_FIXED
+                tv["node_feifei_boost"] = str(boost)
+                self.app._save_profile()
+                return self._json({"ok": True, "boost": boost, "feifei": {"boost": boost}})
+            except (ValueError, SB.ScoreTableError) as e:
+                return self._json({"ok": False, "error": str(e)}, 409 if isinstance(e, SB.ScoreTableError) else 400)
+            except Exception as e:  # noqa: BLE001
+                return self._json({"ok": False, "error": str(e)}, 500)
+        if path == "/api/score/blacklist":
+            allowed = ("block_xinwu", "block_chiyuan", "block_zizhu",
+                       "block_manu_skills", "block_battle_heroes")
+            patch = {k: str(body.get(k, "") or "") for k in allowed if k in body}
+            vals = self.app.score_values()
+            try:
+                # 先把表格同步成功，再落 profile；表格被占用时不让两处不一致
+                merged = dict(vals)
+                merged.update(patch)
+                res = SB.sync_from_values(merged)
+                self.app.values.setdefault(SB.TASK_NAME, {}).update(patch)
+                self.app._save_profile()
+                return self._json({"ok": True, "blacklist": {k: str(merged.get(k, "") or "") for k in allowed},
+                                   "changed": (res or {}).get("changed") or []})
+            except SB.ScoreTableError as e:
+                return self._json({"ok": False, "error": str(e)}, 409)
+            except Exception as e:  # noqa: BLE001
+                return self._json({"ok": False, "error": str(e)}, 500)
         if path == "/api/save":
             task = body.get("task", "")
             values = body.get("values")
             # 空对象不写盘：宁可保持原样，也不能把用户设置清空
             if task and isinstance(values, dict) and values:
                 self.app.values[task] = dict(values)
+                if task == SB.TASK_NAME:
+                    self.app.sync_score_table(self.app.score_values(task))
                 try:
                     self.app._save_profile()
                 except Exception as e:          # noqa: BLE001

@@ -1,0 +1,31 @@
+# agent/modules — 功能模块（v3.4.0 起，当前 v3.4.3）
+
+`agent/main.py` 只保留**核心调度**：导入、路径、版本号、`_load_agent_modules()`。
+其余代码按功能拆在这里，加载器按文件名顺序把 `NN_xxx.py` 执行进 main 的命名空间
+（同一 globals），所以模块之间可直接互相调用、共享全局变量，**不需要 import**。
+
+| 文件 | 内容 |
+|---|---|
+| 01_core_gift_stash.py | 停止信号、全局状态、驰援档位、通用辅助、赠礼黑名单/优先级、信物背包与仓库 |
+| 02_qilin.py | 麒麟扫荡 |
+| 03_feifei_ocr_bag.py | 朏朏选项、OCR 结果缓存、战斗内做日常/十常侍/买行囊、层数读取、自动整理背包 |
+| 04_shop_close_attr.py | 关店回地图、武将详情面板、武将信息属性记录 |
+| 05_ocr_popup_redpacket.py | 放大 OCR、太平百钱门限、选将、弹窗兜底、自动抢红包 |
+| 06_pet_mapnode.py | 切换宠物、地图节点防「点了没反应」、地图选点权重 |
+| 07_qianqi_watchdog.py | 千骑凌雪、战斗卡死看门狗 |
+| 08_node_avoid_heroes.py | 地图人像节点、避曹操/虞姬、按速度筛选、神秘修仙女 |
+| 09_event_fire_daily.py | 事件三选一、火堆三选一、开始挑战、千里单骑守护、每日日常、主城红点、登录页弹窗恢复 |
+| 10_gongxing_guiyin.py | 龚行天罚、伙伴头像模板、亲率武将、自动归隐 |
+| 11_liuhe_legacy.py | 六合品阶、合并保留的旧功能、优先级标准（第二份） |
+| 12_watchdog_fire_fubai.py | 层数/弹窗（第二份）、地图页空转看门狗、火堆休息、福袋分支 |
+| 13_fubai_cache_ocr.py | 地图主页血量/背包缓存、福袋事件全屏 OCR 采集 |
+| 14_score_table.py | 评分表只读引擎（赠礼节点选择评分表.xlsx）：赠礼四类分值/动态与黑名单、事件节点一级/二级、福袋、兜底关键字引擎、朏朏拿取序列。纯标准库，可离线 import 测试；对外 `st_*` 函数 |
+| 15_score_bridge.py | 评分表接线层（v3.4.1 / v3.4.3 更新）：把 14 的引擎接到 `_option_score`、赠礼 `_reward_prio`、地图 `_load_weights` 的 node_*、朏朏 `_feifei_pick_choice`、福袋 `FUBAI_EVENTS[*].pick` 五个入口；`MJS_SCORE_ENGINE=legacy` 可一键回退旧逻辑。朏朏节点权重统一 `node_feifei`（10），面板拿取顺序先战斗后商店（N=0 即 战斗→商店；N≥1 伙伴×N→战斗→商店；`MJS_FEIFEI_SEQ` 仅测试用），先拿 N 次提权读 profile `node_feifei_boost`（评分页「朏朏选取设置」可改）；伙伴 3 次 + 战斗降低 1 次 + 商店 9 折 1 次全部拿完后权重降为 0（`_feifei_rewards_done()`） |
+| 16_pick_log.py | 每局拿取记录（v3.4.3）：包装 `_reset_gift_state` / `_gift_mark` / `_mark_xinwu_stash` / `_chiyuan_remember` / `FeifeiPick.run`，每局开始生成 run，拿到赠礼奖励 / 信物 / 驰援 / 朏朏都追加到 `studio/logs/拿取记录.jsonl`（一行一条 JSON）；`_pick_log_add("战令", ...)` 可继续接战令/事件；`_pick_log_snapshot()` / `_pick_log_has(kind, item)` 给局内逻辑查询。`MJS_PICK_LOG` 可覆盖落盘路径 |
+
+## 协作 / 发版约定
+- **只提交增量文件**：改哪块就只交哪个 `NN_xxx.py`，不要整包覆盖；新功能加新文件（序号往后排）。
+- **不要改已有文件名和序号**（加载顺序 = 文件名排序）。
+- 版本号：只改模块/补丁 → 末位 +1（3.4.0 → 3.4.1）；改 `main.py` 核心调度 → 第二位 +1（3.4.x → 3.5.0）。
+- **评分表接入开关**：默认 `MJS_SCORE_ENGINE=table`；设 `MJS_SCORE_ENGINE=legacy` 重启即完全退回旧 weights.json / 旧静态分。
+- Release 只发补丁包（本次改动的 `agent/modules/xx.py` + 需要的 studio 文件）。

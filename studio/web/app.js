@@ -17,6 +17,9 @@ const S = {
   weightsMeta: [],
   weightsDefault: {},
   weightsPresets: [],
+  scoreFeifei: { boost: 0 },
+  scoreBlacklist: {},
+  scoreRecords: { run: "", started: "", items: [] },
   activePresetSlot: (() => {
     try { return Number(localStorage.getItem("mjsWeightsSlot")) || 0; } catch (e) { return 0; }
   })(),
@@ -60,6 +63,7 @@ async function init() {
   openStream();
   pollFrame();
   setInterval(tickTimer, 1000);
+  if (location.hash === "#score") openWeightsPage();   // 支持 #score 直达「千里选点偏好」
 }
 
 /* ---------------------------------------------------------------- 任务列表 */
@@ -105,7 +109,8 @@ function selectTask(name) {
 /* ---------------------------------------------------------------- 二级页面：事件选项权重 */
 let weightsSaveTimer = null;
 
-function openWeightsPage() {
+async function openWeightsPage() {
+  await commitSave();     // 先把主表单里还没提交的改动落盘，避免旧黑名单/旧名单盖掉表格
   $("#weightsPage").classList.remove("hidden");
   loadWeights();
 }
@@ -116,15 +121,24 @@ function closeWeightsPage() {
 
 async function loadWeights() {
   try {
-    const d = await fetch("/api/weights").then((r) => r.json());
+    const d = await fetch("/api/score").then((r) => r.json());
+    if (!d.ok) throw new Error(d.error || "读取评分表失败");
     S.weights = d.weights || {};
     S.weightsDefault = d.default || {};
     S.weightsMeta = d.meta || [];
     S.weightsPresets = d.presets || [];
+    S.scoreFeifei = d.feifei || { boost: 0 };
+    S.scoreBlacklist = d.blacklist || {};
+    S.scoreRecords = d.records || { run: "", started: "", items: [] };
+    const meta = $("#scoreTableMeta");
+    if (meta && d.table) meta.textContent = `当前表：${d.table.name}`;
     renderPresets();
     renderWeights();
+    renderFeifei();
+    renderBlacklist();
+    renderPickRecords();
   } catch (e) {
-    toast("读取权重失败：" + e.message, "err");
+    toast("读取评分表失败：" + e.message, "err");
   }
 }
 
@@ -228,12 +242,16 @@ async function presetOp(action, slot, name) {
   }
 }
 
-const WEIGHTS_GROUPS = [
-  ["地图节点选择（特殊地点含朏朏统一按分比大小，默认战斗固定最前）", (k) => k.startsWith("node_"), "grid"],
-  ["战役属性（左列：属性增加，右列：属性减少）", (k) => k.startsWith("attr_"), "attr2"],
-  ["往牌堆加牌（战法 / 杀 / 易 / 行动 / 装备）", (k) => k.startsWith("deck_"), "grid"],
-  ["基础项", (k) => k.startsWith("option_"), "grid"],
-];
+function fallbackWeightGroup(key) {
+  if (key.startsWith("node_")) return "地图节点选择（事件节点表一级评分）";
+  if (key.startsWith("attr_")) return "战役属性（左列增加，右列减少）";
+  if (key.startsWith("hp_")) return "3 体力（每 1 点）";
+  if (key.startsWith("deck_")) return "4 牌堆加牌（每张）";
+  if (key.startsWith("option_money_")) return "5 太平百钱";
+  if (key.startsWith("cost_")) return "7 代价词（同一条取最重，不叠加）";
+  if (key === "option_veto_score") return "8 否决 / 黑名单（一律 −100）";
+  return "6 固定动作（每项）";
+}
 
 function makeWeightCard([key, label, def, lo, hi, desc]) {
   const cur = S.weights[key] ?? def;
@@ -258,7 +276,7 @@ function makeWeightCard([key, label, def, lo, hi, desc]) {
     S.weights[key] = Math.max(lo, Math.min(hi, Math.trunc(v)));
     refreshDefault();
     clearTimeout(weightsSaveTimer);
-    weightsSaveTimer = setTimeout(() => saveWeights(true), 500);
+    weightsSaveTimer = setTimeout(() => saveWeights(true), 600);
   };
   input.onkeydown = (e) => { if (e.key === "Enter") saveWeights(false); };
   return card;
@@ -267,19 +285,35 @@ function makeWeightCard([key, label, def, lo, hi, desc]) {
 function renderWeights() {
   const grid = $("#weightsGrid");
   grid.innerHTML = "";
-  WEIGHTS_GROUPS.forEach(([title, match, layout]) => {
-    const items = S.weightsMeta.filter(([key]) => match(key));
-    if (!items.length) return;
+  const order = [];
+  const groups = {};
+  S.weightsMeta.forEach((it) => {
+    const key = it[0];
+    let group = it[6] || "";
+    let layout = it[7] || "grid";
+    // 属性增加 / 属性减少合成一组：左列增加、右列减少
+    if (key.startsWith("attr_")) {
+      group = "战役属性（左列增加，右列减少）";
+      layout = "attr2";
+    }
+    if (!group) group = fallbackWeightGroup(key);
+    if (!groups[group]) {
+      groups[group] = { title: group, layout, items: [] };
+      order.push(group);
+    }
+    groups[group].items.push(it);
+  });
+  order.forEach((gname) => {
+    const g = groups[gname];
     const cap = document.createElement("div");
     cap.className = "w-group";
-    cap.textContent = title;
+    cap.textContent = g.title;
     grid.appendChild(cap);
-    if (layout === "attr2") {
-      // 第一列 8 项属性增加、第二列 8 项属性减少，一一对应
+    if (g.layout === "attr2") {
       const box = document.createElement("div");
       box.className = "w-attr-cols";
-      const adds = items.filter(([k]) => k.endsWith("_add"));
-      const subs = items.filter(([k]) => k.endsWith("_sub"));
+      const adds = g.items.filter(([k]) => k.endsWith("_add"));
+      const subs = g.items.filter(([k]) => k.endsWith("_sub"));
       [[adds, "属性增加"], [subs, "属性减少"]].forEach(([list, subTitle]) => {
         const col = document.createElement("div");
         col.className = "w-attr-col";
@@ -294,11 +328,117 @@ function renderWeights() {
     } else {
       const wrap = document.createElement("div");
       wrap.className = "w-subgrid";
-      items.forEach((it) => wrap.appendChild(makeWeightCard(it)));
+      g.items.forEach((it) => wrap.appendChild(makeWeightCard(it)));
       grid.appendChild(wrap);
     }
   });
   syncWeightsTheme();
+}
+
+/* 朏朏选取设置：只设「先拿几次」；拿取顺序固定 先战斗后商店（N=0 即 战斗→商店）（写 rules 表 + profile.node_feifei_boost） */
+function renderFeifei() {
+  const bst = $("#feifeiBoost");
+  if (!bst) return;
+  const f = S.scoreFeifei || {};
+  if (document.activeElement !== bst) bst.value = String(f.boost ?? 0);
+  if (!bst.dataset.bound) {
+    bst.dataset.bound = "1";
+    bst.onkeydown = (e) => { if (e.key === "Enter") saveFeifei(); };
+  }
+}
+
+async function saveFeifei() {
+  const bst = $("#feifeiBoost");
+  let boost = Number((bst && bst.value) || 0);
+  if (!Number.isFinite(boost)) boost = 0;
+  boost = Math.max(0, Math.min(3, Math.trunc(boost)));
+  clearTimeout(saveTimer); saveTimer = null; saveSnapshot = null;
+  try {
+    const r = await fetch("/api/score/feifei", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ boost }),
+    }).then((x) => x.json());
+    if (!r.ok) { toast("保存朏朏设置失败：" + (r.error || "未知错误"), "err"); return; }
+    S.scoreFeifei = { ...(S.scoreFeifei || {}), boost: r.boost ?? boost };
+    if (bst) bst.value = String(r.boost ?? boost);
+    updateTaskValue("node_feifei_boost", String(r.boost ?? boost));
+    toast(`朏朏设置已保存：先拿 ${r.boost ?? boost} 次伙伴概率（已写回评分表）`, "ok");
+  } catch (e) {
+    toast("保存朏朏设置失败：" + e.message, "err");
+  }
+}
+
+/* 最近一局拿取记录：只读展示 studio/logs/拿取记录.jsonl 里最后一局 */
+function renderPickRecords() {
+  const list = $("#pickRecordList");
+  const meta = $("#pickRecordMeta");
+  if (!list) return;
+  const r = S.scoreRecords || {};
+  const items = (r.items || []).filter((x) => x.kind && x.kind !== "局开始");
+  if (meta) meta.textContent = r.run ? `（${r.run} · 共 ${items.length} 条）` : "";
+  if (!items.length) {
+    list.innerHTML = `<div class="pick-record-empty">本局还没有拿取记录（开新局后每拿到信物 / 战令 / 朏朏 会记一条）</div>`;
+    return;
+  }
+  list.innerHTML = items.map((x) => {
+    const fl = x.floor ? `<span class="pr-floor">第${escapeHtml(String(x.floor))}层</span>` : "";
+    const ts = String(x.ts || "").slice(11, 19);
+    return `<div class="pr-row"><span class="pr-ts">${escapeHtml(ts)}</span>${fl}`
+      + `<span class="pr-kind">${escapeHtml(String(x.kind || ""))}</span>`
+      + `<span class="pr-item">${escapeHtml(String(x.item || ""))}</span>`
+      + (x.detail ? `<span class="pr-detail">${escapeHtml(String(x.detail))}</span>` : "")
+      + `</div>`;
+  }).join("");
+}
+
+/* 黑名单：保存后写回 profile + 同步评分表（赠礼命中格直接 -100） */
+function renderBlacklist() {
+  const b = S.scoreBlacklist || {};
+  const map = {
+    blkXinwu: "block_xinwu", blkZizhu: "block_zizhu", blkChiyuan: "block_chiyuan",
+    blkBattle: "block_battle_heroes", blkManu: "block_manu_skills",
+  };
+  Object.entries(map).forEach(([id, key]) => {
+    const el = $("#" + id);
+    if (el && document.activeElement !== el) el.value = b[key] || "";
+  });
+}
+
+async function saveBlacklist() {
+  const body = {
+    block_xinwu: ($("#blkXinwu").value || "").trim(),
+    block_zizhu: ($("#blkZizhu").value || "").trim(),
+    block_chiyuan: ($("#blkChiyuan").value || "").trim(),
+    block_battle_heroes: ($("#blkBattle").value || "").trim(),
+    block_manu_skills: ($("#blkManu").value || "").trim(),
+  };
+  clearTimeout(saveTimer); saveTimer = null; saveSnapshot = null;
+  try {
+    const r = await fetch("/api/score/blacklist", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }).then((x) => x.json());
+    if (!r.ok) { toast("保存黑名单失败：" + (r.error || "未知错误"), "err"); return; }
+    S.scoreBlacklist = r.blacklist || body;
+    renderBlacklist();
+    Object.entries(S.scoreBlacklist).forEach(([k, v]) => updateTaskValue(k, v));
+    const n = (r.changed || []).length;
+    toast(`黑名单已保存${n ? `，已同步评分表 ${n} 处（命中 -100）` : "（评分表已是最新）"}`, "ok");
+  } catch (e) {
+    toast("保存黑名单失败：" + e.message, "err");
+  }
+}
+
+function updateTaskValue(key, val) {
+  const t = S.tasks.find((x) => x.name === "无尽千里单骑");
+  if (!t) return;
+  t.values = { ...(t.values || {}), [key]: val };
+  if (S.current === "无尽千里单骑") {
+    S.values = { ...(S.values || {}), [key]: val };
+    renderForm(t);   // 主表单跟着刷新，避免旧值在下次自动保存时写回去
+  }
 }
 
 async function saveWeights(silent) {
@@ -310,16 +450,16 @@ async function saveWeights(silent) {
       body: JSON.stringify({ weights: S.weights }),
     }).then((res) => res.json());
     if (!r.ok) {
-      toast("保存权重失败：" + (r.error || "未知错误"), "err");
+      toast("保存评分失败：" + (r.error || "未知错误"), "err");
       return;
     }
     S.weights = r.weights || S.weights;
     S.weightsPresets = r.presets || S.weightsPresets;
     renderPresets();
     renderWeights();
-    if (!silent) toast("权重已生效，下一次事件判定即按新值", "ok");
+    if (!silent) toast("评分已写回评分表，下一次判定即按新值", "ok");
   } catch (e) {
-    toast("保存权重失败：" + e.message, "err");
+    toast("保存评分失败：" + e.message, "err");
   }
 }
 
@@ -339,7 +479,7 @@ async function resetWeights() {
     S.weightsPresets = r.presets || S.weightsPresets;
     renderPresets();
     renderWeights();
-    toast("已恢复默认权重", "ok");
+    toast("已恢复默认评分并写回评分表", "ok");
   } catch (e) {
     toast("恢复默认失败：" + e.message, "err");
   }
@@ -1256,6 +1396,9 @@ $("#importTaskFile").onchange = (e) => {
 $("#btnWeightsBack").onclick = closeWeightsPage;
 $("#btnWeightsReset").onclick = resetWeights;
 $("#btnWeightsSave").onclick = () => saveWeights(false);
+$("#btnFeifeiSave").onclick = saveFeifei;
+$("#btnBlacklistSave").onclick = saveBlacklist;
+$("#btnPickRecRefresh").onclick = loadWeights;
 $("#btnQuit").onclick = async () => {
   await commitSave();
   await fetch("/api/shutdown", { method: "POST" });

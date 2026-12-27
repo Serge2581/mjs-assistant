@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>名将杀助手</title>
 <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
-<link rel="stylesheet" href="/static/app.css?v=20261226iu" />
+<link rel="stylesheet" href="/static/app.css?v=20261227sc" />
 </head>
 <body>
 <div class="app">
@@ -110,7 +110,7 @@
               <button class="btn mini" id="btnImportTask" type="button" title="选择导出的 JSON 文件，一键恢复任务参数和权重设置（立即生效，无需重启）">导入配置</button>
             </div>
             <input type="file" id="importTaskFile" accept=".json,application/json" style="display:none" />
-            <button class="btn weights-entry" id="btnWeights" title="调整事件选项权重，改完立即生效">权重设置</button>
+            <button class="btn weights-entry" id="btnWeights" title="调整千里选点偏好（直接写回《赠礼节点选择评分表.xlsx》，改完立即生效）">千里选点偏好</button>
             <div class="panel-tag" id="taskEntry"></div>
           </div>
         </div>
@@ -181,20 +181,54 @@
   </main>
 </div>
 
-<!-- 二级页面：事件选项权重（从「千里总入口」任务卡旁的「权重」按钮进入） -->
+<!-- 二级页面：千里选点偏好（从「千里总入口」任务卡旁的「千里选点偏好」按钮进入） -->
 <div class="subpage hidden" id="weightsPage">
   <div class="subpage-bar">
     <button class="btn ghost" id="btnWeightsBack">← 返回</button>
-    <div class="subpage-title">事件选项权重</div>
+    <div class="subpage-title">千里选点偏好</div>
     <div class="subpage-actions">
-      <button class="btn mini" id="btnWeightsReset" title="把全部权重恢复为默认口径">恢复默认</button>
-      <button class="btn mini primary" id="btnWeightsSave" title="立即写入权重并生效">保存并立即生效</button>
+      <button class="btn mini" id="btnWeightsReset" title="把所有评分恢复为评分表默认口径（写回表格）">恢复默认</button>
+      <button class="btn mini primary" id="btnWeightsSave" title="立即写入评分表并生效">保存并立即生效</button>
     </div>
   </div>
   <div class="subpage-body">
     <div class="weights-intro">
-      改完自动保存，<b>不用停任务、不用重启助手</b>，下一次三选一 / 火堆 / 墨家选项判定就按新分值计算。
-      分值越高越优先；减分权重填到 −1000 及以下即一票否决；鼠标悬停每一项可看说明。
+      所有分值以 <b>《赠礼节点选择评分表.xlsx》</b> 为准：这里改完会<b>直接写回表格并立即生效</b>，不用停任务、不用重启助手。
+      统一 ±100 标尺：1 点杀伤 = 100 分、1 点速度 = 50 分；一票否决 / 黑名单 = −100；单项可超过 100；鼠标悬停每一项可看说明。
+      <span class="score-table-meta" id="scoreTableMeta"></span>
+    </div>
+    <div class="score-tools">
+      <div class="score-block" id="feifeiBlock">
+        <div class="score-block-title">朏朏选取设置（先拿几次伙伴概率）</div>
+        <div class="score-row">
+          <label class="score-lab" for="feifeiBoost">先拿几次伙伴概率</label>
+          <input class="score-input score-num" id="feifeiBoost" type="number" min="0" max="3" step="1" value="0" />
+          <button class="btn mini primary" id="btnFeifeiSave" type="button">保存</button>
+        </div>
+        <div class="field-hint"><b>0</b> = 不改优先级（朏朏地图权重就是表里的 10 分），面板直接按 <b>战斗 → 商店</b> 拿（先战斗后商店）；<b>1/2/3</b> = 本局前 N 次拿「伙伴技能触发概率 +8%」时，遇朏朏的权重临时提到 100 分，伙伴概率拿满 N 次后恢复 10 分，面板按 <b>伙伴×N → 战斗 → 商店</b> 拿（最多叠 3 次伙伴）。三项奖励（伙伴 3 次、战斗降低 1 次、商店 9 折 1 次）全部拿完后，朏朏权重自动降为 <b>0</b>，不再主动去。</div>
+      </div>
+      <div class="score-block" id="blacklistBlock">
+        <div class="score-block-title">黑名单（命中即 −100，保存后同步写回评分表）</div>
+        <div class="bl-grid">
+          <label>信物黑名单<input class="score-input" id="blkXinwu" type="text" spellcheck="false" placeholder="留空 = 无" /></label>
+          <label>资助黑名单<input class="score-input" id="blkZizhu" type="text" spellcheck="false" /></label>
+          <label>驰援黑名单<input class="score-input" id="blkChiyuan" type="text" spellcheck="false" /></label>
+          <label>战斗黑名单<input class="score-input" id="blkBattle" type="text" spellcheck="false" /></label>
+          <label>墨家制造黑名单<input class="score-input" id="blkManu" type="text" spellcheck="false" /></label>
+        </div>
+        <div class="score-row">
+          <button class="btn mini primary" id="btnBlacklistSave" type="button">保存黑名单并写回表格</button>
+          <div class="field-hint">多个名字用逗号分隔。赠礼三类（信物 / 资助 / 驰援）命中武将的《武将赠礼》评分格直接写 −100，移出后恢复原分；墨家 / 战斗黑名单同步写进《节点内计分规则》第 8 类说明。</div>
+        </div>
+      </div>
+    </div>
+    <div class="score-block wide" id="pickRecordBlock">
+      <div class="score-block-title">
+        最近一局拿取记录
+        <span class="pick-record-meta" id="pickRecordMeta"></span>
+        <button class="btn mini" id="btnPickRecRefresh" type="button" title="重新读取 studio/logs/拿取记录.jsonl">刷新</button>
+      </div>
+      <div class="pick-record-list" id="pickRecordList">还没有记录（每局开始后把拿到的信物 / 赠礼 / 驰援 / 朏朏 记到这里）</div>
     </div>
     <div class="presets-bar" id="weightsPresets"></div>
     <div class="weights-grid" id="weightsGrid"></div>
@@ -202,6 +236,6 @@
 </div>
 
 <div class="toast-wrap" id="toasts"></div>
-<script src="/static/app.js?v=20261226iu"></script>
+<script src="/static/app.js?v=20261227sj"></script>
 </body>
 </html>

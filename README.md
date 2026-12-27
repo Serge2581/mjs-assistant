@@ -2,7 +2,7 @@
 
 《名将杀》日常与「无尽千里单骑」自动化助手，基于图像识别（MaaFramework + RapidOCR / ONNX Runtime）与 ADB 控制 MuMu 模拟器。
 
-> 当前源码版本：**v3.3.1**（与 `interface.json` 一致）
+> 当前源码版本：**v3.4.1**（与 `interface.json` 一致）
 
 ## 关于本项目：全 AI 生成
 
@@ -38,7 +38,7 @@
 本仓库只包含**源码、流程配置和文档**，不包含体积较大的运行环境（Python 运行时、OCR 模型、第三方依赖库），完整可用版本请从 Releases 下载。
 
 ```
-agent/          自动化主逻辑（日常、千里单骑、战斗、活动等）
+agent/          自动化主逻辑（main.py 调度 + modules/ 功能模块：日常、千里单骑、战斗、活动等）
 resource/       流程 JSON、图片模板、题库与数据表（不含 OCR 模型，模型在发布包里）
 studio/         本地控制台（Web 界面 + 任务调度）
 interface.json  任务与选项配置

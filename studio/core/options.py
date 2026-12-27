@@ -41,6 +41,7 @@ class OptionSpec:
     pipeline_override: Dict[str, Any] = field(default_factory=dict)
     open_file: str = ""     # 非空时前端会显示「打开文件」按钮（相对项目根目录）
     inline_with: str = ""   # 非空时前端把本输入项并进同名开关那一行（如军令状上限并进允许使用军令状）
+    hidden: bool = False    # True：不在任务卡设置区显示（仍参与默认值 / pipeline_override 注入，由千里选点偏好页维护）
 
 
 @dataclass
@@ -142,6 +143,7 @@ class Interface:
             pipeline_override=opt.get("pipeline_override") or {},
             open_file=str(opt.get("open") or ""),
             inline_with=str(opt.get("inline_with") or ""),
+            hidden=bool(opt.get("hidden")),
         )
 
     def task(self, name: str) -> TaskSpec | None:
