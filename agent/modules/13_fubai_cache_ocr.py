@@ -590,13 +590,9 @@ DP_PROMPT_CANCEL = (725, 476)
 # （2026-12-11 实机逐点验证过），BACK 在地图页还会「结束本局」。
 DP_QIANLI_BACK = (1231, 88)
 
+# 注意：原来这里残留着旧单体 main.py 的 `if __name__ == "__main__": main()` 入口。
+# 模块是 exec 进 agent/main.py 的 globals（此时 __name__ 就是 "__main__"），
+# 加载到本模块就会立刻进入 main() 的 AgentServer.join() 阻塞，
+# 导致排在后面的 14_score_table / 15_score_bridge / 16_pick_log 根本没被加载。
+# 入口统一由 agent/main.py 在所有模块加载完之后调用。
 
-if __name__ == "__main__":
-    main()
-    # version = sys.argv[1]
-    # os_name = sys.argv[2]
-    # arch = sys.argv[3]
-    # install_maafw(os_name, arch)
-    # install_resource(version)
-    # install_chores()
-    # install_agent(os_name)

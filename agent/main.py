@@ -60,10 +60,20 @@ def _load_agent_modules():
     if not files:
         raise RuntimeError("agent/modules 为空：请检查安装包是否完整（补丁包漏发模块文件？）")
     g = globals()
+    prev_name = g.get("__name__")
     for fp in files:
         with open(fp, encoding="utf-8") as f:
             code = f.read()
-        exec(compile(code, fp, "exec"), g, g)
+        # 模块是被 exec 进 __main__ 的 globals：先改掉 __name__，
+        # 防止模块里残留的 `if __name__ == "__main__"` 提前执行（会阻塞后续模块加载）
+        g["__name__"] = "mjs_agent_module"
+        try:
+            exec(compile(code, fp, "exec"), g, g)
+        finally:
+            g["__name__"] = prev_name
 
 
 _load_agent_modules()
+
+if __name__ == "__main__":
+    main()
