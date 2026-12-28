@@ -747,11 +747,29 @@ def _pick_special_location(context, img, w, money=None, circles=None, use_cache=
     else:
         fx = fy = None
 
-    max_ev = max(int(w.get(k, 0)) for k, _l, _kw in NODE_EVENT_CATS)
+    max_ev = _map_event_max_weight(w)
+    cat_labels = {k: label for k, label, _a in NODE_EVENT_CATS}
     for c in circles:
         cx, cy, r = c[0], c[1], c[2]
+        # 战斗节点（圆下方白色交叉双剑角标）不是事件人像，不参与特殊地点池
+        try:
+            if _is_battle_circle(img, cx, cy, r):
+                continue
+        except Exception:  # noqa: BLE001
+            pass
+        # 自学习头像命中 → 直接用该类真实权重；未命中才退回「最高人像权重」试错路径
+        try:
+            cat_key, cat_sc = _map_event_recognize_circle(img, cx, cy, r)
+        except Exception:  # noqa: BLE001
+            cat_key, cat_sc = None, 0.0
+        if cat_key is not None:
+            ev_sc = _map_event_weight(cat_key, w)
+            ev_label = f"{cat_labels.get(cat_key, cat_key)}(头像{cat_sc},权重{ev_sc}分)"
+        else:
+            ev_sc = max_ev
+            ev_label = f"人像圆(最高人像权重{max_ev}分)"
         base_cands.append(_mk("portrait", None, (int(cx - r), int(cy - r), int(2 * r), int(2 * r)),
-                              max_ev, f"人像圆(最高人像权重{max_ev}分)"))
+                              ev_sc, ev_label))
 
     # 正分池：图标与人像同权竞争，只按分数高低与地图位置排
     pos = [c for c in base_cands if c["score"] >= 0]

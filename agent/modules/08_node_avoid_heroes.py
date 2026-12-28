@@ -2270,6 +2270,8 @@ class HandleMapEvent(CustomAction):
                 cx, cy, r, std = live[0]
                 _me_bump(cx, cy)
                 _map_event_last[0], _map_event_last[1] = cx, cy
+                # 留存点击前的干净地图帧，点开确认标题后供事件头像自学习
+                _map_event_click_ctx.update({"img": img, "cx": cx, "cy": cy, "r": r, "ts": time.time()})
                 print(f"[MapEvent] 点开 ({cx},{cy}) 第 {_me_tries(cx, cy)} 次")
                 _me_click(context, cx, cy)
                 items = _all_ocr(context)
@@ -2373,7 +2375,12 @@ class HandleMapEvent(CustomAction):
         w = _load_weights()
         cat_key, cat_label = _event_node_cat(title)
         if cat_key is not None:
-            sc = int(w.get(cat_key, 0))
+            # 点开确认标题归属 5 类后，从点击前干净帧自学习该类事件头像（战斗圆已由双剑角标排掉）
+            try:
+                _map_event_learn_from_click(cat_key)
+            except Exception as e:  # noqa: BLE001
+                print(f"[MapEventLearn] 学习异常（不影响主流程）：{e}")
+            sc = _map_event_weight(cat_key, w)
             skip = sc < 0
             if skip and _map_event_last[0]:
                 with _map_event_lock:
