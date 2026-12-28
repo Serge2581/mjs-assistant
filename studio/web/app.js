@@ -1399,6 +1399,7 @@ $("#btnSaveDev").onclick = saveDevice;
 $("#btnClear").onclick = () => { S.logs = []; $("#log").innerHTML = ""; };
 $("#onlyKey").onchange = (e) => { S.onlyKey = e.target.checked; rerenderLog(); };
 $("#btnWeights").onclick = openWeightsPage;
+$("#btnXinwuTable").onclick = openXinwuPage;
 $("#btnExportTask").onclick = exportTaskConfig;
 $("#btnImportTask").onclick = () => $("#importTaskFile").click();
 $("#importTaskFile").onchange = (e) => {
@@ -1639,5 +1640,348 @@ async function runConsoleCode() {
     status.className = "console-status err";
   }
 }
+
+/* ---------------------------------------------------------------- 二级页面：信物对照表编辑 */
+const xwEditor = {
+  items: [],          // [{item, hero, icon, iconData}]
+  aliases: [],        // [{key, val}]
+  builtin: {},        // 内置默认表（用来标来源：内置/已改/新增）
+  loading: false,
+  saving: false,
+};
+
+function openXinwuPage() {
+  $("#xinwuOwnerPage").classList.remove("hidden");
+  loadXinwuEditor();
+}
+
+function closeXinwuPage() {
+  $("#xinwuOwnerPage").classList.add("hidden");
+}
+
+async function loadXinwuEditor() {
+  if (xwEditor.loading) return;
+  xwEditor.loading = true;
+  try {
+    const d = await fetch("/api/xinwu_owner").then((r) => r.json());
+    if (!d.ok) {
+      toast(d.error || "读取信物对照表失败", "err");
+      $("#xwSummary").textContent = d.error || "读取失败";
+      $("#xwRowsBox").innerHTML = `<div class="xw-empty">${escapeHtml(d.error || "读取失败")}</div>`;
+      return;
+    }
+    const iconMap = d.icons || {};
+    xwEditor.items = (d.items || []).map((r) => ({ item: r.item, hero: r.hero, icon: iconMap[r.item] || "", iconData: "" }));
+    xwEditor.aliases = Object.entries(d.aliases || {}).map(([key, val]) => ({ key, val }));
+    xwEditor.builtin = d.builtin || {};
+    $("#xwSearch").value = "";
+    renderXinwuRows();
+    renderXwAliases();
+  } catch (e) {
+    toast("读取信物对照表异常：" + e.message, "err");
+  } finally {
+    xwEditor.loading = false;
+  }
+}
+
+function xwBadgeInfo(r) {
+  const k = (r.item || "").replace(/\s+/g, "");
+  const h = (r.hero || "").trim();
+  const inB = Object.prototype.hasOwnProperty.call(xwEditor.builtin, k);
+  if (!inB) return { text: "新增", cls: "b-new" };
+  if (xwEditor.builtin[k] !== h) return { text: "已改", cls: "b-mod" };
+  return { text: "内置", cls: "b-builtin" };
+}
+
+function updateXwSummary() {
+  const cur = new Set(xwEditor.items.map((r) => (r.item || "").replace(/\s+/g, "")).filter(Boolean));
+  let addN = 0, modN = 0;
+  cur.forEach((k) => {
+    const row = xwEditor.items.find((r) => (r.item || "").replace(/\s+/g, "") === k);
+    if (!row) return;
+    if (!Object.prototype.hasOwnProperty.call(xwEditor.builtin, k)) addN++;
+    else if (xwEditor.builtin[k] !== (row.hero || "").trim()) modN++;
+  });
+  let delN = 0;
+  Object.keys(xwEditor.builtin).forEach((k) => { if (!cur.has(k)) delN++; });
+  $("#xwSummary").innerHTML =
+    `当前显示全部对照共 <b>${xwEditor.items.length}</b> 条（相对内置表：新增 <b>${addN}</b> · 改内置 <b>${modN}</b> · 删内置 <b>${delN}</b>）`;
+}
+
+function renderXinwuRows() {
+  const kw = ($("#xwSearch").value || "").trim().toLowerCase();
+  const box = $("#xwRowsBox");
+  box.innerHTML = "";
+  const view = [];
+  xwEditor.items.forEach((r, i) => {
+    const text = ((r.item || "") + " " + (r.hero || "")).toLowerCase();
+    if (!kw || text.includes(kw)) view.push({ r, i });
+  });
+  if (!view.length) {
+    box.innerHTML = `<div class="xw-empty">${kw ? "没有匹配的信物或武将" : "对照表为空（点上方「+ 新增信物」添加）"}</div>`;
+    updateXwSummary();
+    return;
+  }
+  view.forEach(({ r, i }) => {
+    const row = document.createElement("div");
+    row.className = "xw-row";
+    const inItem = document.createElement("input");
+    inItem.type = "text";
+    inItem.value = r.item;
+    inItem.placeholder = "信物名（≤6字）";
+    inItem.spellcheck = false;
+    const inHero = document.createElement("input");
+    inHero.type = "text";
+    inHero.value = r.hero;
+    inHero.placeholder = "武将标准名，如 韩信";
+    inHero.spellcheck = false;
+    const badge = document.createElement("div");
+    badge.className = "c";
+    const paintBadge = () => {
+      const b = xwBadgeInfo(r);
+      badge.innerHTML = `<span class="xw-badge ${b.cls}">${b.text}</span>`;
+      updateXwSummary();
+    };
+    inItem.oninput = () => { r.item = inItem.value; paintBadge(); };
+    inHero.oninput = () => { r.hero = inHero.value; paintBadge(); };
+    paintBadge();
+
+    const delWrap = document.createElement("div");
+    delWrap.className = "c";
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "btn mini xw-del";
+    del.textContent = "删除";
+    del.onclick = () => {
+      xwEditor.items.splice(i, 1);
+      renderXinwuRows();
+    };
+    delWrap.appendChild(del);
+
+    const iconCell = document.createElement("div");
+    iconCell.className = "xw-icon-cell";
+    const prevBox = document.createElement("div");
+    prevBox.className = "xw-icon-prev";
+    const paintPrev = () => {
+      const src = r.iconData || (r.icon ? `/api/xinwu_owner/icon_preview?path=${encodeURIComponent(r.icon)}` : "");
+      prevBox.innerHTML = src ? `<img src="${src}" alt="" />` : `<span>无图标</span>`;
+    };
+    paintPrev();
+    const inIcon = document.createElement("input");
+    inIcon.type = "text";
+    inIcon.value = r.icon || "";
+    inIcon.placeholder = "图标路径（可选）";
+    inIcon.spellcheck = false;
+    inIcon.title = "可填助手目录内相对路径（如 resource/xinwu_tpl/象棋.png）或本机图片绝对路径；留空表示不用图标";
+    inIcon.oninput = () => { r.icon = inIcon.value; r.iconData = ""; };
+    inIcon.onchange = () => paintPrev();
+
+    const fileIn = document.createElement("input");
+    fileIn.type = "file";
+    fileIn.accept = "image/*";
+    fileIn.style.display = "none";
+    fileIn.onchange = () => {
+      const f = fileIn.files && fileIn.files[0];
+      if (!f) return;
+      const rd = new FileReader();
+      rd.onload = () => { r.iconData = String(rd.result || ""); paintPrev(); toast("图标已选好，点右上角「保存并生效」写入", "ok"); };
+      rd.readAsDataURL(f);
+    };
+    const pickBtn = document.createElement("button");
+    pickBtn.type = "button";
+    pickBtn.className = "btn mini";
+    pickBtn.textContent = "选图";
+    pickBtn.title = "从本机选一张信物图标图片（保存时自动复制到 resource/xinwu_tpl/）";
+    pickBtn.onclick = () => fileIn.click();
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "btn mini";
+    clearBtn.textContent = "×";
+    clearBtn.title = "清除这行的图标配置";
+    clearBtn.onclick = () => { r.icon = ""; r.iconData = ""; inIcon.value = ""; paintPrev(); };
+
+    iconCell.append(prevBox, inIcon, pickBtn, clearBtn, fileIn);
+    row.append(inItem, inHero, iconCell, badge, delWrap);
+    box.appendChild(row);
+  });
+  updateXwSummary();
+}
+
+function renderXwAliases() {
+  const box = $("#xwAliasList");
+  box.innerHTML = "";
+  xwEditor.aliases.forEach((a, i) => {
+    const row = document.createElement("div");
+    row.className = "xw-alias-row";
+    const inK = document.createElement("input");
+    inK.type = "text";
+    inK.value = a.key;
+    inK.placeholder = "别名 / OCR 错名";
+    inK.spellcheck = false;
+    inK.oninput = () => { a.key = inK.value; };
+    const inV = document.createElement("input");
+    inV.type = "text";
+    inV.value = a.val;
+    inV.placeholder = "标准武将名";
+    inV.spellcheck = false;
+    inV.oninput = () => { a.val = inV.value; };
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "btn mini xw-del";
+    del.textContent = "删除";
+    del.onclick = () => { xwEditor.aliases.splice(i, 1); renderXwAliases(); };
+    row.append(inK, inV, del);
+    box.appendChild(row);
+  });
+}
+
+async function saveXinwuEditor() {
+  if (xwEditor.saving) return;
+  const items = xwEditor.items.map((r) => ({
+    item: (r.item || "").replace(/\s+/g, ""),
+    hero: (r.hero || "").trim(),
+  })).filter((r) => r.item || r.hero);
+
+  const seen = new Set();
+  for (const r of items) {
+    if (!r.item) { toast("有信物行没填「信物名」", "err"); return; }
+    if (r.item.length > 6) { toast(`信物「${r.item}」超过 6 个字，目前只支持最多 6 字信物名`, "err"); return; }
+    if (!r.hero) { toast(`信物「${r.item}」还没填归属武将名`, "err"); return; }
+    if (seen.has(r.item)) { toast(`信物「${r.item}」重复了，请删掉重复行`, "err"); return; }
+    seen.add(r.item);
+  }
+  const aliases = {};
+  for (const a of xwEditor.aliases) {
+    const k = (a.key || "").trim(), v = (a.val || "").trim();
+    if (!k && !v) continue;
+    if (!k || !v) { toast("武将别名里有只填了一半的行", "err"); return; }
+    if (k.startsWith("_")) { toast(`别名「${k}」不能以下划线开头`, "err"); return; }
+    aliases[k] = v;
+  }
+
+  const iconsPayload = {};
+  const uploadsPayload = [];
+  for (const r of xwEditor.items) {
+    const it = (r.item || "").replace(/\s+/g, "");
+    if (!it || !items.some((x) => x.item === it)) continue;
+    const ic = (r.icon || "").trim();
+    if (ic) iconsPayload[it] = ic;
+    if (r.iconData) uploadsPayload.push({ item: it, data_b64: r.iconData });
+  }
+
+  xwEditor.saving = true;
+  $("#btnXwSave").disabled = true;
+  try {
+    const res = await fetch("/api/xinwu_owner", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ items, aliases, icons: iconsPayload, icon_uploads: uploadsPayload }),
+    }).then((r) => r.json());
+    if (!res.ok) {
+      toast(res.error || "保存对照表失败", "err");
+      return;
+    }
+    toast(`已保存 ${res.count} 条对照，助手 2~3 秒内自动生效（无需重启）`, "ok");
+    await loadXinwuEditor();
+  } catch (e) {
+    toast("保存异常：" + e.message, "err");
+  } finally {
+    xwEditor.saving = false;
+    $("#btnXwSave").disabled = false;
+  }
+}
+
+$("#btnXwBack").onclick = closeXinwuPage;
+$("#btnXwSave").onclick = saveXinwuEditor;
+$("#btnXwAdd").onclick = () => {
+  xwEditor.items.unshift({ item: "", hero: "", icon: "", iconData: "" });
+  $("#xwSearch").value = "";
+  renderXinwuRows();
+  const first = $("#xwRowsBox .xw-row input");
+  if (first) first.focus();
+};
+$("#btnXwReset").onclick = async () => {
+  if (!window.confirm("确定恢复为代码内置的信物对照表吗？你在对照表里新增、修改、删除的映射都会被还原（你的信物武将名单不受影响）。")) return;
+  const res = await fetch("/api/xinwu_owner", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "reset" }),
+  }).then((r) => r.json());
+  if (res.ok) {
+    toast("已恢复内置默认对照表，助手 2~3 秒内自动加载", "ok");
+    await loadXinwuEditor();
+  } else {
+    toast(res.error || "恢复失败", "err");
+  }
+};
+$("#btnXwOpenJson").onclick = async () => {
+  const res = await fetch("/api/open", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path: "resource/xinwu_owner.json" }),
+  }).then((r) => r.json());
+  if (!res.ok) toast(res.error || "打开文件失败", "err");
+};
+$("#btnXwAlias").onclick = () => $("#xwAliasBox").classList.toggle("hidden");
+$("#btnXwAddAlias").onclick = () => {
+  xwEditor.aliases.push({ key: "", val: "" });
+  renderXwAliases();
+};
+$("#xwSearch").addEventListener("input", renderXinwuRows);
+
+function showXwImportMsg(text, ok) {
+  const box = $("#xwImportMsg");
+  if (!text) { box.className = "xw-import-msg hidden"; box.textContent = ""; return; }
+  box.className = "xw-import-msg " + (ok ? "ok" : "err");
+  box.textContent = text;
+}
+
+$("#btnXwExport").onclick = () => {
+  showXwImportMsg("");
+  const a = document.createElement("a");
+  a.href = "/api/xinwu_owner/export";
+  a.download = "";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  toast("正在导出 Excel（含图标缩略图），请到浏览器下载目录查看", "ok");
+};
+
+$("#btnXwImport").onclick = () => {
+  const f = $("#xwExcelFile");
+  f.value = "";
+  f.click();
+};
+$("#xwExcelFile").addEventListener("change", async (e) => {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  showXwImportMsg("");
+  toast("正在解析并导入 Excel…");
+  try {
+    const dataUrl = await new Promise((resolve, reject) => {
+      const rd = new FileReader();
+      rd.onload = () => resolve(rd.result);
+      rd.onerror = () => reject(new Error("读取本地文件失败"));
+      rd.readAsDataURL(file);
+    });
+    const res = await fetch("/api/xinwu_owner/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ data_b64: String(dataUrl || "") }),
+    }).then((r) => r.json());
+    if (!res.ok) {
+      showXwImportMsg(res.error || "导入失败", false);
+      toast("导入未生效，请看页面里的具体行号错误", "err");
+      return;
+    }
+    const msg = `导入成功：新增 ${res.added} 条、更新 ${res.updated} 条、本次写入图标 ${res.icons} 个；当前对照表共 ${res.total} 条。助手约 2~3 秒内自动热加载，无需重启。`;
+    showXwImportMsg(msg, true);
+    toast("Excel 导入成功并已生效", "ok");
+    await loadXinwuEditor();
+  } catch (err) {
+    showXwImportMsg("导入异常：" + err.message, false);
+    toast("导入异常：" + err.message, "err");
+  }
+});
 
 init();

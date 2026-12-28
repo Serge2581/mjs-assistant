@@ -112,6 +112,9 @@
             </div>
             <input type="file" id="importTaskFile" accept=".json,application/json" style="display:none" />
             <button class="btn weights-entry" id="btnWeights" title="调整千里选点偏好（直接写回《赠礼节点选择评分表.xlsx》，改完立即生效）">千里选点偏好</button>
+            <div class="io-btns">
+              <button class="btn purple-entry" id="btnXinwuTable" type="button" title="打开信物表：直接增删改「信物名 → 归属武将」，保存后 2~3 秒生效">信物表</button>
+            </div>
             <div class="panel-tag" id="taskEntry"></div>
           </div>
         </div>
@@ -244,6 +247,50 @@
   </div>
 </div>
 
+<!-- 二级页面：信物对照表（从任务设置头部「信物表」按钮进入） -->
+<div class="subpage hidden" id="xinwuOwnerPage">
+  <div class="subpage-bar">
+    <button class="btn ghost" id="btnXwBack">← 返回</button>
+    <div class="subpage-title">信物对照表（信物名 ↔ 归属武将）</div>
+    <div class="subpage-actions">
+      <input type="text" id="xwSearch" class="xw-search" placeholder="搜索信物名 / 武将名…" spellcheck="false" />
+      <button class="btn mini" id="btnXwExport" type="button" title="下载 Excel（含信物、武将、图标路径、图标缩略图和别名 sheet）">导出 Excel</button>
+      <button class="btn mini" id="btnXwImport" type="button" title="导入改好的 .xlsx（支持单元格内嵌图标图片，合并覆盖同名项）">导入 Excel</button>
+      <input type="file" id="xwExcelFile" accept=".xlsx" style="display:none" />
+      <button class="btn mini" id="btnXwAlias" type="button" title="编辑武将别名（把 OCR 错名或攻略叫法映射到标准武将名）">武将别名</button>
+      <button class="btn mini" id="btnXwOpenJson" type="button" title="用记事本等默认程序打开 resource/xinwu_owner.json">打开 JSON 文件</button>
+      <button class="btn mini" id="btnXwReset" type="button" title="清空你的改动，恢复代码内置对照表">恢复内置默认</button>
+      <button class="btn mini primary" id="btnXwSave" type="button" title="立即写入 resource/xinwu_owner.json，助手 2~3 秒内自动加载">保存并生效</button>
+    </div>
+  </div>
+  <div class="subpage-body">
+    <div class="weights-intro">
+      这里改的是<b>信物名 → 归属武将</b>的对应关系（商店卡面只写信物名，靠这张表认出是谁的）。点<b>保存并生效</b>后写入
+      <code>resource/xinwu_owner.json</code>，运行中的助手约 <b>2~3 秒自动加载，不用停任务、不用重启</b>。<br>
+      <b>图标对照</b>（可选）：给信物配上图标图片后，商店标题小字 OCR 认错/认不出时会改在卡片图标区做模板匹配兜底。图标图片统一存到
+      <code>resource/xinwu_tpl/</code>；Excel 导出带图标缩略图；导入时直接贴新图最优先、改 C 列路径次之、清空路径即取消图标。<br>
+      注意：① 信物名请按游戏内显示填写，<b>最多 6 个字</b>；武将填<b>标准名</b>（如「甄宓」，写「甄姬」也会自动归一）。② 想让某武将的信物优先拿、优先留背包，还要在上面任务设置的<b>「信物武将」名单</b>里加上他的武将名。
+    </div>
+    <div class="xw-toolbar">
+      <div class="xw-summary" id="xwSummary">加载中…</div>
+      <button class="btn mini" id="btnXwAdd" type="button">+ 新增信物</button>
+    </div>
+    <div class="xw-import-msg hidden" id="xwImportMsg"></div>
+    <div class="panel xw-alias-box hidden" id="xwAliasBox">
+      <div class="xw-alias-head">武将别名（可选）：左边写错名 / 别名，右边写要统一成的标准武将名</div>
+      <div id="xwAliasList"></div>
+      <button class="btn mini" id="btnXwAddAlias" type="button">+ 加一条别名</button>
+    </div>
+    <div class="xw-table-head">
+      <div>信物名（商店 / 背包上显示的字）</div>
+      <div>归属武将（标准名）</div>
+      <div>图标对照（可选：缩略图 + 路径，点「选图」上传）</div>
+      <div class="c">来源</div>
+      <div class="c">操作</div>
+    </div>
+    <div class="xw-table-body" id="xwRowsBox"></div>
+  </div>
+
 <!-- 内置脱困规则小型编辑窗口 -->
 <div class="sh-modal-mask hidden" id="selfhealRulesModal">
   <div class="sh-modal-box">
@@ -303,6 +350,6 @@
 </div>
 
 <div class="toast-wrap" id="toasts"></div>
-<script src="/static/app.js?v=20261228pr2"></script>
+<script src="/static/app.js?v=20261228pr5xw"></script>
 </body>
 </html>
