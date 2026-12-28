@@ -267,7 +267,7 @@ def _feifei_rewards_done():
 def _feifei_current_weight(w=None):
     """返回 (boosted, weight_score)。
 
-    口径（v3.4.6）：
+    口径（v3.4.2）：
       · 三项奖励已全部拿完（伙伴 3 次 + 战斗降低 1 次 + 商店 9 折 1 次）→ 权重 0（不再主动去，也不提权）；
       · 未拿完：基础权重 node_feifei（表内 10）；「先拿几次」= 先拿几次**伙伴概率**：
         本局伙伴概率已拿次数 < N 时取 max(基础, 100)，伙伴拿满 N 次后恢复基础分。
