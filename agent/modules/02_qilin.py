@@ -795,82 +795,49 @@ def _on_map_page_cached(context, ttl=20.0):
     return ok
 
 
-_HAND_CHANGE_CANCEL_PT = (736, 413)
-
-
 @AgentServer.custom_recognition("probe_hand_change")
 class ProbeHandChange(CustomRecognition):
-    """换手牌弹窗：双按钮组/标题模板优先，严格问句 OCR 兜底（不误认初始手牌增减）。
+    """换手牌弹窗：「是否需要更换初始手牌？」（2026-11-01 14:09 实测坐标）。
 
-    BUG-14：复用 19 模块已移植的 _detect_hand_change（模板 + 严格问句 OCR），
-    并复用 MaaFW 本次候选扫描已截好的同一帧，免每轮重复截屏；
-    不再用宽泛的「初始手牌/更换+手牌」关键词误认「初始手牌增减」增益选项。
+    为什么不用 pipeline 原生 OCR：标题只有 20px、金色描边压在花纹底上，
+    原尺寸经常一个字都读不出来。一读不出来就轮到「打开作战面板」——
+    那个节点是 DirectHit 恒真，直接把面板点开、弹窗永远挂着不取消。
+    这里裁小图放大 4 倍再认，稳得多。
     """
 
     # 实测：标题 (536,336,209,20)，两个按钮 y≈402~426（更换在 544,414 / 取消在 735,414）
     ROI = (450, 300, 390, 100)
 
     def analyze(self, context, argv):
-        hit = _detect_hand_change(context, getattr(argv, "image", None))
-        if hit:
-            print(f"[Battle] 认到换手牌弹窗（{hit[1]}）→ 点取消")
-            return hit[0]
+        for t, _box in _ocr_up(context, self.ROI, zoom_h=400):
+            s = (t or "").replace(" ", "")
+            if "初始手牌" in s or "更换初始" in s or ("更换" in s and "手牌" in s):
+                print(f"[Battle] 认到换手牌弹窗（{s}）→ 点取消")
+                return [1, 1, 1, 1]
         return None
 
 
-@AgentServer.custom_action("cancel_hand_change")
-class CancelHandChange(CustomAction):
-    """点换牌弹窗「取消」后复查是否关闭，没关再点（最多 4 次）；异常不外抛。"""
-
-    def run(self, context: Context, argv: CustomAction.RunArg) -> bool:
-        try:
-            for attempt in range(1, 5):
-                hit = _detect_hand_change(context)
-                if not hit:
-                    if attempt > 1:
-                        print(f"[Battle] 换手牌弹窗已关闭（第 {attempt - 1} 次点击生效）")
-                    return True
-                if _stopping():
-                    return True
-                if attempt == 1:
-                    # 2026-12-26 用户口径：随机抖动加在「认到换手牌 → 点取消」这一步，
-                    # 基准 0.5s、上下波动约 ±0.25s（0.25~0.75s），模拟人看清弹窗后的反应。
-                    time.sleep(random.uniform(0.25, 0.75))
-                context.tasker.controller.post_click(
-                    *_jitter_pt(_HAND_CHANGE_CANCEL_PT, 4)).wait()
-                time.sleep(0.3)
-            hit = _detect_hand_change(context)
-            if hit:
-                print(f"[Battle] ⚠ 连点 4 次换手牌取消仍未关闭（{hit[1]}），交回主流程继续接管")
-            else:
-                print("[Battle] 换手牌弹窗已关闭")
-            return True
-        except Exception as e:  # noqa: BLE001
-            print(f"[Battle] 取消换手牌动作异常（已忽略并交回流程）：{e}")
-            return True
-
-
 def _cancel_hand_change_after_ten(context, tag="TenReward"):
-    """十常侍蛊惑面板关掉后，若弹出「是否需要更换初始手牌？」→ 精准认到才点「取消」。
+    """十常侍战斗触发后若弹出「是否需要更换初始手牌？」→ 点「取消」。
 
-    BUG-14：旧版「未认到也按惯例盲点 (736,413)」在选完蛊惑直接回地图时会误点地图。
-    现改为复用 _detect_hand_change（双按钮/标题模板 + 严格问句 OCR），最多轮询等 4 秒：
-    认到才交给 CancelHandChange 点击并复查；认不到不盲点，直接交回 pipeline 兜住。
+    2026-12-24 修正：旧版「未认到也盲点一次 (736,413)」在选完蛊惑直接回地图时会误点地图，
+    现在必须先 OCR 认到换手牌弹窗（标题或「取消」按钮）才点，没弹窗只打日志不动屏幕。
     """
-    try:
-        deadline = time.time() + 4.0
-        while time.time() < deadline:
-            if _stopping():
-                return
-            hit = _detect_hand_change(context)
-            if hit:
-                print(f"[{tag}] 蛊惑结束 → 认到换手牌弹窗（{hit[1]}），点取消")
-                CancelHandChange().run(context, None)
-                return
-            time.sleep(min(0.35, max(0.05, deadline - time.time())))
-        print(f"[{tag}] 蛊惑结束 4 秒内未认到换手牌弹窗 → 不盲点，交回 pipeline")
-    except Exception as e:  # noqa: BLE001
-        print(f"[{tag}] 蛊惑后换牌检查异常（已忽略，交回 pipeline）：{e}")
+    time.sleep(_jitter(0.5))
+    clicked = False
+    for _ in range(3):
+        pt = _ten_hand_change_cancel_pt(context)
+        if pt is None:
+            if clicked:
+                print(f"[{tag}] 换手牌弹窗已关闭 ✓")
+            else:
+                print(f"[{tag}] 未看到换手牌弹窗，不盲点取消")
+            return
+        cx, cy, seen = pt
+        print(f"[{tag}] 认到换手牌弹窗（{seen[:20]}）→ 点取消 @({cx},{cy})")
+        context.tasker.controller.post_click(*_jitter_pt((cx, cy), 5)).wait()
+        clicked = True
+        time.sleep(_jitter(0.7))
 
 
 def _battle_menu_state(context, image):
@@ -926,17 +893,6 @@ class BattlePanelNeeded(CustomRecognition):
             return None
         if EnsureTuoguan.active_on(context, img):
             print("[Battle] 已是托管状态 → 不打开作战面板（避免菜单遮住离开中提示）")
-            return None
-        # 菜单已展开且托管按钮就绪时，不再点 (1224,80) 把面板收起，直接让位给「托管」补点
-        if _battle_menu_state(context, img) == "ready":
-            return None
-        # 2026-12-28（托管面板不收回加固补全）：(1224,80) 是开/关 toggle，面板已展开但
-        # 托管按钮暂未就绪（技能弹窗顶住 / 渲染慢）时若再点一次，会把刚展开的面板收起，
-        # 下一轮再点开，形成「接替操作↔打开作战面板」数分钟空转（17:05~17:15 实测
-        # battle_panel_needed 103/103 命中、battle_auto_ready 仅 2/216 就绪）。
-        # 此时保持面板展开、不再点 (1224,80)，让位给战斗流程等弹窗消失后补点托管。
-        if _match(_canvas(img), "battle_menu_settings.png", (1110, 45, 90, 85), .76):
-            print("[Battle] 作战面板已展开但未就绪 → 不点 (1224,80) 收起菜单，保持展开让位托管")
             return None
         return tuple(int(v) for v in hit)
 
@@ -1144,20 +1100,8 @@ class EnsureTuoguan(CustomAction):
             _click_battle_over_prompt(context, frame, over)
             _dismiss_not_in_room(context)
             return False   # 直接交回 pipeline on_error 结算链，不再继续走「托管」
-        if _stopping():
+        if _stopping() or _battle_menu_state(context, frame) != "ready":
             return False
-        # 菜单被技能弹窗顶掉或吞点收起时，不静默退出让 pipeline 空转 ~20s：
-        # 当场复点右上角花形菜单把作战面板重新展开（保持菜单不收回），再继续补点托管。
-        if _battle_menu_state(context, frame) != "ready":
-            if _battle_over_hint(context, frame):
-                return False
-            print("[Battle] 作战面板未展开 → 复点右上角菜单重新展开")
-            context.tasker.controller.post_click(1224, 80).wait()
-            time.sleep(0.45)
-            frame = _grab(context)
-            if _battle_menu_state(context, frame) != "ready":
-                print("[Battle] 复点菜单后仍未就绪，交回战斗流程")
-                return False
         total = len(self.BTN_CANDIDATES)
         # 2026-12-27 二轮提速（移植自 v3.2.16，09:18 复盘：落点 1 吞点后确认循环跑了 6.6s + 全屏 OCR 0.8s，落点 2 只用 0.3s）：
         # 前 1.2s 只做 6 次纯图标模板轮询（单次几毫秒、零 OCR），图标一亮立即返回；
@@ -1468,7 +1412,7 @@ def _try_rewards(context, name, rewards, blocked, tries, tidy_on=True):
     allowed = _allowed_rewards(name, rewards, blocked, tidy_on)
     if not allowed:
         return ""
-    return _click_until_gone(context, GIFT_REWARD_ROI, allowed, 0.5, tries, hero_name=name) or ""
+    return _click_until_gone(context, GIFT_REWARD_ROI, allowed, 0.5, tries) or ""
 
 
 # 选择赠礼
@@ -1486,25 +1430,12 @@ def _single_gift_pick(context):
     认得到就按优先级点；一个词都认不到也要点掉最长的那行，宁拿烂奖励也不能停在这页。
     """
     def _pick_and_close(want):
-        # OPT-5：短等 + 窄区域轮询（x320..960、y170..675，同时罩住「恭喜获得」标题和底部
-        # 「点击空白处关闭」），单次小区域 OCR 比全屏快一半以上；两轮（约 0.9s）都没见到弹窗就提前收工。
-        t0 = time.time()
-        deadline = t0 + 1.2
-        time.sleep(_jitter(0.35))
-        checks = 0
-        while True:
-            rest = _all_ocr(context, (320, 170, 640, 505))
-            checks += 1
-            close = next(((t, b) for t, b in rest if "点击空白" in t or "恭喜获得" in t), None)
-            if close:
-                _click_box(context, close[1])
-                time.sleep(_jitter(0.45))
-                break
-            if checks >= 2 and time.time() - t0 >= 0.85:
-                break
-            if time.time() >= deadline:
-                break
-            time.sleep(_jitter(0.12))
+        time.sleep(_jitter(1.8))
+        rest = _all_ocr(context)
+        close = next(((t, b) for t, b in rest if "点击空白" in t or "恭喜获得" in t), None)
+        if close:
+            _click_box(context, close[1])
+            time.sleep(_jitter(0.9))
         # 记账：单人物页也要记（标题是「仲谋赠礼」这种字，换成孙权的本名再记）。
         # 不记的话「孙权驰援拿完 → 优先级调低」这条永远判不出来。
         if hero and want != "兜底":
@@ -1555,6 +1486,32 @@ def _single_gift_pick(context):
     return ""
 
 
+def _gift_clear_update_popup(context):
+    """赠礼界面被「检测到有新资源可下载是否更新？」盖住（2026-12-29 实机）。
+
+    底部「请选择接受谁的赠礼」没被盖住时旧逻辑以为在正常赠礼页，反复点卡片底下
+    却全是遮罩 → 「没抢到」死循环。这里整屏 OCR 查更新弹窗：勾「本次登录不再提示」
+    （点那行字左边的小方框）+ 点「取消」（本次不更新，不影响游戏），返回是否处理过。
+    """
+    try:
+        items = _all_ocr(context) or []
+    except Exception:
+        return False
+    if not _has_popup(items):
+        return False
+    print("[Gift][Update] 资源更新提示盖住赠礼 → 勾「本次登录不再提示」并点「取消」（本次不更新）")
+    chk = next(((t, b) for t, b in items if "不再提示" in t), None)
+    if chk:
+        bx, by, bw, bh = chk[1]
+        _click_and_wait(context, (max(0, bx - 16), by + bh // 2 - 4, 8, 8))
+        time.sleep(_jitter(0.35))
+    cancel = next(((t, b) for t, b in (_all_ocr(context) or items) if "取消" in t), None)
+    if cancel:
+        _click_and_wait(context, cancel[1])
+    time.sleep(_jitter(0.6))
+    return True
+
+
 @AgentServer.custom_action("handle_gift_selection")
 class HandleGiftSelection(CustomAction):
     def run(self, context, argv):
@@ -1598,6 +1555,12 @@ class HandleGiftSelection(CustomAction):
         print(f"[{current_time}] [GiftAgent] 四类已齐（不再选）: {_done or '无'}")
 
         for outer in range(10):
+            # 2026-12-29 03:05 实机：赠礼界面被「检测到有新资源可下载是否更新？」提示框盖住，
+            # 底部的「请选择接受谁的赠礼」还能认到 → 旧逻辑跳过 popup 检查，反复点底下的
+            # 扶苏卡（全点在弹窗遮罩上）打「赠礼：扶苏 · 没抢到」，空转 3 分钟一直绕。
+            # 每一轮开头先整屏 OCR 查这类弹窗：勾「本次登录不再提示」+ 点「取消」（本次不更新）。
+            if _gift_clear_update_popup(context):
+                continue
             # 外层：验证赠礼界面是否还开着
             context.tasker.controller.post_screencap().wait()
             try:
@@ -1740,7 +1703,7 @@ class HandleGiftSelection(CustomAction):
                     context.tasker.controller.post_press_key(4).wait()
                     time.sleep(_jitter(0.8))
                     return True
-                got = _click_until_gone(context, GIFT_REWARD_ROI, rewards, 0.5, 12, hero_name=picked_name)
+                got = _click_until_gone(context, GIFT_REWARD_ROI, rewards, 0.5, 12)
                 # 不知道这个人算信物还是驰援，两边都记上；再按实际拿到的那类记账
                 with _claimed_cat1_lock:
                     _claimed_cat1.add(picked_name)
@@ -1762,10 +1725,10 @@ class HandleGiftSelection(CustomAction):
                 context.tasker.controller.post_press_key(4).wait()
                 time.sleep(_jitter(0.8))
                 return True
-            got = _click_until_gone(context, GIFT_REWARD_ROI, rewards, 0.5, 8, hero_name=title_name)
-            if not got and _click_until_gone(context, [531, 504, 220, 51], ["赠礼"], 0.5, 6, top_grace=0.0):
+            got = _click_until_gone(context, GIFT_REWARD_ROI, rewards, 0.5, 8)
+            if not got and _click_until_gone(context, [531, 504, 220, 51], ["赠礼"], 0.5, 6):
                 print(f"[{current_time}] [GiftAgent] fallback 选中赠礼")
-                got = _click_until_gone(context, GIFT_REWARD_ROI, rewards, 0.5, 10, hero_name=title_name)
+                got = _click_until_gone(context, GIFT_REWARD_ROI, rewards, 0.5, 10)
             if got and _reward_label(got) == "驰援":
                 _chiyuan_remember(title_name)
             if got and _reward_label(got) == "信物":
