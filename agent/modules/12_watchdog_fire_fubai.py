@@ -467,6 +467,7 @@ class MapStall(CustomRecognition):
         if _map_stall["last_call"] and now - _map_stall["last_call"] > 60:
             _map_stall["stage"] = 0
             _map_stall["prev"] = None
+            _map_stall["floor"] = None
             _map_progress[0] = now
         _map_stall["last_call"] = now
 
@@ -474,10 +475,19 @@ class MapStall(CustomRecognition):
         if img is None:
             return None
         # 只有地图页才有左侧「当前挑战：N层」，战斗/结算/弹窗一律不算空转
-        if _read_floor_cached(context, ttl=20) is None:
+        cur_floor = _read_floor_cached(context, ttl=20)
+        if cur_floor is None:
             return None
         if not _map_progress[0]:
             _map_progress[0] = now
+        # 2026-12-29 假阳性修复：层数变了 = 流程确实在推进。
+        # 只有商店/事件/福袋调了 _map_poke，战斗节点、赠礼、火堆都不调，
+        # 连续十几分钟只打战斗时 idle 会涨到 15 分钟误写 client_frozen.txt（12-29 02:11 实测：
+        # 当时 105→121 层一直在推，却报「地图空转 908s」）。层数变化照样算实质动作。
+        prev_floor = _map_stall.get("floor")
+        if prev_floor is not None and cur_floor != prev_floor:
+            _map_progress[0] = now
+        _map_stall["floor"] = cur_floor
 
         x0, y0, w, h = MAP_AREA
         sub = img[y0:y0 + h, x0:x0 + w]
