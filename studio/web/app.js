@@ -100,9 +100,8 @@ function selectTask(name) {
   $("#statusTask").textContent = task.name;
   // 只有「千里总入口」这套配置用到事件权重，其他任务隐藏入口
   $("#btnWeights").classList.toggle("hidden", (task.entry || "") !== "千里总入口");
-  // v3.2.4 按需只合并了前 4 项：「导出配置 / 导入配置」入口暂不开放，保持隐藏
-  // （对应后端接口与函数保留，后续要启用时把下面这行的 hidden 条件改回 task.name !== TASK_IO_NAME 即可）
-  $("#taskIoBtns").classList.add("hidden");
+  // 导入/导出配置目前只做「无尽千里单骑」
+  $("#taskIoBtns").classList.toggle("hidden", task.name !== TASK_IO_NAME);
   renderForm(task);
 }
 

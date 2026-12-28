@@ -52,9 +52,12 @@ body {
   border-bottom: 1px solid var(--line-soft);
   background: linear-gradient(180deg, rgba(26, 31, 42, 0.9), rgba(13, 15, 20, 0.6));
   backdrop-filter: blur(6px);
+  /* 窄窗口下顶栏不压缩文字，允许横向滚动而非竖排 */
+  overflow-x: auto;
+  overflow-y: hidden;
 }
 
-.brand { display: flex; align-items: center; gap: 11px; }
+.brand { display: flex; align-items: center; gap: 11px; flex: none; }
 
 .brand-mark {
   width: 34px; height: 34px;
@@ -66,17 +69,18 @@ body {
   box-shadow: 0 0 18px rgba(224, 177, 95, 0.09) inset;
 }
 
-.brand-title { font-size: 15px; font-weight: 600; letter-spacing: .3px; }
-.brand-sub { font-size: 11px; color: var(--dim); margin-top: 1px; letter-spacing: .4px; }
+.brand-title { font-size: 15px; font-weight: 600; letter-spacing: .3px; white-space: nowrap; }
+.brand-sub { font-size: 11px; color: var(--dim); margin-top: 1px; letter-spacing: .4px; white-space: nowrap; }
 
-.topbar-right { display: flex; align-items: center; gap: 10px; }
+.topbar-right { display: flex; align-items: center; gap: 10px; flex: none; }
 
 /* 顶栏快捷入口：胜率表 / 打开胜率表 / 打开选将胜率 */
-.topbar-left { display: flex; align-items: center; gap: 18px; min-width: 0; }
+.topbar-left { display: flex; align-items: center; gap: 18px; flex: none; }
 .quick {
   display: flex; align-items: center; gap: 8px;
   padding-left: 18px;
   border-left: 1px solid var(--line);
+  flex: none;
 }
 .quick-link {
   display: inline-flex; align-items: center; gap: 4px;
@@ -168,6 +172,9 @@ body {
   gap: 14px;
   padding: 14px 16px 16px;
   min-height: 0;
+  /* 窄窗口下三栏最小 1314px，允许横向滚动而非把中栏压扁 */
+  overflow-x: auto;
+  overflow-y: hidden;
 }
 
 .col-left, .col-mid, .col-right { min-height: 0; display: flex; flex-direction: column; gap: 10px; }
@@ -305,19 +312,19 @@ body {
   display: flex; align-items: flex-start; justify-content: space-between;
   padding: 14px 16px 6px;
   gap: 12px;
+  flex-wrap: wrap;
 }
 .panel-head.tight { align-items: center; padding: 12px 14px 8px; }
+.panel-head-left { flex: 0 1 auto; min-width: 0; }
 .panel-title { font-size: 13px; font-weight: 600; letter-spacing: .2px; }
-.panel-sub { margin-top: 3px; font-size: 11.5px; color: var(--dim); line-height: 1.55; max-width: 520px; }
+.panel-sub { margin-top: 3px; font-size: 11.5px; color: var(--dim); line-height: 1.55; max-width: 260px; }
 .panel-tag {
-  font-size: 10.5px;
+  flex: 1 1 auto; align-self: center;
+  text-align: center;
+  font-size: 20px; font-weight: 700; letter-spacing: 1px;
   color: var(--gold);
-  background: var(--gold-soft);
-  border: 1px solid rgba(224,177,95,.25);
-  border-radius: 6px;
-  padding: 2px 7px;
   white-space: nowrap;
-  font-family: ui-monospace, Consolas, monospace;
+  font-family: inherit;
 }
 
 /* ------------------------------------------------------------ 表单 */
@@ -643,21 +650,25 @@ body {
 .pick-hint { font-size: 10.5px; line-height: 1.55; color: var(--dim); }
 
 /* ------------------------------------------------------------ 任务设置头部的「权重设置」入口 */
-.panel-head-right { display: flex; align-items: center; gap: 10px; flex: none; }
-.weights-entry {
-  height: 30px; padding: 0 14px; border-radius: 8px;
-  font-size: 12.5px; font-weight: 600; font-family: inherit;
-  color: #9bc6ff; background: rgba(90, 156, 248, .15);
-  border: 1px solid rgba(90, 156, 248, .50);
-  transition: background .15s, border-color .15s, color .15s;
+.panel-head-right {
+  display: flex; flex-direction: column; align-items: flex-end;
+  gap: 8px; flex: none; max-width: 100%;
 }
-.weights-entry:hover { background: rgba(90, 156, 248, .28); border-color: var(--blue); color: #d6e8ff; }
-.gold-entry, .purple-entry {
-  height: 30px; padding: 0 14px; border-radius: 8px;
+.head-btn-row { display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
+/* 按钮全隐藏时折叠空行，避免残留 gap 空隙 */
+.head-btn-row:not(:has(> .io-btns:not(.hidden), > .btn:not(.hidden), > .panel-tag:not(:empty))) { display: none; }
+/* 六个入口按钮统一等宽、文字居中，保证上下两行三列严格对齐 */
+.gold-entry, .purple-entry, .weights-entry {
+  width: 112px; height: 30px; padding: 0 6px; border-radius: 8px;
   font-size: 12.5px; font-weight: 600; font-family: inherit;
   text-align: center;
   transition: background .15s, border-color .15s, color .15s;
 }
+.weights-entry {
+  color: #9bc6ff; background: rgba(90, 156, 248, .15);
+  border: 1px solid rgba(90, 156, 248, .50);
+}
+.weights-entry:hover { background: rgba(90, 156, 248, .28); border-color: var(--blue); color: #d6e8ff; }
 .gold-entry {
   color: var(--gold); background: var(--gold-soft);
   border-color: rgba(224, 177, 95, .50);

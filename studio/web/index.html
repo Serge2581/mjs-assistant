@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>名将杀助手</title>
 <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
-<link rel="stylesheet" href="/static/app.css?v=20261228pr2" />
+<link rel="stylesheet" href="/static/app.css?v=20261228ui4" />
 </head>
 <body>
 <div class="app">
@@ -101,22 +101,26 @@
     <section class="col-mid">
       <div class="panel settings-panel">
         <div class="panel-head">
-          <div>
+          <div class="panel-head-left">
             <div class="panel-title">任务设置</div>
             <div class="panel-sub" id="taskDesc">选择一个任务</div>
           </div>
+          <div class="panel-tag" id="taskEntry"></div>
           <div class="panel-head-right">
-            <div class="io-btns hidden" id="taskIoBtns">
-              <button class="btn mini" id="btnExportTask" type="button" title="把当前界面的无尽千里单骑任务参数 + 当前生效权重导出为一个 JSON 文件">导出配置</button>
-              <button class="btn mini" id="btnImportTask" type="button" title="选择导出的 JSON 文件，一键恢复任务参数和权重设置（立即生效，无需重启）">导入配置</button>
+            <div class="head-btn-row">
+              <div class="io-btns hidden" id="taskIoBtns">
+                <button class="btn gold-entry" id="btnExportTask" type="button" title="把当前界面的无尽千里单骑任务参数 + 当前生效权重导出为一个 JSON 文件">导出配置</button>
+                <button class="btn gold-entry" id="btnImportTask" type="button" title="选择导出的 JSON 文件，一键恢复任务参数和权重设置（立即生效，无需重启）">导入配置</button>
+              </div>
+              <button class="btn weights-entry" id="btnWeights" title="调整千里选点偏好（直接写回《赠礼节点选择评分表.xlsx》，改完立即生效）">千里选点偏好</button>
+            </div>
+            <div class="head-btn-row">
+              <div class="io-btns">
+                <button class="btn purple-entry" id="btnXinwuTable" type="button" title="打开信物表：直接增删改「信物名 → 归属武将」，保存后 2~3 秒生效">信物表</button>
+                <button class="btn purple-entry" id="btnPetTable" type="button" title="打开宠物表：头像 / 技能 / 名字三列，新增宠物后手动填官方技能名，保存后 2~3 秒生效">宠物表</button>
+              </div>
             </div>
             <input type="file" id="importTaskFile" accept=".json,application/json" style="display:none" />
-            <button class="btn weights-entry" id="btnWeights" title="调整千里选点偏好（直接写回《赠礼节点选择评分表.xlsx》，改完立即生效）">千里选点偏好</button>
-            <div class="io-btns">
-              <button class="btn purple-entry" id="btnXinwuTable" type="button" title="打开信物表：直接增删改「信物名 → 归属武将」，保存后 2~3 秒生效">信物表</button>
-              <button class="btn purple-entry" id="btnPetTable" type="button" title="打开宠物表：头像 / 技能 / 名字三列，新增宠物后手动填官方技能名，保存后 2~3 秒生效">宠物表</button>
-            </div>
-            <div class="panel-tag" id="taskEntry"></div>
           </div>
         </div>
         <div class="form" id="form"></div>
