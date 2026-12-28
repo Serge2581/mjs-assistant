@@ -911,13 +911,24 @@ function applySettings(st) {
   $("#soundDone").checked = !!st.soundOnDone;
   if (document.activeElement !== $("#restartMax")) $("#restartMax").value = st.restartMax ?? 5;
   if (document.activeElement !== $("#restartDelay")) $("#restartDelay").value = st.restartDelay ?? 12;
+  if ($("#selfhealEnabled")) $("#selfhealEnabled").checked = st.selfhealEnabled !== false;
+  if ($("#selfhealAfter") && document.activeElement !== $("#selfhealAfter")) $("#selfhealAfter").value = st.selfhealAfter ?? 3;
   setRestartCount(st.restartCount || 0);
+  setSelfhealCount(st.selfhealCount || 0);
 }
 
 function setRestartCount(n) {
   const el = $("#restartCount");
   if (!el) return;
   el.textContent = n ? `已重试 ${n} 次` : "未触发";
+  el.classList.toggle("hot", n > 0);
+}
+
+function setSelfhealCount(n) {
+  const el = $("#selfhealCount");
+  if (!el) return;
+  el.hidden = !n;
+  el.textContent = n ? `已脱困 ${n} 次` : "";
   el.classList.toggle("hot", n > 0);
 }
 
@@ -940,6 +951,8 @@ function bindSettings() {
   $("#soundDone").onchange = (e) => saveSettings({ soundOnDone: e.target.checked });
   $("#restartMax").onchange = (e) => saveSettings({ restartMax: Number(e.target.value) || 5 });
   $("#restartDelay").onchange = (e) => saveSettings({ restartDelay: Number(e.target.value) || 12 });
+  if ($("#selfhealEnabled")) $("#selfhealEnabled").onchange = (e) => saveSettings({ selfhealEnabled: e.target.checked });
+  if ($("#selfhealAfter")) $("#selfhealAfter").onchange = (e) => saveSettings({ selfhealAfter: Number(e.target.value) || 3 });
   $("#btnOpenLogs").onclick = () => openFolder("agent/logs", "日志文件夹已打开", "#btnOpenLogs");
   $("#btnOpenRewards").onclick = () => openFolder("agent/logs/奖励", "奖励文件夹已打开", "#btnOpenRewards");
 }
@@ -1474,6 +1487,71 @@ document.addEventListener("keydown", (e) => {
     if (S.running) stopTask();
   }
 });
+
+async function saveSelfhealRules() {
+  const rules = [];
+  for (const row of document.querySelectorAll("#shRulesRows .sh-row")) {
+    const name = row.querySelector(".sh-c-name").value.trim();
+    const kws = row.querySelector(".sh-c-kws").value.trim();
+    const action = row.querySelector(".sh-c-act").value.trim();
+    if (!name && !kws && !action) continue;
+    rules.push({ name, all_of: kws, action });
+  }
+  try {
+    const r = await fetch("/api/selfheal_rules", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rules }),
+    }).then((x) => x.json());
+    if (r && r.ok) {
+      toast(`内置脱困规则已保存（${r.rules.length} 条），立即生效`, "ok");
+      closeSelfhealRulesModal();
+    } else {
+      toast(r && r.error ? r.error : "保存失败", "err");
+    }
+  } catch (e) {
+    toast("保存异常：" + e.message, "err");
+  }
+}
+
+function _shRuleKwsText(r) {
+  const k = r && r.all_of;
+  if (Array.isArray(k)) return k.join(", ");
+  return String(k || "");
+}
+
+function addSelfhealRuleRow(name, kws, action) {
+  const box = $("#shRulesRows");
+  const row = document.createElement("div");
+  row.className = "sh-row";
+  row.innerHTML =
+    `<input type="text" class="sh-c-name" placeholder="如：十常侍蛊惑" maxlength="30" value="${escapeHtml(name || "")}" />` +
+    `<input type="text" class="sh-c-kws" placeholder="如：蛊惑, 请选择" value="${escapeHtml(_shRuleKwsText({ all_of: kws }))}" />` +
+    `<input type="text" class="sh-c-act" list="shActionList" placeholder="handle_ten_reward" value="${escapeHtml(action || "")}" />` +
+    `<button class="btn mini" type="button" title="删除这一行">×</button>`;
+  row.lastElementChild.onclick = () => row.remove();
+  box.appendChild(row);
+}
+
+async function openSelfhealRulesModal() {
+  try {
+    const r = await fetch("/api/selfheal_rules").then((x) => x.json());
+    if (!r.ok) {
+      toast("读取内置脱困规则失败：" + (r.error || "未知错误"), "err");
+      return;
+    }
+    $("#shActionList").innerHTML = (r.actions || []).map((a) => `<option value="${escapeHtml(a)}"></option>`).join("");
+    $("#shRulesRows").innerHTML = "";
+    (r.rules || []).forEach((it) => addSelfhealRuleRow(it.name, it.all_of, it.action));
+    $("#selfhealRulesModal").classList.remove("hidden");
+  } catch (e) {
+    toast("读取内置脱困规则异常：" + e.message, "err");
+  }
+}
+
+function closeSelfhealRulesModal() {
+  $("#selfhealRulesModal").classList.add("hidden");
+}
 
 let consoleMenuGroups = [];
 async function loadConsoleMenu() {

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>名将杀助手</title>
 <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
-<link rel="stylesheet" href="/static/app.css?v=20261228console1" />
+<link rel="stylesheet" href="/static/app.css?v=20261228pr2" />
 </head>
 <body>
 <div class="app">
@@ -171,10 +171,18 @@
               <input class="auto-num" id="restartDelay" type="number" min="3" max="600" step="1" value="12" />
               <span>秒</span>
             </div>
+            <div class="auto-row selfheal-inline">
+              <label class="check"><input type="checkbox" id="selfhealEnabled" /><span>失败</span></label>
+              <input class="auto-num" id="selfhealAfter" type="number" min="1" max="99" step="1" value="3" />
+              <span>次后内置脱困</span>
+              <span class="auto-count selfheal-count-inline" id="selfhealCount" hidden></span>
+            </div>
+            <div class="selfheal-note">说明：自动点选事件面板选项尝试内置脱困，脱困后继续原任务，不占上面的重启次数。</div>
           </div>
           <div class="auto-tools">
             <button class="btn mini" id="btnOpenLogs" title="打开按重启时间归档的运行日志">打开日志文件夹</button>
             <button class="btn mini" id="btnOpenRewards" title="打开每轮胜利/领取奖励截图">打开奖励文件夹</button>
+            <button class="btn mini sh-danger-btn" id="btnSelfhealRules" type="button" title="外置编辑内置脱困面板规则（保存在 agent/selfheal_rules.json，保存后立即生效）">脱困规则编辑（慎动）</button>
           </div>
         </div>
       </div>
@@ -236,6 +244,27 @@
   </div>
 </div>
 
+<!-- 内置脱困规则小型编辑窗口 -->
+<div class="sh-modal-mask hidden" id="selfhealRulesModal">
+  <div class="sh-modal-box">
+    <div class="sh-modal-head">
+      <span class="sh-modal-title">内置脱困规则</span>
+      <button class="btn mini" id="btnShRulesClose" type="button">关闭</button>
+    </div>
+    <div class="sh-modal-tip">第一列写面板名；第二列写关键词（多个用逗号分隔，需同时出现才命中）；第三列写处理方法（已有的 custom_action 名，可下拉选或手填，如 handle_ten_reward）。保存后立即生效，不用重启。</div>
+    <div class="sh-table-head"><span>面板名</span><span>关键词</span><span>处理方法</span><span></span></div>
+    <div class="sh-table-body" id="shRulesRows"></div>
+    <div class="sh-modal-foot">
+      <button class="btn mini" id="btnShRuleAdd" type="button">+ 加一条</button>
+      <button class="btn mini" id="btnShRulesReset" type="button" title="把内置默认规则填回编辑框（点保存才落盘）">恢复默认</button>
+      <span class="sh-foot-spacer"></span>
+      <button class="btn mini" id="btnShRulesCancel" type="button">取消</button>
+      <button class="btn mini primary" id="btnShRulesSave" type="button">保存</button>
+    </div>
+    <datalist id="shActionList"></datalist>
+  </div>
+</div>
+
 <!-- 调试控制台（执行 Python 代码，随时测试新代码） -->
 <div class="sh-modal-mask hidden" id="consoleModal">
   <div class="sh-modal-box console-box">
@@ -274,6 +303,6 @@
 </div>
 
 <div class="toast-wrap" id="toasts"></div>
-<script src="/static/app.js?v=20261228console1"></script>
+<script src="/static/app.js?v=20261228pr2"></script>
 </body>
 </html>

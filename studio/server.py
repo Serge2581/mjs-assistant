@@ -76,6 +76,72 @@ def _now() -> str:
     return time.strftime("%H:%M:%S")
 
 
+SELFHEAL_RULES_FILE = os.path.join(ROOT, "agent", "selfheal_rules.json")
+SELFHEAL_DEFAULT_RULES = [
+    {"name": "十常侍蛊惑", "all_of": ["蛊惑"], "action": "handle_ten_reward"},
+]
+
+
+def _selfheal_action_names() -> list:
+    try:
+        import glob as _glob
+        texts = "\n".join(open(fp, encoding="utf-8").read() for fp in _glob.glob(os.path.join(ROOT, "agent", "modules", "*.py")))
+        return sorted(set(re.findall(r'@AgentServer\.custom_action\(\s*["\']([A-Za-z0-9_]+)["\']', texts)))
+    except Exception:
+        return []
+
+
+def _selfheal_rules_state() -> dict:
+    rules = None
+    if os.path.isfile(SELFHEAL_RULES_FILE):
+        try:
+            data = json.loads(open(SELFHEAL_RULES_FILE, encoding="utf-8-sig").read())
+            if isinstance(data, dict):
+                data = data.get("rules")
+            if isinstance(data, list):
+                rules = data
+        except Exception:
+            pass
+    if rules is None:
+        rules = [dict(r, all_of=list(r["all_of"])) for r in SELFHEAL_DEFAULT_RULES]
+    return {"ok": True, "rules": rules, "actions": _selfheal_action_names()}
+def _selfheal_rules_save(body: dict) -> dict:
+    if body.get("reset"):
+        rules = [dict(r, all_of=list(r["all_of"])) for r in SELFHEAL_DEFAULT_RULES]
+    else:
+        raw = body.get("rules")
+        if not isinstance(raw, list):
+            raise ValueError("rules 必须是列表")
+        if len(raw) > 50:
+            raise ValueError("最多 50 条规则")
+        rules = []
+        for i, it in enumerate(raw, 1):
+            if not isinstance(it, dict):
+                raise ValueError(f"第 {i} 行格式不正确")
+            name = str(it.get("name") or "").strip()
+            kws = it.get("all_of") or []
+            if isinstance(kws, str):
+                kws = re.split(r"[,，、;；]+", kws)
+            kws = list(dict.fromkeys(str(k).strip() for k in kws if str(k).strip()))
+            action = str(it.get("action") or "").strip()
+            if not name and not kws and not action:
+                continue  # 整行全空的占位行直接忽略
+            if not name or len(name) > 30:
+                raise ValueError(f"第 {i} 行面板名为空或超过 30 字")
+            if not kws:
+                raise ValueError(f"第 {i} 行「{name}」关键词不能为空（多个用逗号分隔）")
+            if not action or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", action):
+                raise ValueError(f"第 {i} 行「{name}」处理方法要填 custom_action 名（英文标识符，如 handle_ten_reward）")
+            rules.append({"name": name, "all_of": kws, "action": action})
+    tmp = SELFHEAL_RULES_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(rules, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, SELFHEAL_RULES_FILE)
+    out = _selfheal_rules_state()
+    out["rules"] = rules
+    return out
+
 class Hub:
     """日志/事件总线：每个 SSE 客户端一个队列。"""
 
@@ -210,6 +276,8 @@ class App:
             "restartMax": int(be.restart_max),
             "restartDelay": int(be.restart_delay),
             "soundOnDone": bool(be.sound_on_done),
+            "selfhealEnabled": bool(getattr(be, "selfheal_enabled", True)),
+            "selfhealAfter": int(getattr(be, "selfheal_after", 3)),
         }
 
     def _apply_settings(self, data: dict):
@@ -223,12 +291,17 @@ class App:
                 be.restart_max = max(1, min(99, int(data["restartMax"])))
             if "restartDelay" in data:
                 be.restart_delay = max(3, min(600, int(data["restartDelay"])))
+            if "selfhealEnabled" in data:
+                be.selfheal_enabled = bool(data["selfhealEnabled"])
+            if "selfhealAfter" in data:
+                be.selfheal_after = max(1, min(99, int(data["selfhealAfter"])))
         except Exception:
             pass
 
     def settings_payload(self) -> dict:
         payload = self._settings_for_save()
         payload["restartCount"] = int(self.backend.restart_count)
+        payload["selfhealCount"] = int(getattr(self.backend, "selfheal_count", 0))
         return payload
 
     def reload_interface(self):
@@ -890,6 +963,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, jpeg, "image/jpeg", {"X-Frame-Seq": str(self.app.frame_seq)})
         if path == "/api/events":
             return self._sse()
+        if path == "/api/selfheal_rules":
+            return self._json(_selfheal_rules_state())
         if path == "/api/console_menu":
             return self._json(self._console_menu())
         if path.startswith("/static/"):
@@ -996,6 +1071,8 @@ class Handler(BaseHTTPRequestHandler):
             # 现在等 2.5 秒：期间页面若重新拉过 bootstrap 就认为是刷新，取消退出。
             threading.Thread(target=self._shutdown, args=(time.time(),), daemon=True).start()
             return self._json({"ok": True})
+        if path == "/api/selfheal_rules":
+            return self._json(_selfheal_rules_save(body))
         if path == "/api/console":
             return self._json(self._console_exec(body))
         return self._send(404, b"not found", "text/plain")

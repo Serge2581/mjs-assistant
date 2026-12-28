@@ -147,6 +147,7 @@ class MaaBackend:
         self.state = STATE_IDLE
         self.running = False
         self.stopping = False
+        self.shutdown_reason = ""   # 关闭来源：窗口看门狗等，用来区分「手动停止」
         self.device_ok = False
         self.resolution = (0, 0)
 
@@ -159,7 +160,19 @@ class MaaBackend:
         self.restart_long = 600
         self.sound_on_done = True
         self.restart_count = 0
+        self._restart_times: list = []  # 最近 10 分钟内的重启时间戳（滑动窗口，超时自动清零）
+        self.selfheal_enabled = True      # 智能重启失败后是否尝试内置脱困
+        self.selfheal_after = 3           # 智能重启累计失败 N 次后尝试一次内置脱困
+        self.selfheal_count = 0           # 本轮累计已执行的内置脱困次数（跑通一轮或重启助手后清零）
+        self._fail_since_selfheal = 0     # 距上次内置脱困以来又失败的智能重启次数
         self.restart_long_hits = 0
+        # 重启助手：不依赖外部值守，达上限 / 画面长期静止时重启整个助手并重挂任务
+        self._full_restart_pending = False
+        self._full_restart_at = 0.0     # pending 起始时间，用于识别重启器静默失败
+        self._frame_anchor = None       # 最近一次「有变化」的缩略帧
+        self._frame_static_since = 0.0  # 画面开始静止的时间戳
+        self.FROZEN_LIMIT = 300.0       # 画面静止 5 分钟才触发重启，避免慢战斗误杀
+        self._frozen_selfheal_hits = 0  # 连续静止时先内置脱困的次数，满 2 次仍无效才硬重启
         self.profile = None
         self._last_entry = ""
         self._last_override: Dict[str, Any] = {}
@@ -906,12 +919,16 @@ class MaaBackend:
             self.set_state(STATE_READY, "就绪")
         if ok:
             self.restart_count = 0
+            self._restart_times = []
+            self._fail_since_selfheal = 0
+            self.selfheal_count = 0
             self.restart_long_hits = 0
             self.log("任务结束：全部流程走完", "ok")
             self._beep()
             return
         if stopped:
-            self.log("任务已停止（手动）", "warn")
+            self.log(self.shutdown_reason or "任务已停止（手动）", "warn")
+            self.shutdown_reason = ""
             return
         if errored:
             self._schedule_restart("任务异常")
@@ -955,25 +972,48 @@ class MaaBackend:
             return
         if not self.auto_restart or not self._last_entry:
             return
-        long_wait = self.restart_count >= self.restart_max
-        if long_wait:
-            # 连试 5 次都没走通 → 不永久放弃，降到每 restart_long 秒探一次，
-            # 夜里卡在某个不认识的界面也能自己活过来（02:29 那次就是停死到早上）。
-            self.restart_count = 0
-            self.restart_long_hits += 1
+        # 只累计 10 分钟窗口内的重启：稳定运行超过 10 分钟后旧记录自然过期，计数静默清零
+        now = time.time()
+        self._restart_times = [t for t in self._restart_times if now - t <= 600.0]
+        self.restart_count = len(self._restart_times)
+        if self.restart_count >= self.restart_max:
+            # 智能重启（含中途穿插的内置脱困后重试）累计达到 restart_max 次仍未走通 → 重启整个助手
             self.log(
-                f"智能重启：连试 {self.restart_max} 次未成功，改为每 "
-                f"{int(self.restart_long)} 秒再探一次（第 {self.restart_long_hits} 轮）",
+                f"智能重启：连试 {self.restart_max} 次仍未走通"
+                " → 重启助手并重挂千里",
+                "error",
+            )
+            self.restart_count = 0
+            self._restart_times = []
+            self._fail_since_selfheal = 0
+            self.restart_long_hits += 1
+            self._trigger_full_restart(f"智能重启无效（连试 {self.restart_max} 次未走通）"
+                                       + (f"：{reason}" if reason else ""))
+            return
+
+        # 内置脱困挂在智能重启节奏上：智能重启累计失败满 selfheal_after 次 → 先尝试一次内置脱困再重挂原任务
+        # （不占 restartMax 的智能重启名额；跑通一轮后 _fail_since_selfheal 清零重新累计）
+        self._fail_since_selfheal += 1
+        sh_after = max(1, min(99, int(self.selfheal_after)))
+        if self.selfheal_enabled and self._fail_since_selfheal >= sh_after:
+            self._fail_since_selfheal = 0
+            self.log(
+                f"智能重启累计失败 {sh_after} 次 → 先尝试一次「内置脱困」再重挂原任务"
+                f"（已占用智能重启 {self.restart_count}/{self.restart_max} 次）",
                 "warn",
             )
-        self.restart_count += 1
-        attempt = self.restart_count
-        delay = max(3, int(self.restart_long if long_wait else self.restart_delay))
-        if long_wait:
-            self.log(f"智能重启：{delay} 秒后再探一次（{reason or '流程未走通'}）", "warn")
-        else:
-            self.log(f"智能重启：{delay} 秒后第 {attempt}/{self.restart_max} 次重试", "warn")
+            threading.Thread(target=self._selfheal_then_resume, daemon=True).start()
+            return
 
+        self.restart_count += 1
+        self._restart_times.append(now)
+        attempt = self.restart_count
+        delay = max(3, int(self.restart_delay))
+        self.log(f"智能重启：{delay} 秒后第 {attempt}/{self.restart_max} 次重试", "warn")
+        # 智能重启计数器从 0 变 1（短时间窗口内第一次触发智能重启）时导出日志与截图
+        if attempt == 1:
+            threading.Thread(target=self._archive_first_restart,
+                             args=(reason or "流程中断",), daemon=True).start()
         def worker():
             if self._wait_cancel(delay):
                 self.log("智能重启：已取消", "warn")
@@ -995,6 +1035,274 @@ class MaaBackend:
                     return
             self.log("智能重启：重新启动任务", "warn")
             self.run_task(self._last_entry, self._last_override)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _archive_first_restart(self, reason: str):
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location(
+                "self_restart_helper", os.path.join(ROOT, "studio", "self_restart.py"))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            note = mod.archive_stuck_logs(reason, "首次智能重启")
+            if note:
+                self.log(f"首次智能重启已导出日志与截图：{os.path.dirname(note)}", "warn")
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"首次智能重启导出日志失败（不影响重启）：{exc}", "warn")
+
+    def _selfheal_then_resume(self):
+        """智能重启失败满设定次数后调用：单次跑一遍「内置脱困」，结束后重挂原任务。
+
+        不走 run_task 跑脱困节点本身，避免脱困失败又连锁触发 _schedule_restart；
+        用 tasker.post_task 同步等待这一次脱困执行完，再交回原任务入口继续智能重启计数。
+        """
+        saved_entry, saved_override = self._last_entry, dict(self._last_override or {})
+        if self._wait_cancel(2.0) or self.manual_stop or self._restart_cancel.is_set():
+            return
+        if self.running:
+            return
+        try:
+            if not self.ensure_tasker() or not self.tasker:
+                self.log("内置脱困：tasker 不可用，跳过本次脱困直接重挂原任务", "error")
+            else:
+                self.selfheal_count += 1
+                self.running = True
+                self.stopping = False
+                self.manual_stop = False
+                self._agent_stop_flag(False)
+                self.set_state(STATE_RUNNING, "内置脱困中")
+                self.log("内置脱困：开始识别并尝试处理当前异常面板（单次执行）", "warn")
+                job = self.tasker.post_task("通用面板自愈", {"通用面板自愈": {"next": []}})
+                job.wait()
+                done_ok = bool(job.succeeded)
+                self.log(f"内置脱困：本次结束（识别{'已命中并处理' if done_ok else '未命中，当前画面无需脱困'}）", "warn")
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"内置脱困：执行异常 {exc}（忽略，继续重挂原任务）", "error")
+        finally:
+            self.running = False
+            if not self.manual_stop:
+                self.set_state(STATE_READY, "就绪")
+
+        if self.manual_stop or self._restart_cancel.is_set() or self.running:
+            return
+        time.sleep(2.0)
+        if self.manual_stop or self.running:
+            return
+        self._last_entry, self._last_override = saved_entry, saved_override
+        self.log(f"内置脱困后重挂原任务：{saved_entry}（继续累计智能重启失败次数）", "warn")
+        self.run_task(saved_entry, saved_override)
+
+    # 2026-12-01：agent 子进程里的 custom action 收到 stop 不会立刻退出
+    # （它只是一段普通 Python 函数），标志文件让它在下一个动作间隔就掀桌子。
+    AGENT_STOP_FLAG = os.path.join(ROOT, "agent", "_stop.flag")
+
+    def _agent_stop_flag(self, on: bool):
+        try:
+            if on:
+                with open(self.AGENT_STOP_FLAG, "w", encoding="utf-8") as fp:
+                    fp.write("stop")
+            elif os.path.exists(self.AGENT_STOP_FLAG):
+                os.remove(self.AGENT_STOP_FLAG)
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"停止标志写入失败：{exc}", "warn")
+
+    def stop_task(self):
+        self._restart_cancel.set()
+        # 手动停止 = 用户意图，之后一律不许自动拉起；同时叫 agent 立刻收手
+        self.manual_stop = True
+        self._agent_stop_flag(True)
+        if not self.tasker:
+            return
+        if not self.running:
+            # 还在智能重启的倒计时里，点停止就只取消重试
+            if self.restart_count:
+                self.log("已取消智能重启", "warn")
+            self.set_state(STATE_READY, "就绪")
+            return
+        self.stopping = True
+        self.set_state(STATE_STOPPING, "正在停止…")
+        self.log("请求停止任务", "warn")
+        try:
+            self.tasker.post_stop()
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"停止失败：{exc}", "error")
+
+    # ------------------------------------------------------------ 重启助手
+    @staticmethod
+    def _clean_env():
+        """去掉宿主注入的环境变量（否则可能带出多余的浏览器窗口）。"""
+        keep = ("SystemRoot", "WINDIR", "TEMP", "TMP", "PATH", "COMSPEC",
+                "APPDATA", "LOCALAPPDATA", "USERPROFILE", "ProgramData", "USERNAME")
+        env = {k: os.environ[k] for k in keep if k in os.environ}
+        sysroot = os.environ.get("SystemRoot", r"C:\Windows")
+        env["PATH"] = (sysroot + r"\system32;" + sysroot + r";" + sysroot + r"\System32\Wbem;"
+                       + sysroot + r"\System32\WindowsPowerShell\v1.0")
+        env["COMSPEC"] = os.path.join(sysroot, "system32", "cmd.exe")
+        return env
+
+    def _spawn_restarter(self, task: str) -> bool:
+        """拉起独立重启器并短时自检：重启器第一行就会写 self_restart.log。
+
+        2026-12-26 07:58 实机：Popen 没报错但重启器静默没执行，self_restart.log 无新行，
+        pending 标记又一直为 True，导致接下来 50 分钟画面静止也不再触发重启助手。
+        这里等 3 秒确认日志确实更新，否则由调用方重试 / 复位标记。
+        """
+        log_path = os.path.join(ROOT, "agent", "logs", "self_restart.log")
+        try:
+            before = os.path.getmtime(log_path) if os.path.isfile(log_path) else 0.0
+        except OSError:
+            before = 0.0
+        try:
+            helper = os.path.join(ROOT, "studio", "self_restart.py")
+            flags = 0
+            if os.name == "nt":
+                # 不用 DETACHED_PROCESS：部分宿主会对脱离进程树的子进程挂起；
+                # 独立进程组 + DEVNULL 已足够在 studio 退出后继续存活
+                flags = subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.Popen(
+                [os.path.join(ROOT, "python", "python.exe"), "-u", helper, task],
+                cwd=ROOT, env=self._clean_env(), creationflags=flags,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"重启助手：重启器拉起失败 {exc}", "error")
+            return False
+        for _ in range(12):
+            time.sleep(0.25)
+            try:
+                if os.path.isfile(log_path) and os.path.getmtime(log_path) > before:
+                    return True
+            except OSError:
+                pass
+        return False
+
+    def _full_restart_task(self) -> str:
+        """_last_entry 是 pipeline 入口（如「千里总入口」），不是 start_daily 的任务名。"""
+        task = self._last_entry or "无尽千里单骑"
+        if task == "千里总入口":
+            return "无尽千里单骑"
+        try:
+            with open(os.path.join(ROOT, "studio", "profile.json"), encoding="utf-8-sig") as f:
+                names = set((json.load(f).get("values") or {}).keys())
+            if task in names:
+                return task
+        except Exception:  # noqa: BLE001
+            pass
+        return "无尽千里单骑"
+
+    def _trigger_full_restart(self, reason: str):
+        """拉起独立重启器：退出助手 -> 重起服务 -> 重连设备 -> 重挂任务。"""
+        if self._full_restart_pending or self.manual_stop:
+            return
+        self._full_restart_pending = True
+        self._full_restart_at = time.time()
+        self._fail_since_selfheal = 0
+        self.selfheal_count = 0
+        self.log(f"重启助手：{reason} → 重启并重挂任务", "error")
+        # 重启前归档卡住现场日志，方便用户打包提交 bug
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location(
+                "self_restart_helper", os.path.join(ROOT, "studio", "self_restart.py"))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            note = mod.archive_stuck_logs(reason, "重启助手")
+            if note:
+                self.log(f"已归档卡住现场日志：{note}", "warn")
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"卡住现场日志归档失败：{exc}", "warn")
+        task = self._full_restart_task()
+        if self._spawn_restarter(task):
+            return
+        self.log("重启助手：重启器 3s 内未写日志（静默失败），重试一次", "error")
+        if self._spawn_restarter(task):
+            return
+        self.log("重启助手：重启器重试仍无响应，复位标记等待下次触发", "error")
+        self._full_restart_pending = False
+
+    def _check_frozen(self, img):
+        """画面连续 5 分钟无实质变化即触发重启助手（复用已有的截图循环）。"""
+        now = time.time()
+        if self._full_restart_pending:
+            # 重启器已接管：若超过 3 分钟仍没写下第一行日志且无 flag，判定静默失败，允许重新触发
+            log_path = os.path.join(ROOT, "agent", "logs", "self_restart.log")
+            flag = os.path.join(ROOT, "tools", "tmp", "self_restarting.flag")
+            started = False
+            try:
+                started = (os.path.isfile(log_path)
+                           and os.path.getmtime(log_path) >= self._full_restart_at - 1)
+            except OSError:
+                pass
+            if now - self._full_restart_at >= 180 and not started and not os.path.exists(flag):
+                self.log("重启助手：上次重启器静默失败，复位并重新触发", "error")
+                self._full_restart_pending = False
+            else:
+                self._frame_anchor = None
+                self._frame_static_since = 0.0
+                return
+        if not self.running or self.manual_stop:
+            self._frame_anchor = None
+            self._frame_static_since = 0.0
+            return
+        try:
+            small = img[::20, ::20]
+            if small.ndim == 3:
+                small = small.mean(axis=2)
+            sig = small.astype("float32")
+        except Exception:
+            return
+        if self._frame_anchor is None or sig.shape != self._frame_anchor.shape:
+            self._frame_anchor = sig
+            self._frame_static_since = now
+            return
+        diff = abs(sig - self._frame_anchor)
+        if diff.mean() >= 2.0 or (diff > 16).mean() * 100 >= 2.5:
+            self._frame_anchor = sig
+            self._frame_static_since = now
+            self._frozen_selfheal_hits = 0
+            return
+        if self._frame_static_since and now - self._frame_static_since >= self.FROZEN_LIMIT:
+            if self.selfheal_enabled and self._frozen_selfheal_hits < 2:
+                self._frozen_selfheal()
+                return
+            self._trigger_full_restart(f"画面静止 {int(now - self._frame_static_since)}s")
+
+    def _frozen_selfheal(self):
+        """画面静止先走「内置脱困」再重挂原任务，不直接重启助手。
+
+        2026-12-28 复盘：300s 看门狗原来直接 _trigger_full_restart，完全绕过
+        selfhealAfter 配置的内置脱困；即使内置了「点击空白处关闭」兜底也永远轮不到执行。
+        这里非手动地中止卡住的任务 → 单次跑内置脱困 → 重挂原任务；连续 2 次
+        脱困后画面仍静止，才退回重启助手。
+        """
+        self._frozen_selfheal_hits += 1
+        self.log(
+            f"画面静止 {int(self.FROZEN_LIMIT)}s → 先执行内置脱困"
+            f"（第 {self._frozen_selfheal_hits}/2 次，不直接重启助手）",
+            "warn",
+        )
+        self._frame_anchor = None
+        self._frame_static_since = 0.0
+
+        def worker():
+            if self.manual_stop or not self.running:
+                return
+            self.stopping = True
+            self.shutdown_reason = "画面静止 → 执行内置脱困"
+            self.set_state(STATE_STOPPING, "正在停止卡住的任务…")
+            try:
+                if self.tasker:
+                    self.tasker.post_stop()
+            except Exception:  # noqa: BLE001
+                pass
+            for _ in range(40):
+                if not self.running or self.manual_stop:
+                    break
+                time.sleep(0.25)
+            if self.manual_stop or self.running:
+                return
+            self._selfheal_then_resume()
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1178,6 +1486,7 @@ class MaaBackend:
                                 self.resolution = (w, h)
                                 self._device_cb(True, f"{self.controller.uuid or ''} · {w}x{h}")
                             self._frame_cb(img)
+                            self._check_frozen(img)
                 except Exception:
                     pass
             self._frame_stop.wait(0.45)

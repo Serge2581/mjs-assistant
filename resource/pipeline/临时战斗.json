@@ -569,5 +569,24 @@
       "临时战斗"
     ],
     "focus": "◆ 结算：颜色兜底→确定"
+  },
+  "通用面板自愈": {
+    "recognition": {
+      "type": "Custom",
+      "param": {
+        "custom_recognition": "selfheal_panel",
+        "custom_recognition_param": {}
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "selfheal_handle"
+      }
+    },
+    "post_delay": 600,
+    "timeout": 60000,
+    "next": [],
+    "focus": "◇ 通用面板自愈"
   }
 }

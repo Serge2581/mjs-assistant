@@ -878,3 +878,49 @@ body {
   white-space: pre-wrap; word-break: break-word; user-select: text;
 }
 .console-out.err { color: #f2a49c; }
+
+.auto-count { font-size: 10.5px; color: var(--dim); }
+.auto-count.hot { color: var(--gold); }
+.auto-row { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--dim); margin-top: 2px; }
+.selfheal-inline .check { gap: 4px; font-size: 11px; color: var(--dim); }
+.selfheal-inline .auto-num { width: 38px; padding: 2px 4px; }
+.selfheal-count-inline { margin-left: auto; }
+.selfheal-note { font-size: 10px; line-height: 1.4; color: var(--dim); opacity: .8; margin-top: -3px; }
+.btn.mini.sh-danger-btn, .btn.mini.sh-danger-btn:hover { color: #f2554a; border-color: rgba(217, 72, 63, .45); }
+.btn.mini.sh-warn-btn, .btn.mini.sh-warn-btn:hover { color: #f2c94c; }
+.btn.mini.sh-info-btn, .btn.mini.sh-info-btn:hover { color: #58a6ff; }
+
+.sh-modal-mask {
+  position: fixed; inset: 0; z-index: 80;
+  background: rgba(0, 0, 0, .56);
+  display: flex; align-items: center; justify-content: center;
+}
+.sh-modal-box {
+  width: 700px; max-width: 94vw; max-height: 84vh;
+  display: flex; flex-direction: column;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+  padding: 14px 16px; box-shadow: 0 18px 50px rgba(0, 0, 0, .5);
+}
+.sh-modal-head { display: flex; align-items: center; justify-content: space-between; }
+.sh-modal-title { font-size: 14px; font-weight: 600; color: var(--gold); }
+.sh-modal-tip { font-size: 11px; line-height: 1.5; color: var(--dim); margin: 8px 0 10px; }
+.sh-table-head, .sh-row {
+  display: grid; grid-template-columns: 126px 1fr 1fr 30px;
+  gap: 8px; align-items: center;
+}
+.sh-table-head { font-size: 11.5px; color: var(--muted); padding-bottom: 4px; border-bottom: 1px solid var(--line-soft); }
+.sh-table-body { overflow-y: auto; display: flex; flex-direction: column; gap: 6px; margin: 8px 0 12px; max-height: 48vh; }
+.sh-row input[type="text"], .me-row input[type="text"] {
+  width: 100%; height: 30px; padding: 0 8px;
+  border-radius: 7px; border: 1px solid var(--line);
+  background: #0e1117; color: var(--text); font-size: 12px; outline: none;
+}
+.sh-row input[type="text"]:focus, .me-row input[type="text"]:focus { border-color: var(--gold); }
+.me-table-head, .me-row {
+  display: grid; grid-template-columns: 170px 1fr 30px;
+  gap: 8px; align-items: center;
+}
+.me-table-head { font-size: 11.5px; color: var(--muted); padding-bottom: 4px; border-bottom: 1px solid var(--line-soft); }
+.me-empty { font-size: 12px; line-height: 1.6; color: var(--dim); padding: 12px 2px 4px; }
+.sh-modal-foot { display: flex; align-items: center; gap: 8px; }
+.sh-foot-spacer { flex: 1; }
