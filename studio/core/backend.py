@@ -690,13 +690,16 @@ class MaaBackend:
     # 所以每轮开跑前现算一份随机 override：每个点击节点的等待时间和落点都不一样，
     # 不会出现「每隔 200ms 精准点一下」这种机器节奏。
     HUMAN_MODE = True
-    HUMAN_PRE = (0.80, 1.55)      # pre_delay 抖动系数
-    HUMAN_POST = (0.85, 1.65)     # post_delay 抖动系数
-    HUMAN_EXTRA = (0, 260)        # 每次额外随机毫秒
-    HUMAN_NAP_HIT = 0.05          # 5% 的节点被塞一次「走神」停顿
-    HUMAN_NAP = (900, 2600)       # 走神时长
+    # PR11：拟人化节奏参数回退旧版 v3.2.18 口径（更保守、更慢），供原作者决定是否接受。
+    # 新版 v3.4.1 把节奏调快（PRE 0.65~1.15→0.80~1.55、EXTRA 0~140→0~260、
+    # NAP 700~1700→900~2600、WARMUP 0.6~1.6→0.8~2.4 等），这里恢复旧版值。
+    HUMAN_PRE = (0.65, 1.15)      # pre_delay 抖动系数
+    HUMAN_POST = (0.65, 1.20)     # post_delay 抖动系数
+    HUMAN_EXTRA = (0, 140)        # 每次额外随机毫秒
+    HUMAN_NAP_HIT = 0.03          # 3% 的节点被塞一次「走神」停顿
+    HUMAN_NAP = (700, 1700)       # 走神时长
     HUMAN_OFFSET = 3              # 落点抖动半径（1280x720 画布像素）
-    HUMAN_WARMUP = (0.8, 2.4)     # 开跑前的犹豫时间
+    HUMAN_WARMUP = (0.6, 1.6)     # 开跑前的犹豫时间
 
     def _humanize(self, override: Dict[str, Any]) -> Dict[str, Any]:
         """给这一轮每个动作节点换上一套不重复的节奏和落点。"""
