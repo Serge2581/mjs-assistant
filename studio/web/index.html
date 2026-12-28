@@ -6,6 +6,7 @@
 <title>名将杀助手</title>
 <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
 <link rel="stylesheet" href="/static/app.css?v=20261228ui4" />
+<link rel="stylesheet" href="/static/event_prefs.css?v=20261228pr9" />
 </head>
 <body>
 <div class="app">
@@ -116,9 +117,10 @@
             </div>
             <div class="head-btn-row">
               <div class="io-btns">
-                <button class="btn purple-entry" id="btnXinwuTable" type="button" title="打开信物表：直接增删改「信物名 → 归属武将」，保存后 2~3 秒生效">信物表</button>
                 <button class="btn purple-entry" id="btnPetTable" type="button" title="打开宠物表：头像 / 技能 / 名字三列，新增宠物后手动填官方技能名，保存后 2~3 秒生效">宠物表</button>
+                <button class="btn purple-entry" id="btnXinwuTable" type="button" title="打开信物表：直接增删改「信物名 → 归属武将」，保存后 2~3 秒生效">信物表</button>
               </div>
+              <button class="btn weights-entry" id="btnEventPrefs" type="button" title="事件选项偏好：为 25 个单次 + 3 个树状事件预设选项，预设项评分 100、其余 0，走评分系统分高优先">事件选项偏好</button>
             </div>
             <input type="file" id="importTaskFile" accept=".json,application/json" style="display:none" />
           </div>
@@ -249,6 +251,39 @@
     </div>
     <div class="presets-bar" id="weightsPresets"></div>
     <div class="weights-grid" id="weightsGrid"></div>
+  </div>
+</div>
+
+<!-- 二级页面：事件选项偏好（PR9，旧版「事件选项」改名；预设选项评分=100、其余=0，走评分系统） -->
+<div class="subpage hidden" id="eventPrefsPage">
+  <div class="subpage-bar">
+    <button class="btn ghost" id="btnEventPrefsBack">← 返回</button>
+    <div class="subpage-title">事件选项偏好（25 个单次 + 3 个树状事件 · 预设项 100 分 / 其余 0 分）</div>
+    <div class="subpage-actions">
+      <button class="btn mini" id="btnEventPrefsExport" type="button" title="把当前事件选项偏好（25 单次 + 3 树状 + 偏好预设）导出为独立 JSON，不含任务参数/权重/评分表">导出配置</button>
+      <button class="btn mini" id="btnEventPrefsImport" type="button" title="从导出的事件选项偏好 JSON 一键恢复（立即生效，无需重启）">导入配置</button>
+      <input type="file" id="importEventPrefsFile" accept=".json,application/json" style="display:none" />
+      <button class="btn mini" id="btnEventPrefsClear" title="清空全部事件（含树状）的偏好，全部恢复走评分表">清空偏好（全走评分表）</button>
+      <button class="btn mini primary" id="btnEventPrefsSave" title="立即把当前事件选项偏好写入并生效">保存并立即生效</button>
+    </div>
+  </div>
+  <div class="subpage-body">
+    <div class="weights-intro">
+      下面是目前福袋的 <b>25 个单次三选一事件</b>。点选项即可预设偏好，<b>每个事件三选一互斥</b>；点卡片右上角「取消」可让该事件回到按评分表打分。
+      已预设的选项记 <b>100 分</b>、同事件其余选项记 <b>0 分</b>，走评分系统按分高优先自动选中，<b>不改评分表原分值</b>；未预设的事件完全按评分表打分。
+      改动自动保存，<b>不用停任务、不用重启助手</b>；下方<b>偏好预设</b>可整套保存/切换，与千里选点偏好互不影响。
+    </div>
+    <div class="presets-bar" id="epPresetsBar"></div>
+    <div class="evc-grid" id="epChoicesGrid"></div>
+
+    <div class="evc-sec-head">
+      <div class="evc-sec-title">树状事件（多轮依次选 · 共 3 个）</div>
+      <div class="evc-sec-desc">
+        这 3 个事件选完第 1 轮会接着出第 2、第 3 轮。下面展示<b>当前选中分支</b>的路线，按你的偏好依次给 100 分；某一轮不点（或点左侧「按评分」）则那一轮走评分表打分。
+        <b>分支到此结束、或尚未轮到展开的空位均为灰色不可选</b>；游戏里若临时走了别的分支，不在偏好路径上的轮次自动按评分表兜底。
+      </div>
+    </div>
+    <div class="evc-tree-list" id="epTreeList"></div>
   </div>
 </div>
 
@@ -384,5 +419,6 @@
 
 <div class="toast-wrap" id="toasts"></div>
 <script src="/static/app.js?v=20261228pr6pet"></script>
+<script src="/static/event_prefs.js?v=20261228pr9"></script>
 </body>
 </html>

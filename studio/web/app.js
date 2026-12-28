@@ -98,8 +98,9 @@ function selectTask(name) {
   $("#taskDesc").textContent = task.description ? firstLine(task.description) : "无额外说明";
   $("#taskEntry").textContent = task.entry;
   $("#statusTask").textContent = task.name;
-  // 只有「千里总入口」这套配置用到事件权重，其他任务隐藏入口
+  // 只有「千里总入口」这套配置用到事件权重与事件选项偏好，其他任务隐藏入口
   $("#btnWeights").classList.toggle("hidden", (task.entry || "") !== "千里总入口");
+  if (window.EventPrefs) window.EventPrefs.syncEntry(task);
   // 导入/导出配置目前只做「无尽千里单骑」
   $("#taskIoBtns").classList.toggle("hidden", task.name !== TASK_IO_NAME);
   renderForm(task);
@@ -1483,6 +1484,10 @@ document.addEventListener("keydown", (e) => {
     }
     if (!$("#weightsPage").classList.contains("hidden")) {
       closeWeightsPage();
+      return;
+    }
+    if (!$("#eventPrefsPage").classList.contains("hidden")) {
+      closeEventPrefsPage();
       return;
     }
     if (S.running) stopTask();

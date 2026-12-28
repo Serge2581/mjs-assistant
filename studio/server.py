@@ -73,6 +73,7 @@ from weights import (  # noqa: E402
     preset_apply, preset_delete, preset_save, reset_weights, save_weights,
 )
 import scoreboard as SB  # noqa: E402  （千里选点偏好：读写《赠礼节点选择评分表.xlsx》）
+import event_option_prefs as EP  # noqa: E402  （事件选项偏好：预设选项评分=100）
 
 
 def _now() -> str:
@@ -1404,6 +1405,22 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:  # noqa: BLE001
             return self._json({"ok": False, "error": str(e)}, 500)
 
+    def _event_prefs_post(self, body: dict):
+        try:
+            if body.get("preset"):
+                p = body["preset"]
+                res = EP.preset_op(
+                    p.get("action", "save"), p.get("slot"), p.get("name"),
+                    p.get("single"), p.get("tree"),
+                )
+                return self._json({"ok": True, **res})
+            cur = EP.save_prefs(body.get("single"), body.get("tree"), body.get("presets"))
+            return self._json({"ok": True, "prefs": cur, "presets": EP.preset_list()})
+        except ValueError as e:
+            return self._json({"ok": False, "error": str(e)}, 400)
+        except Exception as e:  # noqa: BLE001
+            return self._json({"ok": False, "error": str(e)}, 500)
+
     # -------------------------------------------------------- 路由
     def do_GET(self):
         path = urlparse(self.path).path
@@ -1414,6 +1431,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(self.app.bootstrap())
         if path in ("/api/weights", "/api/score"):
             return self._score_get()
+        if path == "/api/event_option_prefs":
+            return self._json(EP.payload())
         if path == "/api/score/feifei":
             try:
                 vals = self.app.score_values()
@@ -1524,6 +1543,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(self.app.restart_agent())
         if path in ("/api/weights", "/api/score"):
             return self._score_post(body)
+        if path == "/api/event_option_prefs":
+            return self._event_prefs_post(body)
         if path == "/api/score/feifei":
             try:
                 cur_vals = self.app.score_values()

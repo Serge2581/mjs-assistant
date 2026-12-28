@@ -1,0 +1,89 @@
+/* 事件选项偏好二级页（PR9，独立样式，预设选项评分=100、其余=0） */
+#eventPrefsPage { --epc: #5a9cf8; }
+.ep-presets-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.ep-preset-card {
+  padding: 12px 14px; border: 1px solid var(--line-soft); border-left: 3px solid var(--epc);
+  border-radius: 11px; background: var(--panel);
+  display: flex; flex-direction: column; gap: 10px;
+  transition: border-color .18s, box-shadow .18s;
+}
+.ep-preset-card.active { border-color: var(--epc); box-shadow: inset 0 0 0 1px var(--epc); }
+.ep-preset-top { display: flex; align-items: center; gap: 8px; }
+.ep-preset-name {
+  flex: 1; min-width: 0; height: 26px; padding: 0 8px;
+  background: #10141b; border: 1px solid var(--line); border-radius: 6px;
+  color: var(--text); font-size: 12px; font-family: inherit;
+}
+.ep-preset-time { font-size: 10.5px; color: var(--dim); white-space: nowrap; }
+.ep-preset-btns { display: flex; gap: 6px; }
+.ep-preset-btns .btn { flex: 1; }
+.ep-preset-btns .btn:disabled { opacity: .4; cursor: not-allowed; }
+
+.evc-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.evc-card {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-soft); border-radius: 9px;
+  background: var(--panel);
+}
+.evc-card.changed { border-color: rgba(90, 156, 248, .6); background: rgba(90, 156, 248, .06); }
+.evc-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.evc-title { font-size: 12.5px; font-weight: 600; color: var(--text); }
+.evc-right { display: flex; align-items: center; gap: 8px; flex: none; }
+.evc-state { font-size: 10.5px; color: var(--dim); }
+.evc-card.changed .evc-state { color: #9bc6ff; }
+.evc-clear-one {
+  border: 1px solid var(--line); background: transparent; color: var(--dim);
+  font-size: 10px; padding: 1px 6px; border-radius: 5px; cursor: pointer; font-family: inherit;
+}
+.evc-clear-one:hover { color: #9bc6ff; border-color: var(--blue); }
+.evc-opts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; }
+.evc-opt {
+  position: relative; display: flex; flex-direction: column; align-items: center; justify-content: flex-start;
+  gap: 4px; padding: 7px 6px; min-height: 62px;
+  border: 1px solid var(--line); border-radius: 7px;
+  background: rgba(16, 20, 27, .65); cursor: pointer; text-align: center;
+  transition: border-color .12s, background .12s;
+}
+.evc-opt:hover { border-color: rgba(90, 156, 248, .55); }
+.evc-opt input { position: absolute; opacity: 0; pointer-events: none; }
+.evc-opt-name { font-size: 12px; font-weight: 600; color: var(--text); }
+.evc-opt-desc { font-size: 10px; line-height: 1.35; color: var(--dim); }
+.evc-opt.checked { border-color: var(--blue); background: rgba(90, 156, 248, .2); box-shadow: 0 0 0 1px rgba(90, 156, 248, .35) inset; }
+.evc-opt.checked .evc-opt-name { color: #9bc6ff; }
+.evc-opt.checked .evc-opt-desc { color: #b9d5fa; }
+
+/* 树状事件（多轮预选） */
+.evc-sec-head { margin-top: 20px; margin-bottom: 10px; }
+.evc-sec-title { font-size: 14px; font-weight: 700; color: var(--text); }
+.evc-sec-desc { font-size: 11px; color: var(--dim); line-height: 1.6; margin-top: 5px; }
+.evc-tree-list { display: flex; flex-direction: column; gap: 12px; }
+.evc-tree-card { padding: 12px 14px; }
+.evc-tree-rounds { display: flex; flex-direction: column; gap: 10px; margin-top: 2px; }
+.evc-tree-round { display: flex; align-items: flex-start; gap: 10px; }
+.evc-round-side { width: 66px; flex: none; display: flex; flex-direction: column; gap: 5px; padding-top: 8px; }
+.evc-round-name { font-size: 12px; font-weight: 600; color: var(--text); }
+.evc-round-main { flex: 1; min-width: 0; }
+.evc-round-main .evc-opts { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.evc-opt.disabled {
+  cursor: not-allowed; pointer-events: none;
+  border: 1px dashed rgba(140, 148, 165, .28);
+  background: rgba(120, 126, 140, .07);
+  box-shadow: none; opacity: .72;
+}
+.evc-opt.disabled .evc-opt-name { color: #8b93a5; font-weight: 500; }
+.evc-opt.disabled .evc-opt-desc { color: rgba(150, 158, 175, .65); }
+.evc-w-btn {
+  border: 1px solid var(--line); background: transparent; color: var(--dim);
+  font-size: 10px; line-height: 1.3; padding: 1px 5px; border-radius: 4px;
+  cursor: pointer; font-family: inherit; width: fit-content;
+}
+.evc-w-btn:hover { color: #9bc6ff; border-color: var(--blue); }
+.evc-w-btn:disabled { opacity: .4; cursor: not-allowed; }
+@media (max-width: 1180px) {
+  .evc-grid { grid-template-columns: minmax(0, 1fr); }
+}
