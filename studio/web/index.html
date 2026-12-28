@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>名将杀助手</title>
 <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
-<link rel="stylesheet" href="/static/app.css?v=20261227sc" />
+<link rel="stylesheet" href="/static/app.css?v=20261228console1" />
 </head>
 <body>
 <div class="app">
@@ -33,6 +33,7 @@
         <button class="btn mini" id="btnWinrateUpdate" title="读官网胜率接口 → 算名单 → 直接写进表格（旧表自动备份 .bak）">更新表</button>
         <button class="btn mini" id="btnWinrateFile" title="用 Excel / WPS 打开本地名单表（归隐名单及胜率表.xlsx）">归隐名单及胜率表</button>
         <button class="btn mini" id="btnPickOverlay" title="在游戏画面旁显示选将胜率面板">打开选将胜率</button>
+        <button class="btn mini" id="btnConsole" title="调试控制台：在助手进程内执行 Python 代码，方便随时测试新代码">控制台</button>
       </nav>
     </div>
 
@@ -235,7 +236,44 @@
   </div>
 </div>
 
+<!-- 调试控制台（执行 Python 代码，随时测试新代码） -->
+<div class="sh-modal-mask hidden" id="consoleModal">
+  <div class="sh-modal-box console-box">
+    <div class="sh-modal-head">
+      <span class="sh-modal-title">调试控制台</span>
+      <span class="console-warn">不要乱动，除非你知道你在干什么</span>
+      <button class="btn mini" id="btnConsoleClose" type="button">关闭</button>
+    </div>
+    <div class="sh-modal-tip">
+      在助手进程内执行 Python 代码，可直接用 <code>app</code> / <code>backend</code> / <code>tasker</code> 等对象。
+      最后一行若是表达式会自动回显结果，print 输出也会显示。<b>只在本地 127.0.0.1 可用。</b>
+      左侧函数菜单自动收录运行时所有可用函数（新增函数重启后自动加入），点「填入」或「复制」即可用；
+      自定义片段可编辑 <code>studio/console_menu.json</code>，即时生效。
+    </div>
+    <div class="console-layout">
+      <div class="console-menu">
+        <div class="console-menu-head">
+          <input type="text" id="consoleFilter" class="console-filter" placeholder="搜索函数名 / 说明…" spellcheck="false" />
+          <button class="btn mini" id="btnConsoleRefresh" type="button" title="重新反射运行时函数菜单">刷新</button>
+        </div>
+        <div class="console-menu-list" id="consoleMenuList">加载中…</div>
+      </div>
+      <div class="console-right">
+        <textarea id="consoleCode" class="console-code" spellcheck="false"
+          placeholder="输入 Python 代码，Ctrl+Enter 执行…&#10;例：app.state, backend.tasker"></textarea>
+        <div class="console-actions">
+          <button class="btn mini primary" id="btnConsoleRun" type="button">执行 (Ctrl+Enter)</button>
+          <button class="btn mini" id="btnConsoleClear" type="button">清空输出</button>
+          <span class="sh-foot-spacer"></span>
+          <span class="console-status" id="consoleStatus"></span>
+        </div>
+        <pre id="consoleOut" class="console-out">（暂无输出）</pre>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div class="toast-wrap" id="toasts"></div>
-<script src="/static/app.js?v=20261227sj"></script>
+<script src="/static/app.js?v=20261228console1"></script>
 </body>
 </html>

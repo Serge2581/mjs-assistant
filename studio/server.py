@@ -6,13 +6,19 @@
 
 from __future__ import annotations
 
+import ast
+import contextlib
+import inspect
+import io
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
 import time
+import traceback
 import uuid
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -884,6 +890,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, jpeg, "image/jpeg", {"X-Frame-Seq": str(self.app.frame_seq)})
         if path == "/api/events":
             return self._sse()
+        if path == "/api/console_menu":
+            return self._json(self._console_menu())
         if path.startswith("/static/"):
             return self._static(path[len("/static/"):])
         return self._send(404, b"not found", "text/plain")
@@ -988,7 +996,151 @@ class Handler(BaseHTTPRequestHandler):
             # 现在等 2.5 秒：期间页面若重新拉过 bootstrap 就认为是刷新，取消退出。
             threading.Thread(target=self._shutdown, args=(time.time(),), daemon=True).start()
             return self._json({"ok": True})
+        if path == "/api/console":
+            return self._json(self._console_exec(body))
         return self._send(404, b"not found", "text/plain")
+
+    @staticmethod
+    def _fn_params(fn) -> str:
+        """取可调用对象的参数签名（去 self），用于生成可直接复制的调用模板。"""
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return "..."
+        parts = []
+        for p in sig.parameters.values():
+            if p.name in ("self", "cls"):
+                continue
+            if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+                continue
+            parts.append(p.name if p.default is inspect.Parameter.empty else f"{p.name}=...")
+        return ", ".join(parts)
+
+    def _console_menu(self) -> dict:
+        """反射运行时可用函数，生成控制台菜单。
+
+        新加到 app/backend/tasker 的方法、以及已加载 agent/core 模块的顶层函数，
+        都会被自动收录，无需手动登记；另外合并外置 studio/console_menu.json 里的自定义片段。
+        """
+        groups = []
+        seen = set()
+        for obj_name, label, obj in [
+            ("app", "app（服务 App）", self.app),
+            ("backend", "backend（引擎 MaaBackend）", self.app.backend),
+            ("tasker", "tasker（Maa 任务器）", getattr(self.app.backend, "tasker", None)),
+        ]:
+            if obj is None:
+                continue
+            items = []
+            for name in dir(obj):
+                if name.startswith("__"):
+                    continue
+                try:
+                    fn = getattr(obj, name)
+                except Exception:
+                    continue
+                if not callable(fn):
+                    continue
+                key = (obj_name, name)
+                if key in seen:
+                    continue
+                seen.add(key)
+                doc = (inspect.getdoc(fn) or "").strip().splitlines()
+                items.append({
+                    "name": name,
+                    "call": f"{obj_name}.{name}({self._fn_params(fn)})",
+                    "doc": doc[0].strip() if doc else "",
+                })
+            items.sort(key=lambda it: (it["name"].startswith("_"), it["name"].lower()))
+            if items:
+                groups.append({"label": label, "items": items})
+
+        # 已加载的 agent / core 模块里的顶层函数（新写的自由函数默认进来）
+        mod_items = {}
+        for mname, mod in list(sys.modules.items()):
+            if not getattr(mod, "__file__", None):
+                continue
+            if not (mname.startswith("agent.") or mname.startswith("core.")):
+                continue
+            for name, fn in list(vars(mod).items()):
+                if name.startswith("__") or not callable(fn):
+                    continue
+                if getattr(fn, "__module__", None) != mname:
+                    continue
+                key = (mname, name)
+                if key in seen:
+                    continue
+                seen.add(key)
+                doc = (inspect.getdoc(fn) or "").strip().splitlines()
+                mod_items[f"{mname}.{name}"] = {
+                    "name": f"{mname}.{name}",
+                    "call": f"{mname}.{name}({self._fn_params(fn)})",
+                    "doc": doc[0].strip() if doc else "",
+                }
+        if mod_items:
+            groups.append({
+                "label": "已加载模块函数（自动收录）",
+                "items": [mod_items[k] for k in sorted(mod_items)],
+            })
+
+        # 外置自定义片段：studio/console_menu.json，可放任意常用调用/自由函数，实时读取
+        custom_path = os.path.join(STUDIO, "console_menu.json")
+        custom_items = []
+        if os.path.isfile(custom_path):
+            try:
+                with open(custom_path, "r", encoding="utf-8") as fp:
+                    data = json.load(fp)
+                if isinstance(data, list):
+                    for it in data:
+                        if isinstance(it, dict) and it.get("call"):
+                            custom_items.append({
+                                "name": str(it.get("name") or it["call"]),
+                                "call": str(it["call"]),
+                                "doc": str(it.get("doc") or ""),
+                            })
+            except Exception as exc:
+                custom_items.append({"name": "读取自定义菜单失败", "call": "", "doc": str(exc)})
+        if custom_items:
+            groups.insert(0, {"label": "自定义片段（console_menu.json）", "items": custom_items})
+
+        return {"groups": groups, "customPath": "studio/console_menu.json"}
+
+    def _console_exec(self, body: dict) -> dict:
+        """本地调试控制台：在助手进程内执行 Python 代码，方便随时测试新代码。
+
+        仅监听 127.0.0.1，注入 app/backend/tasker 等运行时对象；捕获 stdout/stderr
+        与最后一条表达式的值，任何异常都回传而不影响服务继续运行。
+        """
+        code = body.get("code", "")
+        if not isinstance(code, str) or not code.strip():
+            return {"ok": True, "out": ""}
+        ns = {
+            "__name__": "__console__",
+            "app": self.app,
+            "backend": self.app.backend,
+            "tasker": getattr(self.app.backend, "tasker", None),
+            "ROOT": ROOT,
+            "STUDIO": STUDIO,
+            "os": os, "sys": sys, "json": json, "re": re,
+            "time": time, "threading": threading,
+        }
+        buf = io.StringIO()
+        ok = True
+        try:
+            tree = ast.parse(code, "<console>")
+            last = tree.body[-1] if tree.body else None
+            head = tree.body[:-1] if isinstance(last, ast.Expr) else tree.body
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                if head:
+                    exec(compile(ast.Module(body=head, type_ignores=[]), "<console>", "exec"), ns)
+                if isinstance(last, ast.Expr):
+                    val = eval(compile(ast.Expression(last.value), "<console>", "eval"), ns)
+                    if val is not None:
+                        print(repr(val))
+        except Exception:
+            ok = False
+            buf.write(traceback.format_exc())
+        return {"ok": ok, "out": buf.getvalue()}
 
     def _shutdown(self, requested_at: float = 0.0):
         # v3.0.12：这个接口现在只由「退出」按钮和 main.py 的关窗监听调用，都是真退出。

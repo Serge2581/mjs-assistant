@@ -1408,10 +1408,65 @@ $("#btnQuit").onclick = async () => {
 // 关掉任意一个助手网页窗口都不再停掉整个服务，也不在 unload 时补发设置
 // （多窗口叠开或误关窗口时不再打断挂机、不再把界面配置刷空）；
 // 只有显式点「退出」按钮才走 /api/shutdown。
+if ($("#btnConsole")) {
+  $("#btnConsole").onclick = openConsoleModal;
+  $("#btnConsoleClose").onclick = closeConsoleModal;
+  $("#btnConsoleRun").onclick = runConsoleCode;
+  $("#btnConsoleClear").onclick = () => {
+    $("#consoleOut").textContent = "（暂无输出）";
+    $("#consoleOut").className = "console-out";
+    $("#consoleStatus").textContent = "";
+    $("#consoleStatus").className = "console-status";
+  };
+  $("#consoleModal").addEventListener("mousedown", (e) => {
+    if (e.target === $("#consoleModal")) closeConsoleModal();
+  });
+  $("#consoleFilter").addEventListener("input", renderConsoleMenu);
+  $("#btnConsoleRefresh").onclick = loadConsoleMenu;
+  $("#consoleMenuList").addEventListener("click", (e) => {
+    const fill = e.target.closest("[data-fill]");
+    if (fill) {
+      const code = $("#consoleCode");
+      code.value = fill.getAttribute("data-fill");
+      code.focus();
+      return;
+    }
+    const copy = e.target.closest("[data-copy]");
+    if (copy) consoleCopy(copy.getAttribute("data-copy"));
+  });
+  $("#consoleCode").addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      runConsoleCode();
+    }
+  });
+}
+
+if ($("#btnSelfhealRules")) {
+  $("#btnSelfhealRules").onclick = openSelfhealRulesModal;
+  $("#btnShRulesClose").onclick = closeSelfhealRulesModal;
+  $("#btnShRulesCancel").onclick = closeSelfhealRulesModal;
+  $("#btnShRulesSave").onclick = saveSelfhealRules;
+  $("#btnShRuleAdd").onclick = () => addSelfhealRuleRow("", "", "");
+  $("#btnShRulesReset").onclick = () => {
+    $("#shRulesRows").innerHTML = "";
+    addSelfhealRuleRow("十常侍蛊惑", ["蛊惑"], "handle_ten_reward");
+    toast("已填入默认规则，点「保存」后生效");
+  };
+  $("#selfhealRulesModal").addEventListener("mousedown", (e) => {
+    if (e.target === $("#selfhealRulesModal")) closeSelfhealRulesModal();
+  });
+}
+
 window.addEventListener("beforeunload", () => {});
 document.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) startTask();
   if (e.key === "Escape") {
+    const cModal = $("#consoleModal");
+    if (cModal && !cModal.classList.contains("hidden")) {
+      closeConsoleModal();
+      return;
+    }
     if (!$("#weightsPage").classList.contains("hidden")) {
       closeWeightsPage();
       return;
@@ -1419,5 +1474,92 @@ document.addEventListener("keydown", (e) => {
     if (S.running) stopTask();
   }
 });
+
+let consoleMenuGroups = [];
+async function loadConsoleMenu() {
+  const list = $("#consoleMenuList");
+  try {
+    const r = await fetch("/api/console_menu").then((x) => x.json());
+    consoleMenuGroups = r.groups || [];
+    renderConsoleMenu();
+  } catch (e) {
+    list.textContent = "加载函数菜单失败：" + e.message;
+  }
+}
+function renderConsoleMenu() {
+  const list = $("#consoleMenuList");
+  const kw = ($("#consoleFilter").value || "").trim().toLowerCase();
+  let html = "";
+  let total = 0;
+  for (const g of consoleMenuGroups) {
+    const items = (g.items || []).filter((it) =>
+      !kw || (it.call || "").toLowerCase().includes(kw) || (it.doc || "").toLowerCase().includes(kw)
+    );
+    if (!items.length) continue;
+    total += items.length;
+    html += `<div class="console-group-label">${escapeHtml(g.label)} (${items.length})</div>`;
+    for (const it of items) {
+      const call = it.call || "";
+      html += `<div class="console-item">
+        <div class="console-item-main">
+          <div class="console-item-call" title="可手动选中复制">${escapeHtml(call)}</div>
+          ${it.doc ? `<div class="console-item-doc">${escapeHtml(it.doc)}</div>` : ""}
+        </div>
+        <div class="console-item-btns">
+          <button class="btn mini" type="button" data-fill="${escapeHtml(call)}" title="填入代码框">填入</button>
+          <button class="btn mini" type="button" data-copy="${escapeHtml(call)}" title="复制到剪贴板">复制</button>
+        </div>
+      </div>`;
+    }
+  }
+  list.innerHTML = html || `<div class="console-empty">${kw ? "没有匹配的函数" : "暂无可用函数"}</div>`;
+}
+async function consoleCopy(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast("已复制：" + text.slice(0, 60), "ok");
+  } catch (e) {
+    // 退回到临时 textarea 选中复制
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); toast("已复制", "ok"); } catch (_) { toast("复制失败，请手动选中复制", "err"); }
+    ta.remove();
+  }
+}
+function openConsoleModal() {
+  $("#consoleModal").classList.remove("hidden");
+  const code = $("#consoleCode");
+  if (!code.value.trim()) code.value = "app.state, backend.tasker";
+  loadConsoleMenu();
+  setTimeout(() => code.focus(), 30);
+}
+function closeConsoleModal() {
+  $("#consoleModal").classList.add("hidden");
+}
+async function runConsoleCode() {
+  const code = $("#consoleCode").value;
+  const out = $("#consoleOut");
+  const status = $("#consoleStatus");
+  status.textContent = "执行中…";
+  status.className = "console-status";
+  try {
+    const r = await fetch("/api/console", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code }),
+    }).then((x) => x.json());
+    out.textContent = r.out || "（无输出）";
+    out.className = "console-out" + (r.ok ? "" : " err");
+    status.textContent = r.ok ? "成功" : "异常";
+    status.className = "console-status " + (r.ok ? "ok" : "err");
+  } catch (e) {
+    out.textContent = "请求失败：" + e.message;
+    out.className = "console-out err";
+    status.textContent = "失败";
+    status.className = "console-status err";
+  }
+}
 
 init();
