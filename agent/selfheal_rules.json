@@ -1,0 +1,9 @@
+[
+  {
+    "name": "十常侍蛊惑",
+    "all_of": [
+      "蛊惑"
+    ],
+    "action": "handle_ten_reward"
+  }
+]

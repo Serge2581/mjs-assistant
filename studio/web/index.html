@@ -5,7 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>名将杀助手</title>
 <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
-<link rel="stylesheet" href="/static/app.css?v=20261227sc" />
+<link rel="stylesheet" href="/static/app.css?v=20261228ui4" />
+<link rel="stylesheet" href="/static/event_prefs.css?v=20261228pr9" />
 </head>
 <body>
 <div class="app">
@@ -33,6 +34,7 @@
         <button class="btn mini" id="btnWinrateUpdate" title="读官网胜率接口 → 算名单 → 直接写进表格（旧表自动备份 .bak）">更新表</button>
         <button class="btn mini" id="btnWinrateFile" title="用 Excel / WPS 打开本地名单表（归隐名单及胜率表.xlsx）">归隐名单及胜率表</button>
         <button class="btn mini" id="btnPickOverlay" title="在游戏画面旁显示选将胜率面板">打开选将胜率</button>
+        <button class="btn mini" id="btnConsole" title="调试控制台：在助手进程内执行 Python 代码，方便随时测试新代码">控制台</button>
       </nav>
     </div>
 
@@ -100,18 +102,27 @@
     <section class="col-mid">
       <div class="panel settings-panel">
         <div class="panel-head">
-          <div>
+          <div class="panel-head-left">
             <div class="panel-title">任务设置</div>
             <div class="panel-sub" id="taskDesc">选择一个任务</div>
           </div>
+          <div class="panel-tag" id="taskEntry"></div>
           <div class="panel-head-right">
-            <div class="io-btns hidden" id="taskIoBtns">
-              <button class="btn mini" id="btnExportTask" type="button" title="把当前界面的无尽千里单骑任务参数 + 当前生效权重导出为一个 JSON 文件">导出配置</button>
-              <button class="btn mini" id="btnImportTask" type="button" title="选择导出的 JSON 文件，一键恢复任务参数和权重设置（立即生效，无需重启）">导入配置</button>
+            <div class="head-btn-row">
+              <div class="io-btns hidden" id="taskIoBtns">
+                <button class="btn gold-entry" id="btnExportTask" type="button" title="把当前界面的无尽千里单骑任务参数 + 当前生效权重导出为一个 JSON 文件">导出配置</button>
+                <button class="btn gold-entry" id="btnImportTask" type="button" title="选择导出的 JSON 文件，一键恢复任务参数和权重设置（立即生效，无需重启）">导入配置</button>
+              </div>
+              <button class="btn weights-entry" id="btnWeights" title="调整千里选点偏好（直接写回《赠礼节点选择评分表.xlsx》，改完立即生效）">千里选点偏好</button>
+            </div>
+            <div class="head-btn-row">
+              <div class="io-btns">
+                <button class="btn purple-entry" id="btnPetTable" type="button" title="打开宠物表：头像 / 技能 / 名字三列，新增宠物后手动填官方技能名，保存后 2~3 秒生效">宠物表</button>
+                <button class="btn purple-entry" id="btnXinwuTable" type="button" title="打开信物表：直接增删改「信物名 → 归属武将」，保存后 2~3 秒生效">信物表</button>
+              </div>
+              <button class="btn weights-entry" id="btnEventPrefs" type="button" title="事件选项偏好：为 25 个单次 + 3 个树状事件预设选项，预设项评分 100、其余 0，走评分系统分高优先">事件选项偏好</button>
             </div>
             <input type="file" id="importTaskFile" accept=".json,application/json" style="display:none" />
-            <button class="btn weights-entry" id="btnWeights" title="调整千里选点偏好（直接写回《赠礼节点选择评分表.xlsx》，改完立即生效）">千里选点偏好</button>
-            <div class="panel-tag" id="taskEntry"></div>
           </div>
         </div>
         <div class="form" id="form"></div>
@@ -170,10 +181,18 @@
               <input class="auto-num" id="restartDelay" type="number" min="3" max="600" step="1" value="12" />
               <span>秒</span>
             </div>
+            <div class="auto-row selfheal-inline">
+              <label class="check"><input type="checkbox" id="selfhealEnabled" /><span>失败</span></label>
+              <input class="auto-num" id="selfhealAfter" type="number" min="1" max="99" step="1" value="3" />
+              <span>次后内置脱困</span>
+              <span class="auto-count selfheal-count-inline" id="selfhealCount" hidden></span>
+            </div>
+            <div class="selfheal-note">说明：自动点选事件面板选项尝试内置脱困，脱困后继续原任务，不占上面的重启次数。</div>
           </div>
           <div class="auto-tools">
             <button class="btn mini" id="btnOpenLogs" title="打开按重启时间归档的运行日志">打开日志文件夹</button>
             <button class="btn mini" id="btnOpenRewards" title="打开每轮胜利/领取奖励截图">打开奖励文件夹</button>
+            <button class="btn mini sh-danger-btn" id="btnSelfhealRules" type="button" title="外置编辑内置脱困面板规则（保存在 agent/selfheal_rules.json，保存后立即生效）">脱困规则编辑（慎动）</button>
           </div>
         </div>
       </div>
@@ -235,7 +254,171 @@
   </div>
 </div>
 
+<!-- 二级页面：事件选项偏好（PR9，旧版「事件选项」改名；预设选项评分=100、其余=0，走评分系统） -->
+<div class="subpage hidden" id="eventPrefsPage">
+  <div class="subpage-bar">
+    <button class="btn ghost" id="btnEventPrefsBack">← 返回</button>
+    <div class="subpage-title">事件选项偏好（25 个单次 + 3 个树状事件 · 预设项 100 分 / 其余 0 分）</div>
+    <div class="subpage-actions">
+      <button class="btn mini" id="btnEventPrefsExport" type="button" title="把当前事件选项偏好（25 单次 + 3 树状 + 偏好预设）导出为独立 JSON，不含任务参数/权重/评分表">导出配置</button>
+      <button class="btn mini" id="btnEventPrefsImport" type="button" title="从导出的事件选项偏好 JSON 一键恢复（立即生效，无需重启）">导入配置</button>
+      <input type="file" id="importEventPrefsFile" accept=".json,application/json" style="display:none" />
+      <button class="btn mini" id="btnEventPrefsClear" title="清空全部事件（含树状）的偏好，全部恢复走评分表">清空偏好（全走评分表）</button>
+      <button class="btn mini primary" id="btnEventPrefsSave" title="立即把当前事件选项偏好写入并生效">保存并立即生效</button>
+    </div>
+  </div>
+  <div class="subpage-body">
+    <div class="weights-intro">
+      下面是目前福袋的 <b>25 个单次三选一事件</b>。点选项即可预设偏好，<b>每个事件三选一互斥</b>；点卡片右上角「取消」可让该事件回到按评分表打分。
+      已预设的选项记 <b>100 分</b>、同事件其余选项记 <b>0 分</b>，走评分系统按分高优先自动选中，<b>不改评分表原分值</b>；未预设的事件完全按评分表打分。
+      改动自动保存，<b>不用停任务、不用重启助手</b>；下方<b>偏好预设</b>可整套保存/切换，与千里选点偏好互不影响。
+    </div>
+    <div class="presets-bar" id="epPresetsBar"></div>
+    <div class="evc-grid" id="epChoicesGrid"></div>
+
+    <div class="evc-sec-head">
+      <div class="evc-sec-title">树状事件（多轮依次选 · 共 3 个）</div>
+      <div class="evc-sec-desc">
+        这 3 个事件选完第 1 轮会接着出第 2、第 3 轮。下面展示<b>当前选中分支</b>的路线，按你的偏好依次给 100 分；某一轮不点（或点左侧「按评分」）则那一轮走评分表打分。
+        <b>分支到此结束、或尚未轮到展开的空位均为灰色不可选</b>；游戏里若临时走了别的分支，不在偏好路径上的轮次自动按评分表兜底。
+      </div>
+    </div>
+    <div class="evc-tree-list" id="epTreeList"></div>
+  </div>
+</div>
+
+<!-- 二级页面：信物对照表（从任务设置头部「信物表」按钮进入） -->
+<div class="subpage hidden" id="xinwuOwnerPage">
+  <div class="subpage-bar">
+    <button class="btn ghost" id="btnXwBack">← 返回</button>
+    <div class="subpage-title">信物对照表（信物名 ↔ 归属武将）</div>
+    <div class="subpage-actions">
+      <input type="text" id="xwSearch" class="xw-search" placeholder="搜索信物名 / 武将名…" spellcheck="false" />
+      <button class="btn mini" id="btnXwExport" type="button" title="下载 Excel（含信物、武将、图标路径、图标缩略图和别名 sheet）">导出 Excel</button>
+      <button class="btn mini" id="btnXwImport" type="button" title="导入改好的 .xlsx（支持单元格内嵌图标图片，合并覆盖同名项）">导入 Excel</button>
+      <input type="file" id="xwExcelFile" accept=".xlsx" style="display:none" />
+      <button class="btn mini" id="btnXwAlias" type="button" title="编辑武将别名（把 OCR 错名或攻略叫法映射到标准武将名）">武将别名</button>
+      <button class="btn mini" id="btnXwOpenJson" type="button" title="用记事本等默认程序打开 resource/xinwu_owner.json">打开 JSON 文件</button>
+      <button class="btn mini" id="btnXwReset" type="button" title="清空你的改动，恢复代码内置对照表">恢复内置默认</button>
+      <button class="btn mini primary" id="btnXwSave" type="button" title="立即写入 resource/xinwu_owner.json，助手 2~3 秒内自动加载">保存并生效</button>
+    </div>
+  </div>
+  <div class="subpage-body">
+    <div class="weights-intro">
+      这里改的是<b>信物名 → 归属武将</b>的对应关系（商店卡面只写信物名，靠这张表认出是谁的）。点<b>保存并生效</b>后写入
+      <code>resource/xinwu_owner.json</code>，运行中的助手约 <b>2~3 秒自动加载，不用停任务、不用重启</b>。<br>
+      <b>图标对照</b>（可选）：给信物配上图标图片后，商店标题小字 OCR 认错/认不出时会改在卡片图标区做模板匹配兜底。图标图片统一存到
+      <code>resource/xinwu_tpl/</code>；Excel 导出带图标缩略图；导入时直接贴新图最优先、改 C 列路径次之、清空路径即取消图标。<br>
+      注意：① 信物名请按游戏内显示填写，<b>最多 6 个字</b>；武将填<b>标准名</b>（如「甄宓」，写「甄姬」也会自动归一）。② 想让某武将的信物优先拿、优先留背包，还要在上面任务设置的<b>「信物武将」名单</b>里加上他的武将名。
+    </div>
+    <div class="xw-toolbar">
+      <div class="xw-summary" id="xwSummary">加载中…</div>
+      <button class="btn mini" id="btnXwAdd" type="button">+ 新增信物</button>
+    </div>
+    <div class="xw-import-msg hidden" id="xwImportMsg"></div>
+    <div class="panel xw-alias-box hidden" id="xwAliasBox">
+      <div class="xw-alias-head">武将别名（可选）：左边写错名 / 别名，右边写要统一成的标准武将名</div>
+      <div id="xwAliasList"></div>
+      <button class="btn mini" id="btnXwAddAlias" type="button">+ 加一条别名</button>
+    </div>
+    <div class="xw-table-head">
+      <div>信物名（商店 / 背包上显示的字）</div>
+      <div>归属武将（标准名）</div>
+      <div>图标对照（可选：缩略图 + 路径，点「选图」上传）</div>
+      <div class="c">来源</div>
+      <div class="c">操作</div>
+    </div>
+    <div class="xw-table-body" id="xwRowsBox"></div>
+  </div>
+
+<!-- 二级页面：宠物对照表（从任务设置头部「宠物表」按钮进入） -->
+<div class="subpage hidden" id="petSkillPage">
+  <div class="subpage-bar">
+    <button class="btn ghost" id="btnPetBack">← 返回</button>
+    <div class="subpage-title">宠物对照表（头像 · 技能 · 名字）</div>
+    <div class="subpage-actions">
+      <input type="text" id="petSearch" class="xw-search" placeholder="搜索宠物名 / 技能名…" spellcheck="false" />
+      <button class="btn mini" id="btnPetOpenJson" type="button" title="用记事本等默认程序打开 resource/pet_skill.json">打开 JSON 文件</button>
+      <button class="btn mini" id="btnPetReset" type="button" title="清空你的改动，恢复代码内置对照表">恢复内置默认</button>
+      <button class="btn mini primary" id="btnPetSave" type="button" title="立即写入 resource/pet_skill.json，助手 2~3 秒内自动加载">保存并生效</button>
+    </div>
+  </div>
+  <div class="subpage-body">
+    <div class="weights-intro">
+      这里维护<b>宠物名字 → 官方技能名</b>的对照关系（技能名玩家改不了，是认出宠物的身份依据）。
+      遇到新宠物时点<b>+ 新增宠物</b>，填上<b>名字</b>和<b>技能</b>即可；头像可点「选图」上传，不传则由头像自学习自动补齐。<br>
+      点<b>保存并生效</b>后写入 <code>resource/pet_skill.json</code>，运行中的助手约 <b>2~3 秒自动加载，不用停任务、不用重启</b>。技能名填 1~5 个汉字，且不能与别的宠物重复。<br>
+      <span class="pet-intro-warn">新增宠物时，<b>名字一定要填游戏内实际显示的名字</b>（如果被改过名，就填改过后的名字），否则助手无法识别该宠物。</span>
+    </div>
+    <div class="xw-toolbar">
+      <div class="xw-summary" id="petSummary">加载中…</div>
+      <button class="btn mini" id="btnPetAdd" type="button">+ 新增宠物</button>
+    </div>
+    <div class="pet-table-head"><div>头像</div><div>技能（官方技能名）</div><div>名字（游戏内实际名字）</div></div>
+    <div class="pet-table-body" id="petRowsBox"></div>
+  </div>
+</div>
+
+<!-- 内置脱困规则小型编辑窗口 -->
+<div class="sh-modal-mask hidden" id="selfhealRulesModal">
+  <div class="sh-modal-box">
+    <div class="sh-modal-head">
+      <span class="sh-modal-title">内置脱困规则</span>
+      <button class="btn mini" id="btnShRulesClose" type="button">关闭</button>
+    </div>
+    <div class="sh-modal-tip">第一列写面板名；第二列写关键词（多个用逗号分隔，需同时出现才命中）；第三列写处理方法（已有的 custom_action 名，可下拉选或手填，如 handle_ten_reward）。保存后立即生效，不用重启。</div>
+    <div class="sh-table-head"><span>面板名</span><span>关键词</span><span>处理方法</span><span></span></div>
+    <div class="sh-table-body" id="shRulesRows"></div>
+    <div class="sh-modal-foot">
+      <button class="btn mini" id="btnShRuleAdd" type="button">+ 加一条</button>
+      <button class="btn mini" id="btnShRulesReset" type="button" title="把内置默认规则填回编辑框（点保存才落盘）">恢复默认</button>
+      <span class="sh-foot-spacer"></span>
+      <button class="btn mini" id="btnShRulesCancel" type="button">取消</button>
+      <button class="btn mini primary" id="btnShRulesSave" type="button">保存</button>
+    </div>
+    <datalist id="shActionList"></datalist>
+  </div>
+</div>
+
+<!-- 调试控制台（执行 Python 代码，随时测试新代码） -->
+<div class="sh-modal-mask hidden" id="consoleModal">
+  <div class="sh-modal-box console-box">
+    <div class="sh-modal-head">
+      <span class="sh-modal-title">调试控制台</span>
+      <span class="console-warn">不要乱动，除非你知道你在干什么</span>
+      <button class="btn mini" id="btnConsoleClose" type="button">关闭</button>
+    </div>
+    <div class="sh-modal-tip">
+      在助手进程内执行 Python 代码，可直接用 <code>app</code> / <code>backend</code> / <code>tasker</code> 等对象。
+      最后一行若是表达式会自动回显结果，print 输出也会显示。<b>只在本地 127.0.0.1 可用。</b>
+      左侧函数菜单自动收录运行时所有可用函数（新增函数重启后自动加入），点「填入」或「复制」即可用；
+      自定义片段可编辑 <code>studio/console_menu.json</code>，即时生效。
+    </div>
+    <div class="console-layout">
+      <div class="console-menu">
+        <div class="console-menu-head">
+          <input type="text" id="consoleFilter" class="console-filter" placeholder="搜索函数名 / 说明…" spellcheck="false" />
+          <button class="btn mini" id="btnConsoleRefresh" type="button" title="重新反射运行时函数菜单">刷新</button>
+        </div>
+        <div class="console-menu-list" id="consoleMenuList">加载中…</div>
+      </div>
+      <div class="console-right">
+        <textarea id="consoleCode" class="console-code" spellcheck="false"
+          placeholder="输入 Python 代码，Ctrl+Enter 执行…&#10;例：app.state, backend.tasker"></textarea>
+        <div class="console-actions">
+          <button class="btn mini primary" id="btnConsoleRun" type="button">执行 (Ctrl+Enter)</button>
+          <button class="btn mini" id="btnConsoleClear" type="button">清空输出</button>
+          <span class="sh-foot-spacer"></span>
+          <span class="console-status" id="consoleStatus"></span>
+        </div>
+        <pre id="consoleOut" class="console-out">（暂无输出）</pre>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div class="toast-wrap" id="toasts"></div>
-<script src="/static/app.js?v=20261227sj"></script>
+<script src="/static/app.js?v=20261228pr6pet"></script>
+<script src="/static/event_prefs.js?v=20261228pr9"></script>
 </body>
 </html>

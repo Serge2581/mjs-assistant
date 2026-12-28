@@ -371,18 +371,37 @@ def _click_and_wait(context, box):
 
 
 # 循环点击验证
-def _click_until_gone(context, roi, expected, click_delay=0.5, max_tries=15):
+def _click_until_gone(context, roi, expected, click_delay=0.5, max_tries=15,
+                      top_grace=1.0, hero_name=None):
     """按 expected 的先后顺序点奖励，点完继续确认界面是否已经离开。
 
     Maa 的 order_by="Expected" 实测不生效（武将栏上已经踩过一次：配置写着
     「信物 > 驰援」，界面两项都在却先点了驰援）。所以这里自己 OCR 全栏、
     按 expected 的下标排序再点，保证「先拿信物」这种规则真的生效。
+
+    2026-12-26 实机修复（BUG-5，*马超已排驰援8第一却点成信物）：旧版是「第一遍 OCR
+    认到哪个就点哪个」，弹窗淡入/两字标签「驰援」漏读时，次选的「信物」立刻被点掉并关页，
+    首选驰援连补认机会都没有。补认窗口（top_grace，默认 1.0 秒）内若只见到次选词而首选
+    wanted[0] 尚未出现，先短轮询补认首选；超时仍认不到才点当前可见的最高优先词。
+    仅「该武将的驰援在驰援名单里、且还没拿过驰援（本页首选也是驰援）」时才开补认窗口；
+    驰援已拿过或不在名单里一律不等补认，直接点当前可见的最高优先项。
     """
     wanted = [w for w in (expected or []) if w]
     if not wanted:
         return None
     first_text = None
     found_once = False
+    grace = 0.0
+    if top_grace and roi == GIFT_REWARD_ROI and wanted[0] == "驰援":
+        clean_h = _hero_alias(hero_name) if hero_name else ""
+        if clean_h:
+            try:
+                cat2_raw = _gift_ctx_get().get("cat2", "")
+                if "驰援" not in _taken_of(clean_h) and _in_named_list(clean_h, cat2_raw, CAT2_DEFAULT):
+                    grace = max(0.0, float(top_grace))
+            except Exception:  # noqa: BLE001
+                pass
+    grace_deadline = time.time() + grace
     for _attempt in range(max_tries):
         items = _all_ocr(context, roi)
         hit = None
@@ -392,11 +411,16 @@ def _click_until_gone(context, roi, expected, click_delay=0.5, max_tries=15):
                     if hit is None or idx < hit[0]:
                         hit = (idx, text, box)
                     break
-        # 首次点击前：最优先词还没 OCR 到、只认到次优先词时，先给右栏约 1 秒加载时间（最多前 4 轮），
-        # 防「顺序是驰援>资助，但驰援字样晚半拍出现，结果先点走了资助」（2026-12-24 萧何实例）。
-        if hit is not None and not found_once and hit[0] > 0 and _attempt < 4:
-            time.sleep(_jitter(0.25))
-            continue
+        # 首次点击前：最优先词还没 OCR 到、只认到次优先词时，给右栏加载时间
+        # （2026-12-24 萧何实例 + BUG-5 驰援精准补认窗口）
+        if hit is not None and not found_once and hit[0] > 0:
+            if time.time() < grace_deadline or _attempt < 4:
+                time.sleep(_jitter(0.25))
+                continue
+            if grace:
+                seen_txt = " | ".join(t for t, _b in items if t)[:220]
+                print(f"[GiftAgent] 补认窗口内未 OCR 到首选「{wanted[0]}」，改点可见项「{hit[1]}」"
+                      f"（栏内识别：{seen_txt or '空'}）")
         if hit is None:
             if found_once:
                 break

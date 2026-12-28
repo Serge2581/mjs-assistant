@@ -300,53 +300,34 @@ def _feifei_yield_log(message):
 
 @AgentServer.custom_recognition("feifei_node")
 class FeifeiNode(CustomRecognition):
-    """地图上的朏朏节点：按 node_feifei 权重参与特殊地点统一池竞争（先拿 N 次时临时提到 100）。"""
+    """地图上的朏朏节点：走通用特殊地点池 _pick_special_location 评分，池选中 feifei 时返回其图标框点开。
+
+    2026-12-28 提速：原实现先做 2 次全屏/大区 OCR（战斗+弹窗防呆、找「朏」文字标签定框），
+    单次 ~950ms。通用池 _pick_special_location 本就以 _match("朏朏.png") 模板把朏朏作为独立候选，
+    且返回的 dec 已含图标框 box；37x28 小图标模板天然免疫「偶遇朏朏」弹窗大字标题误认
+    （该坑是 OCR 认「朏」字独有的），故直接消费通用池结果即可，0 次 OCR、与通用池同口径。
+    """
 
     def analyze(self, context, argv):
         img = _canvas(getattr(argv, "image", None))
         if img is None:
             return None
-        text = " ".join(t for t, _ in _ocr_image(context, img, (0, 0, 1280, 720), None))
-        if any(w in text for w in ("展开手牌", "结束回合", "出牌阶段")):
+        dec = _pick_special_location(context, img, _load_weights())
+        if not dec:
             return None
-        # 弹窗标题「偶遇朏朏」与地图节点标签「朏朏」都含「朏」且落在标签 ROI 内，
-        # 弹窗已开着时不能把标题当标签去点上方图标（会乱点弹窗并循环）
-        if any(k in text for k in ("偶遇朏朏", "再想一想", "选择事件", "选择武将")):
-            return None
-        box = None
-        source = ""
-        # 1) 地图节点文字标签「朏朏」（排除弹窗标题「偶遇朏朏」）
-        for t, b in _ocr_image(context, img, (150, 120, 1020, 500), None):
-            if "朏" in t and len(t) <= 4 and "偶遇" not in t:
-                cx = b[0] + b[2] // 2
-                # 文字一般在图标正下方，点它上方约 38px 的图标中心
-                ty = max(110, b[1] - 38)
-                box = (cx - 30, ty - 20, 60, 40)
-                source = f"[Feifei] 地图 OCR 认到「{t}」标签 @{b}，点上方图标 ({cx},{ty})"
-                break
-        if box is None:
-            # 2) 模板兜底（放宽到整个地图区域）
-            hit = _match(img, "朏朏.png", _FEIFEI_NODE_ROI, _FEIFEI_NODE_THRESHOLD)
-            if hit:
-                raw_box, score = hit
-                box = tuple(raw_box)
-                source = f"[Feifei] 地图模板认到朏朏图标 得分{score:.3f} @{raw_box}"
-        if box is None:
-            return None
-
         done = _feifei_rewards_done()
         boosted, fei_sc = _feifei_current_weight()
-        dec = _pick_special_location(context, img, _load_weights())
         tag = ("已拿完·权重 0" if done else
                (f"提权·伙伴已拿 {_feifei_partner_taken()}/{min(_feifei_boost_n(), _FEIFEI_PARTNER_MAX)}" if boosted
                 else f"常规·伙伴已拿 {_feifei_partner_taken()}"))
-        if dec and dec.get("kind") == "feifei":
+        if dec.get("kind") == "feifei":
+            box = tuple(dec["box"])
             _feifei_yield_log(
-                f"{source} → 特殊地点池选中朏朏（{tag}，权重 {dec['score']} 分）")
+                f"[Feifei] 通用池选中朏朏（{tag}，权重 {dec['score']} 分）@{box}")
             return box
         _feifei_yield_log(
             f"[Feifei] 朏朏（{tag}）权重 {fei_sc} "
-            f"本轮未进特殊地点池首选（让位 {dec.get('label') if dec else '无'}）")
+            f"本轮未进特殊地点池首选（让位 {dec.get('label')}）")
         return None
 
 
@@ -390,6 +371,16 @@ class FeifeiPick(CustomAction):
             found, rows = _scan_feifei_layout(context, img) if img is not None else ({}, [])
             is_panel = (len(found) >= 2 and len({r["effect"] for r in rows
                                                 if r["effect"] in _FEIFEI_EFFECT_PRIORITY}) >= 2)
+            if not is_panel and attempt < 3:
+                # BUG-12：防 OCR 抖动把仍开着的面板误判成「已关闭」而虚记次数：
+                # 还见得到伙伴描述或标题则继续等下一帧清晰图
+                still_open = any(r.get("effect") for r in rows)
+                if not still_open and img is not None:
+                    still_open = any("朏" in t for t, _ in _ocr_image(context, img, (320, 30, 640, 120), None))
+                if still_open:
+                    print(f"[Feifei] 第 {attempt}/3 次面板疑似仍开着但未完整识出选项，继续等待清晰帧")
+                    time.sleep(0.4)
+                    continue
             if not is_panel:
                 # 面板已关闭：本轮点中过选项 → 本局已拿朏朏次数 +1（先拿 N 次提权用）
                 last = _feifei_chosen[0]
@@ -406,6 +397,7 @@ class FeifeiPick(CustomAction):
             chosen, box, tag = _feifei_pick_choice(found, rows)
             if chosen is None:
                 print(f"[Feifei] 第 {attempt}/3 次暂不点击：{tag}")
+                time.sleep(0.5)
                 continue
             cx, cy = int(box[0] + box[2] // 2), int(box[1] + box[3] // 2)
             _feifei_chosen[0] = chosen
@@ -1320,6 +1312,48 @@ def _shop_targets(items, names):
     return out
 
 
+def _shop_icon_supplement(img, items, names):
+    """商店货架：标题 OCR 没认出是已知信物的卡，试着用「图标对照」认一下，补上 (信物名, 标题框) 候选。
+
+    BUG-13：只补当前信物名单（names）需要的信物，且后续 _buy_shop_card 仍会开详情弹窗做文字确认，
+    不会盲买。复用 19 模块的 XINWU_ICON / _match_xinwu_icon_roi / _load_xinwu_owner_external。
+    """
+    _load_xinwu_owner_external()
+    if not XINWU_ICON or img is None:
+        return items
+    seen_boxes = []
+    extra = []
+    for t, box in items:
+        if not box or len(box) < 4:
+            continue
+        if not (SHOP_CARD_Y[0] <= box[1] <= SHOP_CARD_Y[1]):
+            continue
+        if box[2] > 115 or box[3] > 40:
+            continue
+        raw_t = (t or "").replace(" ", "").strip()
+        if any(w in raw_t for w in ("专区", "行囊", "刷新", "售罄", "购买")):
+            continue
+        if _shop_xinwu_owner(raw_t):
+            continue                      # 文字已经认出是已知信物，无需图标兜底
+        # 同一标题框附近已有候选则跳过
+        if any(abs(box[0] - bx) < 30 and abs(box[1] - by) < 20 for bx, by in seen_boxes):
+            continue
+        seen_boxes.append((box[0], box[1]))
+        cx = box[0] + box[2] // 2
+        # 商店卡片布局：标题在上方（y≈166~170），图标画在标题下方约 4~112px 区域（点卡中心约 +80px）
+        roi = (cx - 52, box[1] + box[3] + 4, 104, 108)
+        key, sc, sec = _match_xinwu_icon_roi(img, roi)
+        if not key:
+            continue
+        owner = XINWU_OWNER.get(key, "")
+        if owner and (owner in names or key in names):
+            extra.append((key, box))
+            print(f"[ShopIcon] 图标认出信物「{key}」（{owner}的信物，相似度 {sc:.2f}，原标题 OCR「{raw_t or '空'}」）", flush=True)
+    if extra:
+        return list(items) + extra
+    return items
+
+
 # 货架上这些文字不是商品卡，别拿去当"疑似信物"点开
 SHOP_NON_HERO = ("行囊", "将印", "箭盾", "马鞍", "板面", "专区", "售罄", "购买",
                  "折扣", "元宝", "刷新", "小铺", "商品", "限购", "信物", "武将",
@@ -1352,7 +1386,7 @@ def _shop_lookalikes(items, names, want_items):
     out = []
     for text, box in items:
         s = (text or "").replace(" ", "")
-        if not re.fullmatch(r"[\u4e00-\u9fa5《》]{2,5}", s):
+        if not re.fullmatch(r"[\u4e00-\u9fa5《》]{2,6}", s):
             continue
         if not (SHOP_CARD_Y[0] <= box[1] <= SHOP_CARD_Y[1]):
             continue
@@ -1546,6 +1580,8 @@ class HandleShopPriority(CustomAction):
         items = _shop_clear_update_popup(context, items)
         if _has_popup(items):
             return True
+        # BUG-13：标题 OCR 漏读的卡，用图标对照补候选（不盲买，仍走详情文字确认）
+        items = _shop_icon_supplement(_grab(context), items, names)
 
         # 名单武将对应的信物名（洛神泪→甄姬、太平要术→张角）
         want = []
@@ -1561,7 +1597,7 @@ class HandleShopPriority(CustomAction):
         titles = [
             (t, b)
             for t, b in items
-            if re.fullmatch(r"[\u4e00-\u9fa5《》]{2,5}", (t or "").replace(" ", ""))
+            if re.fullmatch(r"[\u4e00-\u9fa5《》]{2,6}", (t or "").replace(" ", ""))
             and SHOP_CARD_Y[0] <= b[1] <= SHOP_CARD_Y[1]
         ]
         print(f"[ShopBuy] 货架候选: "
@@ -1624,13 +1660,14 @@ class HandleShopPriority(CustomAction):
             if not items and rnd < 1:
                 items = _wait_shop(context)
             items = _shop_clear_update_popup(context, items)
+            items = _shop_icon_supplement(_grab(context), items, names)
             if items and not any(m in " ".join(t for t, _ in items) for m in SHOP_MARKS):
                 print("[ShopBuy] 不在商店了，收手")
                 break
             titles = [
                 (t, b)
                 for t, b in items
-                if re.fullmatch(r"[\u4e00-\u9fa5《》]{2,5}", (t or "").replace(" ", ""))
+                if re.fullmatch(r"[\u4e00-\u9fa5《》]{2,6}", (t or "").replace(" ", ""))
                 and SHOP_CARD_Y[0] <= b[1] <= SHOP_CARD_Y[1]
             ]
             print(f"[ShopBuy] 货架补货了，再看一轮（已买 {'、'.join(bought) or '无'}）")

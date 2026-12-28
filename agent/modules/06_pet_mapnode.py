@@ -696,7 +696,7 @@ def _pick_special_location(context, img, w, money=None, circles=None, use_cache=
     # 必须「框和圆重叠 → 看圆底部有没有金色商店徽章」才能区分真商店和误命中（与 ShopMoneyGate 同一口径）。
     if circles is None:
         try:
-            circles = _map_event_circles(img) or []
+            circles = _event_circle_candidates(img) or []
         except Exception:  # noqa: BLE001
             circles = []
         circles = [c for c in circles if not _node_banned(c[0], c[1])]
@@ -747,11 +747,29 @@ def _pick_special_location(context, img, w, money=None, circles=None, use_cache=
     else:
         fx = fy = None
 
-    max_ev = max(int(w.get(k, 0)) for k, _l, _kw in NODE_EVENT_CATS)
+    max_ev = _map_event_max_weight(w)
+    cat_labels = {k: label for k, label, _a in NODE_EVENT_CATS}
     for c in circles:
         cx, cy, r = c[0], c[1], c[2]
+        # 战斗节点（圆下方白色交叉双剑角标）不是事件人像，不参与特殊地点池
+        try:
+            if _is_battle_circle(img, cx, cy, r):
+                continue
+        except Exception:  # noqa: BLE001
+            pass
+        # 自学习头像命中 → 直接用该类真实权重；未命中才退回「最高人像权重」试错路径
+        try:
+            cat_key, cat_sc = _map_event_recognize_circle(img, cx, cy, r)
+        except Exception:  # noqa: BLE001
+            cat_key, cat_sc = None, 0.0
+        if cat_key is not None:
+            ev_sc = _map_event_weight(cat_key, w)
+            ev_label = f"{cat_labels.get(cat_key, cat_key)}(头像{cat_sc},权重{ev_sc}分)"
+        else:
+            ev_sc = max_ev
+            ev_label = f"人像圆(最高人像权重{max_ev}分)"
         base_cands.append(_mk("portrait", None, (int(cx - r), int(cy - r), int(2 * r), int(2 * r)),
-                              max_ev, f"人像圆(最高人像权重{max_ev}分)"))
+                              ev_sc, ev_label))
 
     # 正分池：图标与人像同权竞争，只按分数高低与地图位置排
     pos = [c for c in base_cands if c["score"] >= 0]
@@ -837,10 +855,13 @@ class MapNodeGuard(CustomRecognition):
         _sample_hero_attrs(context, img)
 
         now = time.time()
+        tap_gap = max(1.0, float(param.get("tap_gap") or 3.0))
+        min_check = max(1.0, float(param.get("min_check") or 2.5))
         st = self._state.setdefault(tpl_name, {
             "prev_roi": None, "prev_full": None,
             "patch_box": None, "prev_patch": None,
-            "last_key": None, "nodes": {}, "all_cool_log": 0.0,
+            "last_key": None, "last_click_ts": 0.0,
+            "nodes": {}, "all_cool_log": 0.0, "gap_log": 0.0,
         })
         nodes = st["nodes"]
         cur_roi = _gray_small(img, roi)
@@ -861,6 +882,11 @@ class MapNodeGuard(CustomRecognition):
                 if cp is not None and cp.shape == st["prev_patch"].shape and \
                         float(np.abs(cp - st["prev_patch"]).mean()) >= 3.5:
                     big_change = True
+            elapsed = max(0.0, now - float(st.get("last_click_ts") or 0.0))
+            if not big_change and elapsed < min_check:
+                # BUG-6：弹窗/路径动画还没走完（正常火堆面板要 2~4s 才出来）：不判失败、不清冷却、
+                # 保留点击前基准帧，下一轮继续拿同一基准比对，避免慢弹窗被误判。
+                return None
             st["prev_roi"] = None
             _special_pick_cache["ts"] = 0.0  # 冷却/命中状态更新，强制下一轮重算特殊地点池
             if big_change:
@@ -874,13 +900,13 @@ class MapNodeGuard(CustomRecognition):
                     if nd["hits"] >= limit:
                         nd["cool"] = now + cooldown
                         nd["hits"] = 0
-                        print(f"[Map] ⚠「{tpl_name}」@{lkey} 累计 {limit} 次无反应 → "
+                        print(f"[Map] ⚠「{tpl_name}」@{lkey} 连续 {limit} 次点击均无反应 → "
                               f"仅冷却该坐标 {cooldown / 60:.0f} 分钟，改试其他同图标候选")
                     else:
-                        # 立即短冷却该点 45 秒，让本轮优先轮换其他候选
-                        nd["cool"] = now + 45.0
-                        print(f"[Map] 「{tpl_name}」@{lkey} 点完无明显变化 → 该点休息 45s 换其他候选"
-                              f"（累计第 {nd['hits']}/{limit} 次）")
+                        # 首击常被动画吞：不冷却 45s，满足 tap_gap 后在下方原地补点
+                        nd["cool"] = 0.0
+                        print(f"[Map] 「{tpl_name}」@{lkey} 点击 {elapsed:.1f}s 仍无变化 → 原地补点"
+                              f"（即将第 {nd['hits'] + 1}/{limit} 次尝试，暂不冷却）")
 
         # 2) 收集当前候选，排除冷却中的，优先 hits 小、分数高
         cands = _match_all(img, tpl_name, roi, threshold)
@@ -902,17 +928,28 @@ class MapNodeGuard(CustomRecognition):
             st["last_key"] = None
             return None
 
-        # 统一特殊地点池裁决：与所有人像圆、其他图标放在同一池比权重（让位时 prev_roi 保持 None 不误计失败）
+        # 距上次点同一坐标不足 tap_gap 秒的暂不重发点击，防连点打断弹窗动画（BUG-6）
+        ready = [it for it in alive if now - float(nodes[it[2]].get("last_tap") or 0.0) >= tap_gap]
+        if not ready:
+            if now - float(st.get("gap_log", 0.0)) > 30:
+                st["gap_log"] = now
+                left = max(tap_gap - (now - float(nodes[it[2]].get("last_tap") or 0.0)) for it in alive)
+                print(f"[Map] 「{tpl_name}」候选刚点过不到 {tap_gap:.0f}s，等动画约 {max(1, int(left))}s 再定")
+            st["last_key"] = None
+            return None
+
+        # 统一特殊地点池裁决：与所有人像圆、其他图标放在同一池比权重（让位时不记失败、清掉旧观察基准）
         w = _load_weights()
         if tpl_name in NODE_ICON_WKEY:
             dec = _pick_special_location(context, img, w)
             if not dec or dec.get("kind") != "icon" or dec.get("tpl") != tpl_name:
                 st["last_key"] = None
+                st["prev_roi"] = None
                 _node_wlog(f"[Map] 「{tpl_name}」本轮让位特殊地点池赢家：{dec.get('label') if dec else '无'}", 30)
                 return None
 
-        alive.sort(key=lambda item: (int(nodes[item[2]].get("hits", 0)), -item[1]))
-        box, score, key = alive[0]
+        ready.sort(key=lambda item: (int(nodes[item[2]].get("hits", 0)), -item[1]))
+        box, score, key = ready[0]
         cx, cy = box[0] + box[2] // 2, box[1] + box[3] // 2
         patch_box = (max(0, cx - 32), max(0, cy - 32), 64, 64)
         st["prev_roi"] = cur_roi
@@ -920,4 +957,6 @@ class MapNodeGuard(CustomRecognition):
         st["patch_box"] = patch_box
         st["prev_patch"] = _gray_small(img, patch_box, (32, 32))
         st["last_key"] = key
+        st["last_click_ts"] = now
+        nodes[key]["last_tap"] = now
         return box

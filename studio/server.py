@@ -6,17 +6,26 @@
 
 from __future__ import annotations
 
+import ast
+import base64
+import binascii
+import contextlib
+import hashlib
+import inspect
+import io
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
 import time
+import traceback
 import uuid
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs, quote
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BOOT_LOG = os.path.join(ROOT, "tools", "tmp", "studio_boot.log")
@@ -64,11 +73,78 @@ from weights import (  # noqa: E402
     preset_apply, preset_delete, preset_save, reset_weights, save_weights,
 )
 import scoreboard as SB  # noqa: E402  （千里选点偏好：读写《赠礼节点选择评分表.xlsx》）
+import event_option_prefs as EP  # noqa: E402  （事件选项偏好：预设选项评分=100）
 
 
 def _now() -> str:
     return time.strftime("%H:%M:%S")
 
+
+SELFHEAL_RULES_FILE = os.path.join(ROOT, "agent", "selfheal_rules.json")
+SELFHEAL_DEFAULT_RULES = [
+    {"name": "十常侍蛊惑", "all_of": ["蛊惑"], "action": "handle_ten_reward"},
+]
+
+
+def _selfheal_action_names() -> list:
+    try:
+        import glob as _glob
+        texts = "\n".join(open(fp, encoding="utf-8").read() for fp in _glob.glob(os.path.join(ROOT, "agent", "modules", "*.py")))
+        return sorted(set(re.findall(r'@AgentServer\.custom_action\(\s*["\']([A-Za-z0-9_]+)["\']', texts)))
+    except Exception:
+        return []
+
+
+def _selfheal_rules_state() -> dict:
+    rules = None
+    if os.path.isfile(SELFHEAL_RULES_FILE):
+        try:
+            data = json.loads(open(SELFHEAL_RULES_FILE, encoding="utf-8-sig").read())
+            if isinstance(data, dict):
+                data = data.get("rules")
+            if isinstance(data, list):
+                rules = data
+        except Exception:
+            pass
+    if rules is None:
+        rules = [dict(r, all_of=list(r["all_of"])) for r in SELFHEAL_DEFAULT_RULES]
+    return {"ok": True, "rules": rules, "actions": _selfheal_action_names()}
+def _selfheal_rules_save(body: dict) -> dict:
+    if body.get("reset"):
+        rules = [dict(r, all_of=list(r["all_of"])) for r in SELFHEAL_DEFAULT_RULES]
+    else:
+        raw = body.get("rules")
+        if not isinstance(raw, list):
+            raise ValueError("rules 必须是列表")
+        if len(raw) > 50:
+            raise ValueError("最多 50 条规则")
+        rules = []
+        for i, it in enumerate(raw, 1):
+            if not isinstance(it, dict):
+                raise ValueError(f"第 {i} 行格式不正确")
+            name = str(it.get("name") or "").strip()
+            kws = it.get("all_of") or []
+            if isinstance(kws, str):
+                kws = re.split(r"[,，、;；]+", kws)
+            kws = list(dict.fromkeys(str(k).strip() for k in kws if str(k).strip()))
+            action = str(it.get("action") or "").strip()
+            if not name and not kws and not action:
+                continue  # 整行全空的占位行直接忽略
+            if not name or len(name) > 30:
+                raise ValueError(f"第 {i} 行面板名为空或超过 30 字")
+            if not kws:
+                raise ValueError(f"第 {i} 行「{name}」关键词不能为空（多个用逗号分隔）")
+            if not action or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", action):
+                raise ValueError(f"第 {i} 行「{name}」处理方法要填 custom_action 名（英文标识符，如 handle_ten_reward）")
+            rules.append({"name": name, "all_of": kws, "action": action})
+    tmp = SELFHEAL_RULES_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(rules, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, SELFHEAL_RULES_FILE)
+    out = _selfheal_rules_state()
+    out["rules"] = rules
+    return out
 
 class Hub:
     """日志/事件总线：每个 SSE 客户端一个队列。"""
@@ -204,6 +280,8 @@ class App:
             "restartMax": int(be.restart_max),
             "restartDelay": int(be.restart_delay),
             "soundOnDone": bool(be.sound_on_done),
+            "selfhealEnabled": bool(getattr(be, "selfheal_enabled", True)),
+            "selfhealAfter": int(getattr(be, "selfheal_after", 3)),
         }
 
     def _apply_settings(self, data: dict):
@@ -217,12 +295,17 @@ class App:
                 be.restart_max = max(1, min(99, int(data["restartMax"])))
             if "restartDelay" in data:
                 be.restart_delay = max(3, min(600, int(data["restartDelay"])))
+            if "selfhealEnabled" in data:
+                be.selfheal_enabled = bool(data["selfhealEnabled"])
+            if "selfhealAfter" in data:
+                be.selfheal_after = max(1, min(99, int(data["selfhealAfter"])))
         except Exception:
             pass
 
     def settings_payload(self) -> dict:
         payload = self._settings_for_save()
         payload["restartCount"] = int(self.backend.restart_count)
+        payload["selfhealCount"] = int(getattr(self.backend, "selfheal_count", 0))
         return payload
 
     def reload_interface(self):
@@ -779,6 +862,479 @@ class App:
         return {"ok": True, **self.pick_state()}
 
 
+XINWU_OWNER_JSON = os.path.join(ROOT, "resource", "xinwu_owner.json")
+
+_XW_DOC = [
+    "信物对照表（信物名 -> 归属武将标准名）。可在界面「信物对照表」二级页或直接改本文件，保存后约 2~3 秒自动生效，无需重启。",
+    "以 _ 开头的键是说明/别名配置；值为 null 表示删除该内置映射。",
+]
+
+
+def _builtin_xinwu_tables():
+    """从 agent/modules 静态解析内置 XINWU_OWNER / HERO_ALIAS（只读 AST，不 import 避免副作用）。"""
+    out = {"xinwu": {}, "alias": {}}
+    srcs = [
+        (os.path.join(ROOT, "agent", "modules", "03_feifei_ocr_bag.py"), "XINWU_OWNER", "xinwu"),
+        (os.path.join(ROOT, "agent", "modules", "01_core_gift_stash.py"), "HERO_ALIAS", "alias"),
+    ]
+    for p, var, key in srcs:
+        try:
+            with open(p, encoding="utf-8") as f:
+                tree = ast.parse(f.read())
+        except Exception:
+            continue
+        for node in tree.body:
+            target, val = None, None
+            if isinstance(node, ast.AnnAssign):
+                target, val = node.target, node.value
+            elif isinstance(node, ast.Assign) and node.targets:
+                target, val = node.targets[0], node.value
+            if getattr(target, "id", "") == var and val is not None:
+                try:
+                    d = ast.literal_eval(val)
+                except Exception:
+                    continue
+                if isinstance(d, dict):
+                    out[key] = {str(k): str(v) for k, v in d.items()}
+    return out
+
+
+def _xinwu_owner_state():
+    """返回当前生效对照表、内置表与自定义别名（规则与 agent 热加载保持一致）。"""
+    tables = _builtin_xinwu_tables()
+    builtin = tables["xinwu"]
+    base_alias = tables["alias"]
+    raw = {}
+    if os.path.isfile(XINWU_OWNER_JSON):
+        with open(XINWU_OWNER_JSON, encoding="utf-8-sig") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            raise ValueError("xinwu_owner.json 顶层必须是 JSON 对象")
+    merged = dict(builtin)
+    for k, v in raw.items():
+        if not isinstance(k, str) or k.startswith("_") or not k.strip():
+            continue
+        ik = k.replace(" ", "").strip()
+        if v is None or (isinstance(v, str) and not v.strip()):
+            merged.pop(ik, None)
+        elif isinstance(v, str):
+            hv = v.strip()
+            merged[ik] = base_alias.get(hv, hv)
+    custom_alias = {}
+    raw_alias = raw.get("_别名")
+    if isinstance(raw_alias, dict):
+        for ak, av in raw_alias.items():
+            if isinstance(ak, str) and isinstance(av, str) and ak.strip() and av.strip():
+                custom_alias[ak.strip()] = av.strip()
+    icons = {}
+    raw_icons = raw.get("_图标")
+    if isinstance(raw_icons, dict):
+        for ik, iv in raw_icons.items():
+            if isinstance(ik, str) and isinstance(iv, str) and ik.strip() and not ik.startswith("_"):
+                key_c = ik.replace(" ", "").strip()
+                if key_c in merged and iv.strip():
+                    icons[key_c] = iv.strip()
+    items = [{"item": k, "hero": v} for k, v in merged.items()]
+    return {
+        "ok": True,
+        "items": items,
+        "builtin": builtin,
+        "aliases": custom_alias,
+        "icons": icons,
+        "path": "resource/xinwu_owner.json",
+    }
+
+
+def _write_xinwu_owner_payload(payload: dict):
+    tmp = XINWU_OWNER_JSON + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, XINWU_OWNER_JSON)
+
+XINWU_TPL_DIR = os.path.join(ROOT, "resource", "xinwu_tpl")
+
+
+def _import_openpyxl():
+    pylibs = os.path.join(ROOT, "tools", "pylibs")
+    if os.path.isdir(pylibs) and pylibs not in sys.path:
+        sys.path.insert(0, pylibs)
+    import openpyxl
+    from openpyxl.drawing.image import Image as XLImage
+    from openpyxl.styles import Font, PatternFill, Alignment
+    from PIL import Image as PILImage
+    return openpyxl, XLImage, Font, PatternFill, Alignment, PILImage
+
+
+def _safe_icon_stem(item: str) -> str:
+    s = re.sub(r'[\\/:*?"<>|\s]+', "_", str(item or "").strip()).strip("_")
+    return s or "icon"
+
+
+def _pil_from_bytes(raw_bytes: bytes):
+    """校验图片字节并完整读入内存（不持有临时 BytesIO 句柄）。"""
+    openpyxl, _, _, _, _, PILImage = _import_openpyxl()
+    im = PILImage.open(io.BytesIO(raw_bytes))
+    im.load()
+    if im.mode not in ("RGB", "RGBA"):
+        im = im.convert("RGBA" if "A" in im.getbands() else "RGB")
+    if im.width < 8 or im.height < 8:
+        raise ValueError(f"图片太小（{im.width}×{im.height}），不像有效的信物图标")
+    if max(im.width, im.height) > 256:
+        # 防止误把整张截图当图标：等比缩到 256 以内
+        im = im.copy()
+        im.thumbnail((256, 256))
+    return im
+
+
+def _write_icon_pil_to_tpl(im, item: str) -> str:
+    os.makedirs(XINWU_TPL_DIR, exist_ok=True)
+    stem = _safe_icon_stem(item)
+    final_p = os.path.abspath(os.path.join(XINWU_TPL_DIR, f"{stem}.png"))
+    tmp_p = final_p + ".tmp.png"
+    im.save(tmp_p, format="PNG")
+    os.replace(tmp_p, final_p)
+    if os.path.splitdrive(final_p)[0].lower() == os.path.splitdrive(os.path.abspath(ROOT))[0].lower():
+        return os.path.relpath(final_p, os.path.abspath(ROOT)).replace("\\", "/")
+    return final_p.replace("\\", "/")
+
+
+def _icon_pil_thumbnail_bytes(im, max_side=64):
+    im2 = im.copy()
+    im2.thumbnail((max_side, max_side))
+    bio = io.BytesIO()
+    im2.save(bio, format="PNG")
+    bio.seek(0)
+    return bio
+
+
+def _build_xinwu_xlsx() -> bytes:
+    openpyxl, XLImage, Font, PatternFill, Alignment, PILImage = _import_openpyxl()
+    st = _xinwu_owner_state()
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "信物对照表"
+    headers = ["信物名", "归属武将", "图标文件", "图标预览", "来源"]
+    ws.append(headers)
+    for c in range(1, 6):
+        cell = ws.cell(1, c)
+        cell.font = Font(bold=True)
+        cell.fill = PatternFill("solid", fgColor="FCE8C8")
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[1].height = 24
+    widths = {1: 20, 2: 18, 3: 38, 4: 14, 5: 10}
+    for col, w in widths.items():
+        ws.column_dimensions[openpyxl.utils.get_column_letter(col)].width = w
+    ws.freeze_panes = "A2"
+
+    icons = st.get("icons") or {}
+    builtin = st.get("builtin") or {}
+    bufs = []   # 保持图片流存活到 save 完成
+    meta_rows = []  # [(item, 嵌入预览图md5, C列路径)]，导入时用来区分“旧预览”和“用户新贴图”
+    for idx, row in enumerate(st["items"], start=2):
+        item, hero = row["item"], row["hero"]
+        icon_rel = icons.get(item, "")
+        src = "新增" if item not in builtin else ("内置" if builtin[item] == hero else "已改内置")
+        full = ""
+        if icon_rel:
+            full = icon_rel if os.path.isabs(icon_rel) else os.path.normpath(os.path.join(ROOT, icon_rel))
+        c_path = icon_rel
+        if full and os.path.isfile(full) and os.path.normcase(os.path.abspath(full)).startswith(os.path.normcase(os.path.abspath(ROOT) + os.sep)):
+            c_path = os.path.relpath(os.path.abspath(full), os.path.abspath(ROOT)).replace("\\", "/")
+        ws.append([item, hero, c_path or "", "", src])
+        ws.row_dimensions[idx].height = 20
+        for c in (1, 2, 5):
+            ws.cell(idx, c).alignment = Alignment(vertical="center")
+        if full and os.path.isfile(full):
+            try:
+                im = _pil_from_bytes(open(full, "rb").read())
+                bio = _icon_pil_thumbnail_bytes(im, 96)
+                bufs.append(bio)
+                from PIL import Image as _P
+                tmp_im = _P.open(io.BytesIO(bio.getvalue()))
+                ws.row_dimensions[idx].height = max(24, tmp_im.height * 0.75 + 6)
+                emb_md5 = hashlib.md5(bio.getvalue()).hexdigest()
+                meta_rows.append([item, emb_md5, c_path or ""])
+                xl_img = XLImage(bio)
+                xl_img.anchor = f"D{idx}"
+                ws.add_image(xl_img)
+            except Exception:
+                pass
+
+    ws2 = wb.create_sheet("武将别名")
+    ws2.append(["别名或OCR错名", "标准武将名"])
+    ws2.cell(1, 1).font = Font(bold=True)
+    ws2.cell(1, 2).font = Font(bold=True)
+    ws2.column_dimensions["A"].width = 24
+    ws2.column_dimensions["B"].width = 24
+    for ak, av in (st.get("aliases") or {}).items():
+        ws2.append([ak, av])
+
+    ws_m = wb.create_sheet("_xw_meta")
+    ws_m.append(["item", "preview_md5", "c_path"])
+    for mr in meta_rows:
+        ws_m.append(mr)
+    ws_m.sheet_state = "hidden"
+
+    ws3 = wb.create_sheet("填写说明")
+    notes = [
+        "信物对照表 Excel 填写说明",
+        "1. 主表「信物对照表」：A 列信物名（游戏内名称，最多 6 个字），B 列归属武将标准名（必填）。",
+        "2. 图标对照（可选）：",
+        "   换图标方法一：直接在这行的 D 列「图标预览」上粘贴新图标图片（新贴的图最优先，C 列不用动）；",
+        "   换图标方法二：把 C 列「图标文件」改成新图片的路径（相对助手目录或绝对路径均可）。",
+        "   取消这行的图标：清空 C 列路径即可（导出自带的旧预览图会被自动忽略，不会误当成新图）。",
+        "   提示：只贴信物图标本身，别截整张屏幕（超大图片会自动缩到 256px 内）。",
+        "   导入时图标会统一复制/转换成 resource/xinwu_tpl/<信物名>.png，换电脑或打包也不怕路径失效。",
+        "3. 导入规则：合并模式——Excel 里出现的信物会新增或覆盖（归属和图标以 Excel 为准）；",
+        "   Excel 里没出现的现有信物保持不变。导出后 C 列会自动填好路径，所以原样导回图标完全不变。",
+        "4. 武将别名写在第二个 sheet「武将别名」：把左边错名统一成右边标准名。",
+        "5. 保存 xlsx 后回到助手二级页面点「导入 Excel」；导入成功后运行中的助手约 2~3 秒自动生效，无需重启。",
+        "6. 想让某信物优先购买、留背包，记得还要在任务设置的「信物武将」名单里加上对应武将名。",
+    ]
+    for n in notes:
+        ws3.append([n])
+    ws3.column_dimensions["A"].width = 110
+
+    out = io.BytesIO()
+    wb.save(out)
+    _ = bufs  # 保持引用到保存结束
+    return out.getvalue()
+
+
+def _import_xinwu_xlsx(raw_bytes: bytes) -> dict:
+    openpyxl, _, _, _, _, _ = _import_openpyxl()
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True, keep_links=False)
+    except Exception as e:
+        raise ValueError(f"Excel 文件打不开（请确认是 .xlsx 格式）：{e}")
+
+    ws = wb["信物对照表"] if "信物对照表" in wb.sheetnames else wb.worksheets[0]
+    max_col = ws.max_column or 2
+
+    def _h(row_vals, *keys):
+        for idx, v in enumerate(row_vals):
+            s = str(v or "").strip()
+            if s and any(k in s for k in keys):
+                return idx + 1
+        return None
+
+    first_vals = [ws.cell(1, c).value for c in range(1, max_col + 1)]
+    is_header = any("信物" in str(v or "") for v in first_vals[:2]) or any("武将" in str(v or "") for v in first_vals[:3])
+    if is_header:
+        col_item = _h(first_vals, "信物名") or _h(first_vals, "信物") or 1
+        col_hero = _h(first_vals, "归属武将", "武将名") or _h(first_vals, "武将") or 2
+        col_icon = _h(first_vals, "图标文件", "图标路径")
+        start_row = 2
+    else:
+        col_item, col_hero, col_icon, start_row = 1, 2, (3 if max_col >= 3 else None), 1
+
+    manifest_md5 = {}
+    manifest_cpath_md5 = {}
+    if "_xw_meta" in wb.sheetnames:
+        wm = wb["_xw_meta"]
+        for mr in range(2, (wm.max_row or 1) + 1):
+            it_m = str(wm.cell(mr, 1).value or "").strip()
+            md_m = str(wm.cell(mr, 2).value or "").strip()
+            cp_m = str(wm.cell(mr, 3).value or "").replace("/", "\\").strip()
+            if it_m and md_m:
+                manifest_md5[it_m] = md_m
+            if cp_m and md_m:
+                manifest_cpath_md5[cp_m.lower()] = md_m
+
+    # 提取嵌入图片（优先 D 列，其次同一行里的任意图片；同列多张图时后一张（最上层）生效），按 Excel 行号索引
+    embedded_by_row = {}
+    embedded_first_col = {}
+    for im_obj in (getattr(ws, "_images", []) or []):
+        try:
+            anc = im_obj.anchor
+            frm = getattr(anc, "_from", None)
+            if frm is None:
+                continue
+            r_excel = int(frm.row) + 1
+            c_excel = int(frm.col) + 1
+            data = im_obj._data()
+        except Exception:
+            continue
+        if not data:
+            continue
+        # D 列（第 4 列）图片优先；D 列已有图片时不被别的列覆盖
+        if r_excel not in embedded_by_row or c_excel == 4 or embedded_first_col.get(r_excel) != 4:
+            embedded_by_row[r_excel] = data
+            embedded_first_col[r_excel] = c_excel
+
+    errors = []
+    staged = []       # [(row_excel, item, hero, pil_img_or_None, clear_icon_bool)]
+    seen_items = set()
+    for r in range(start_row, (ws.max_row or start_row) + 1):
+        raw_item = ws.cell(r, col_item).value if col_item else None
+        raw_hero = ws.cell(r, col_hero).value if col_hero else None
+        raw_icon = ws.cell(r, col_icon).value if col_icon else None
+        item = str(raw_item or "").replace(" ", "").strip()
+        hero = str(raw_hero or "").strip()
+        icon_txt = str(raw_icon or "").strip()
+        has_emb = r in embedded_by_row
+        if not item and not hero and not icon_txt and not has_emb:
+            continue
+        row_no = f"第 {r} 行"
+        if not item:
+            errors.append(f"{row_no}：没填信物名（归属武将：{hero or '空'}）")
+            continue
+        if len(item) > 6:
+            errors.append(f"{row_no}：信物「{item}」超过 6 个字（目前只支持最多 6 字）")
+            continue
+        if not hero:
+            errors.append(f"{row_no}：信物「{item}」没填归属武将")
+            continue
+        if item in seen_items:
+            errors.append(f"{row_no}：信物「{item}」在 Excel 里重复出现")
+            continue
+        seen_items.add(item)
+
+        pil_im = None
+        clear_icon = False
+        try:
+            emb_md5 = hashlib.md5(embedded_by_row[r]).hexdigest() if has_emb else ""
+            cp_key = icon_txt.replace("/", "\\").strip().lower() if icon_txt else ""
+            is_old_preview = has_emb and (
+                (item in manifest_md5 and manifest_md5[item] == emb_md5)
+                or (cp_key and manifest_cpath_md5.get(cp_key) == emb_md5)
+            )
+            # 规则：
+            # 1) 用户在 D 列新贴/换过图（嵌入图哈希与导出预览不同）→ 新图最优先；
+            # 2) 否则 C 列有路径 → 按 C 列路径读原图（保留清晰度）；
+            # 3) C 列被清空且 D 列只是导出旧预览（或无图）→ 取消该信物的图标配置。
+            if has_emb and not is_old_preview:
+                pil_im = _pil_from_bytes(embedded_by_row[r])
+            elif icon_txt:
+                full = icon_txt if os.path.isabs(icon_txt) else os.path.normpath(os.path.join(ROOT, icon_txt))
+                if not os.path.isfile(full):
+                    errors.append(f"{row_no}：信物「{item}」的图标文件不存在：{icon_txt}")
+                    continue
+                pil_im = _pil_from_bytes(open(full, "rb").read())
+            else:
+                clear_icon = True
+        except Exception as e:
+            errors.append(f"{row_no}：信物「{item}」的图标图片读取失败（{e}）")
+            continue
+        staged.append((r, item, hero, pil_im, clear_icon))
+
+    # 解析「武将别名」sheet（可选）
+    alias_rows = []
+    if "武将别名" in wb.sheetnames:
+        wa = wb["武将别名"]
+        for r in range(1, (wa.max_row or 0) + 1):
+            ak = str(wa.cell(r, 1).value or "").strip()
+            av = str(wa.cell(r, 2).value or "").strip()
+            if r == 1 and ("别名" in ak or "错名" in ak):
+                continue
+            if not ak and not av:
+                continue
+            if not ak or not av:
+                errors.append(f"「武将别名」第 {r} 行：别名和标准武将名要成对填写")
+                continue
+            alias_rows.append((ak, av))
+
+    if errors:
+        raise ValueError("Excel 里有问题，本次未做任何修改：\n" + "\n".join(errors[:25])
+                         + (f"\n……共 {len(errors)} 处问题" if len(errors) > 25 else ""))
+
+    # 校验全部通过后才写文件
+    cur = _xinwu_owner_state()
+    merged = {row["item"]: row["hero"] for row in cur["items"]}
+    icons = dict(cur.get("icons") or {})
+    builtin = tables_builtin = cur.get("builtin") or {}
+    old_keys = set(merged)
+    new_cnt = 0
+    icon_cnt = 0
+    for _r, item, hero, pil_im, clear_icon in staged:
+        if item not in merged:
+            new_cnt += 1
+        merged[item] = hero
+        if pil_im is not None:
+            icons[item] = _write_icon_pil_to_tpl(pil_im, item)
+            icon_cnt += 1
+        elif clear_icon:
+            icons.pop(item, None)
+    icons = {k: v for k, v in icons.items() if k in merged}
+
+    aliases = dict(cur.get("aliases") or {})
+    for ak, av in alias_rows:
+        aliases[ak] = av
+
+    payload = {"_说明": _XW_DOC, "_别名": aliases, "_图标": icons}
+    payload.update(merged)
+    for bk in builtin:
+        if bk not in merged and bk not in payload:
+            payload[bk] = None
+    _write_xinwu_owner_payload(payload)
+    updated = len(staged) - new_cnt
+    return {"ok": True, "total": len(merged), "added": new_cnt, "updated": updated, "icons": icon_cnt}
+
+PET_SKILL_JSON = os.path.join(ROOT, "resource", "pet_skill.json")
+PET_ICON_DIR = os.path.join(ROOT, "resource", "pet")
+PET_LEARNED_DIR = os.path.join(ROOT, "agent", "learned_pets")
+
+def _builtin_pet_skills():
+    """从 agent/modules/20_pet_learn.py 静态解析权威内置 SwitchPet.PET_SKILL（只读 AST，避免副作用）。"""
+    try:
+        with open(os.path.join(ROOT, "agent", "modules", "20_pet_learn.py"), encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name == "SwitchPet":
+                for st in node.body:
+                    if isinstance(st, ast.Assign) and any(getattr(t, "id", "") == "PET_SKILL" for t in st.targets):
+                        d = ast.literal_eval(st.value)
+                        if isinstance(d, dict):
+                            return {str(k): str(v) for k, v in d.items()}
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
+
+
+def _pet_icon_path(name):
+    """按宠物标准名找头像：主图 resource/pet/<名>.png，其次自学习样本。"""
+    safe = os.path.basename(str(name or "").strip())
+    if not safe or safe in (".", ".."):
+        return ""
+    main = os.path.join(PET_ICON_DIR, safe + ".png")
+    if os.path.isfile(main):
+        return os.path.relpath(main, ROOT).replace("\\", "/")
+    try:
+        with open(os.path.join(PET_LEARNED_DIR, "manifest.json"), encoding="utf-8") as f:
+            samples = (json.load(f) or {}).get("samples") or []
+        for it in samples:
+            if it.get("key") == safe and os.path.basename(str(it.get("file") or "")) == it.get("file"):
+                p = os.path.join(PET_LEARNED_DIR, it["file"])
+                if os.path.isfile(p):
+                    return os.path.relpath(p, ROOT).replace("\\", "/")
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _pet_skill_state():
+    """宠物对照表状态：rows=[{name, skill, icon}]，builtin=内置表。"""
+    builtin = _builtin_pet_skills()
+    try:
+        with open(PET_SKILL_JSON, encoding="utf-8") as f:
+            data = json.load(f) or {}
+    except Exception:  # noqa: BLE001
+        data = {}
+    skills = data.get("skills") if isinstance(data, dict) else None
+    if not isinstance(skills, dict):
+        skills = dict(builtin)
+    rows = [{"name": str(k), "skill": str(v), "icon": _pet_icon_path(k)}
+            for k, v in skills.items() if isinstance(v, str) and v.strip()]
+    return {"ok": True, "path": "resource/pet_skill.json", "rows": rows, "builtin": builtin}
+
+
+def _write_pet_skill_payload(payload):
+    tmp = PET_SKILL_JSON + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, PET_SKILL_JSON)
+
 APP: "App | None" = None
 
 
@@ -849,6 +1405,22 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:  # noqa: BLE001
             return self._json({"ok": False, "error": str(e)}, 500)
 
+    def _event_prefs_post(self, body: dict):
+        try:
+            if body.get("preset"):
+                p = body["preset"]
+                res = EP.preset_op(
+                    p.get("action", "save"), p.get("slot"), p.get("name"),
+                    p.get("single"), p.get("tree"),
+                )
+                return self._json({"ok": True, **res})
+            cur = EP.save_prefs(body.get("single"), body.get("tree"), body.get("presets"))
+            return self._json({"ok": True, "prefs": cur, "presets": EP.preset_list()})
+        except ValueError as e:
+            return self._json({"ok": False, "error": str(e)}, 400)
+        except Exception as e:  # noqa: BLE001
+            return self._json({"ok": False, "error": str(e)}, 500)
+
     # -------------------------------------------------------- 路由
     def do_GET(self):
         path = urlparse(self.path).path
@@ -859,6 +1431,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(self.app.bootstrap())
         if path in ("/api/weights", "/api/score"):
             return self._score_get()
+        if path == "/api/event_option_prefs":
+            return self._json(EP.payload())
         if path == "/api/score/feifei":
             try:
                 vals = self.app.score_values()
@@ -884,6 +1458,55 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, jpeg, "image/jpeg", {"X-Frame-Seq": str(self.app.frame_seq)})
         if path == "/api/events":
             return self._sse()
+        if path == "/api/pet_skill":
+            try:
+                if not os.path.isfile(PET_SKILL_JSON):
+                    _write_pet_skill_payload({"version": 1, "skills": _builtin_pet_skills(), "pending": {}})
+                return self._json(_pet_skill_state())
+            except Exception as e:
+                return self._json({"ok": False, "error": f"读取宠物对照表失败：{e}"}, 500)
+        if path == "/api/pet_skill/icon":
+            try:
+                name = (parse_qs(urlparse(self.path).query).get("name") or [""])[0].strip()
+                rel = _pet_icon_path(name)
+                full = os.path.abspath(os.path.join(ROOT, rel)) if rel else ""
+                if not full.startswith(os.path.abspath(ROOT) + os.sep) or not os.path.isfile(full):
+                    return self._send(404, b"", "image/png")
+                return self._send(200, open(full, "rb").read(), "image/png")
+            except Exception:
+                return self._send(404, b"", "image/png")
+        if path == "/api/xinwu_owner":
+            try:
+                return self._json(_xinwu_owner_state())
+            except Exception as e:
+                return self._json({"ok": False, "error": f"读取对照表失败：{e}"}, 500)
+        if path == "/api/xinwu_owner/export":
+            try:
+                data = _build_xinwu_xlsx()
+                fname = f"信物对照表_{time.strftime('%Y%m%d_%H%M')}.xlsx"
+                return self._send(
+                    200, data,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    {"Content-Disposition": f"attachment; filename=xinwu_owner.xlsx; filename*=UTF-8''{quote(fname)}"},
+                )
+            except Exception as e:
+                return self._json({"ok": False, "error": f"导出 Excel 失败：{e}"}, 500)
+        if path == "/api/xinwu_owner/icon_preview":
+            try:
+                rel = (parse_qs(urlparse(self.path).query).get("path") or [""])[0].strip()
+                full = os.path.abspath(rel if os.path.isabs(rel) else os.path.join(ROOT, rel))
+                root_abs = os.path.abspath(ROOT) + os.sep
+                ext = os.path.splitext(full)[1].lower()
+                if not full.startswith(root_abs) or ext not in (".png", ".jpg", ".jpeg", ".webp", ".bmp") or not os.path.isfile(full):
+                    return self._send(404, b"", "image/png")
+                mime = "image/png" if ext == ".png" else ("image/jpeg" if ext in (".jpg", ".jpeg") else "image/" + ext[1:])
+                return self._send(200, open(full, "rb").read(), mime)
+            except Exception:
+                return self._send(404, b"", "image/png")
+        if path == "/api/selfheal_rules":
+            return self._json(_selfheal_rules_state())
+        if path == "/api/console_menu":
+            return self._json(self._console_menu())
         if path.startswith("/static/"):
             return self._static(path[len("/static/"):])
         return self._send(404, b"not found", "text/plain")
@@ -920,6 +1543,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(self.app.restart_agent())
         if path in ("/api/weights", "/api/score"):
             return self._score_post(body)
+        if path == "/api/event_option_prefs":
+            return self._event_prefs_post(body)
         if path == "/api/score/feifei":
             try:
                 cur_vals = self.app.score_values()
@@ -988,7 +1613,323 @@ class Handler(BaseHTTPRequestHandler):
             # 现在等 2.5 秒：期间页面若重新拉过 bootstrap 就认为是刷新，取消退出。
             threading.Thread(target=self._shutdown, args=(time.time(),), daemon=True).start()
             return self._json({"ok": True})
+        if path == "/api/pet_skill":
+            try:
+                if body.get("action") == "reset":
+                    builtin = _builtin_pet_skills()
+                    _write_pet_skill_payload({"version": 1, "skills": builtin, "pending": {}})
+                    return self._json({"ok": True, "count": len(builtin), "reset": True})
+                raw_rows = body.get("rows")
+                if not isinstance(raw_rows, list):
+                    return self._json({"ok": False, "error": "参数 rows 格式不正确"}, 400)
+                clean = {}
+                for r in raw_rows:
+                    if not isinstance(r, dict):
+                        continue
+                    name = str(r.get("name") or "").strip()
+                    skill = str(r.get("skill") or "").strip()
+                    if not name and not skill:
+                        continue
+                    if not name:
+                        return self._json({"ok": False, "error": "存在只填了技能名、没填宠物名字的行"}, 400)
+                    if not skill:
+                        return self._json({"ok": False, "error": f"宠物「{name}」还没填技能名"}, 400)
+                    if not re.fullmatch(r"[\u4e00-\u9fff]{1,5}", skill):
+                        return self._json({"ok": False, "error": f"「{name}」技能名「{skill}」需为 1~5 个汉字"}, 400)
+                    if name in clean:
+                        return self._json({"ok": False, "error": f"宠物「{name}」重复了，请合并或删掉重复行"}, 400)
+                    clean[name] = skill
+                seen_skill = {}
+                for name, skill in clean.items():
+                    if skill in seen_skill:
+                        return self._json({"ok": False, "error": f"技能「{skill}」同时填给了「{seen_skill[skill]}」和「{name}」，会导致技能反查认错人"}, 400)
+                    seen_skill[skill] = name
+                for up in (body.get("icon_uploads") or []):
+                    if not isinstance(up, dict):
+                        continue
+                    nm = str(up.get("name") or "").strip()
+                    if nm not in clean or not up.get("data_b64"):
+                        continue
+                    raw = base64.b64decode(str(up["data_b64"]).split(",", 1)[-1])
+                    im = _pil_from_bytes(raw)
+                    from PIL import Image as _PILImage
+                    im = im.resize((56, 56), _PILImage.LANCZOS)
+                    os.makedirs(PET_ICON_DIR, exist_ok=True)
+                    im.save(os.path.join(PET_ICON_DIR, nm + ".png"))
+                try:
+                    with open(PET_SKILL_JSON, encoding="utf-8") as f:
+                        old = json.load(f) or {}
+                    pending = old.get("pending") if isinstance(old, dict) else {}
+                except Exception:  # noqa: BLE001
+                    pending = {}
+                # 被删掉的内置宠物写 null 墓碑，否则热加载又会被内置表补回来
+                for bk in _builtin_pet_skills():
+                    if bk not in clean:
+                        clean[bk] = None
+                _write_pet_skill_payload({"version": 1, "skills": clean, "pending": pending})
+                return self._json({"ok": True, "count": len([v for v in clean.values() if v])})
+            except Exception as e:
+                return self._json({"ok": False, "error": f"保存宠物对照表失败：{e}"}, 500)
+        if path == "/api/xinwu_owner":
+            try:
+                tables = _builtin_xinwu_tables()
+                if body.get("action") == "reset":
+                    payload = {"_说明": _XW_DOC, "_别名": {}, "_图标": {}}
+                    payload.update(tables["xinwu"])
+                    _write_xinwu_owner_payload(payload)
+                    return self._json({"ok": True, "count": len(tables["xinwu"]), "reset": True})
+
+                raw_items = body.get("items")
+                if not isinstance(raw_items, list):
+                    return self._json({"ok": False, "error": "参数 items 格式不正确"}, 400)
+                clean_items = {}
+                for row in raw_items:
+                    if not isinstance(row, dict):
+                        return self._json({"ok": False, "error": "存在格式不正确的行"}, 400)
+                    item = str(row.get("item") or "").replace(" ", "").strip()
+                    hero = str(row.get("hero") or "").strip()
+                    if not item and not hero:
+                        continue
+                    if not item:
+                        return self._json({"ok": False, "error": f"存在未填写信物名的行（武将：{hero or '空'}）"}, 400)
+                    if len(item) > 6:
+                        return self._json({"ok": False, "error": f"信物「{item}」超过 6 个字，识别器目前只支持最多 6 字信物名"}, 400)
+                    if not hero:
+                        return self._json({"ok": False, "error": f"信物「{item}」还没填归属武将名"}, 400)
+                    if item in clean_items:
+                        return self._json({"ok": False, "error": f"信物「{item}」重复了，请合并或删掉重复行"}, 400)
+                    clean_items[item] = hero
+
+                clean_alias = {}
+                raw_alias = body.get("aliases") or {}
+                if isinstance(raw_alias, dict):
+                    for ak, av in raw_alias.items():
+                        ak_s, av_s = str(ak or "").strip(), str(av or "").strip()
+                        if ak_s and av_s and not ak_s.startswith("_"):
+                            clean_alias[ak_s] = av_s
+
+                # 图标：先用上传的新图片（data_b64）落盘到 resource/xinwu_tpl/，再合并路径配置
+                staged_uploads = []
+                for up in (body.get("icon_uploads") or []):
+                    if not isinstance(up, dict):
+                        continue
+                    uitem = str(up.get("item") or "").replace(" ", "").strip()
+                    b64 = str(up.get("data_b64") or "")
+                    if not uitem or uitem not in clean_items or not b64:
+                        continue
+                    if b64.startswith("data:") and "," in b64:
+                        b64 = b64.split(",", 1)[1]
+                    try:
+                        raw_img = base64.b64decode(b64, validate=True)
+                    except (binascii.Error, ValueError) as e:
+                        return self._json({"ok": False, "error": f"信物「{uitem}」上传的图标 base64 无效：{e}"}, 400)
+                    try:
+                        staged_uploads.append((uitem, _pil_from_bytes(raw_img)))
+                    except Exception as e:
+                        return self._json({"ok": False, "error": f"信物「{uitem}」的图标文件不是有效图片：{e}"}, 400)
+
+                cur_icons = {}
+                try:
+                    cur_icons = (_xinwu_owner_state().get("icons") or {})
+                except Exception:
+                    pass
+                clean_icons = dict(cur_icons)
+                if isinstance(body.get("icons"), dict):
+                    clean_icons = {}
+                    for ik, iv in body["icons"].items():
+                        k_s = str(ik or "").replace(" ", "").strip()
+                        v_s = str(iv or "").strip()
+                        if k_s in clean_items and v_s:
+                            clean_icons[k_s] = v_s
+                for uitem, pil_im in staged_uploads:
+                    clean_icons[uitem] = _write_icon_pil_to_tpl(pil_im, uitem)
+                clean_icons = {k: v for k, v in clean_icons.items() if k in clean_items}
+
+                payload = {"_说明": _XW_DOC, "_别名": clean_alias, "_图标": clean_icons}
+                payload.update(clean_items)
+                cur_items = set(clean_items)
+                # 被删掉的原有键写成 null（删除墓碑），避免下次热加载又被内置表补回来
+                for d in (body.get("deleted") or []):
+                    dk = str(d or "").replace(" ", "").strip()
+                    if dk and dk not in cur_items:
+                        payload[dk] = None
+                # 兜底：用户新增后删掉、但原本就在内置表里的键也要置 null
+                for bk in tables["xinwu"]:
+                    if bk not in cur_items and bk not in payload:
+                        payload[bk] = None
+
+                _write_xinwu_owner_payload(payload)
+                return self._json({"ok": True, "count": len(clean_items)})
+            except Exception as e:
+                return self._json({"ok": False, "error": f"保存对照表失败：{e}"}, 500)
+        if path == "/api/xinwu_owner/import":
+            try:
+                b64 = str(body.get("data_b64") or "")
+                if b64.startswith("data:") and "," in b64:
+                    b64 = b64.split(",", 1)[1]
+                if not b64:
+                    return self._json({"ok": False, "error": "没有收到 Excel 文件内容"}, 400)
+                if len(b64) > 50 * 1024 * 1024:
+                    return self._json({"ok": False, "error": "Excel 文件过大（超过 35MB）"}, 400)
+                raw_xlsx = base64.b64decode(b64)
+                res = _import_xinwu_xlsx(raw_xlsx)
+                return self._json(res)
+            except ValueError as e:
+                return self._json({"ok": False, "error": str(e)}, 400)
+            except Exception as e:
+                return self._json({"ok": False, "error": f"导入 Excel 异常：{e}"}, 500)
+        if path == "/api/selfheal_rules":
+            try:
+                return self._json(_selfheal_rules_save(body))
+            except ValueError as e:
+                return self._json({"ok": False, "error": str(e)}, 400)
+            except Exception as e:
+                return self._json({"ok": False, "error": f"保存自愈规则失败：{e}"}, 500)
+        if path == "/api/console":
+            return self._json(self._console_exec(body))
         return self._send(404, b"not found", "text/plain")
+
+    @staticmethod
+    def _fn_params(fn) -> str:
+        """取可调用对象的参数签名（去 self），用于生成可直接复制的调用模板。"""
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return "..."
+        parts = []
+        for p in sig.parameters.values():
+            if p.name in ("self", "cls"):
+                continue
+            if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+                continue
+            parts.append(p.name if p.default is inspect.Parameter.empty else f"{p.name}=...")
+        return ", ".join(parts)
+
+    def _console_menu(self) -> dict:
+        """反射运行时可用函数，生成控制台菜单。
+
+        新加到 app/backend/tasker 的方法、以及已加载 agent/core 模块的顶层函数，
+        都会被自动收录，无需手动登记；另外合并外置 studio/console_menu.json 里的自定义片段。
+        """
+        groups = []
+        seen = set()
+        for obj_name, label, obj in [
+            ("app", "app（服务 App）", self.app),
+            ("backend", "backend（引擎 MaaBackend）", self.app.backend),
+            ("tasker", "tasker（Maa 任务器）", getattr(self.app.backend, "tasker", None)),
+        ]:
+            if obj is None:
+                continue
+            items = []
+            for name in dir(obj):
+                if name.startswith("__"):
+                    continue
+                try:
+                    fn = getattr(obj, name)
+                except Exception:
+                    continue
+                if not callable(fn):
+                    continue
+                key = (obj_name, name)
+                if key in seen:
+                    continue
+                seen.add(key)
+                doc = (inspect.getdoc(fn) or "").strip().splitlines()
+                items.append({
+                    "name": name,
+                    "call": f"{obj_name}.{name}({self._fn_params(fn)})",
+                    "doc": doc[0].strip() if doc else "",
+                })
+            items.sort(key=lambda it: (it["name"].startswith("_"), it["name"].lower()))
+            if items:
+                groups.append({"label": label, "items": items})
+
+        # 已加载的 agent / core 模块里的顶层函数（新写的自由函数默认进来）
+        mod_items = {}
+        for mname, mod in list(sys.modules.items()):
+            if not getattr(mod, "__file__", None):
+                continue
+            if not (mname.startswith("agent.") or mname.startswith("core.")):
+                continue
+            for name, fn in list(vars(mod).items()):
+                if name.startswith("__") or not callable(fn):
+                    continue
+                if getattr(fn, "__module__", None) != mname:
+                    continue
+                key = (mname, name)
+                if key in seen:
+                    continue
+                seen.add(key)
+                doc = (inspect.getdoc(fn) or "").strip().splitlines()
+                mod_items[f"{mname}.{name}"] = {
+                    "name": f"{mname}.{name}",
+                    "call": f"{mname}.{name}({self._fn_params(fn)})",
+                    "doc": doc[0].strip() if doc else "",
+                }
+        if mod_items:
+            groups.append({
+                "label": "已加载模块函数（自动收录）",
+                "items": [mod_items[k] for k in sorted(mod_items)],
+            })
+
+        # 外置自定义片段：studio/console_menu.json，可放任意常用调用/自由函数，实时读取
+        custom_path = os.path.join(STUDIO, "console_menu.json")
+        custom_items = []
+        if os.path.isfile(custom_path):
+            try:
+                with open(custom_path, "r", encoding="utf-8") as fp:
+                    data = json.load(fp)
+                if isinstance(data, list):
+                    for it in data:
+                        if isinstance(it, dict) and it.get("call"):
+                            custom_items.append({
+                                "name": str(it.get("name") or it["call"]),
+                                "call": str(it["call"]),
+                                "doc": str(it.get("doc") or ""),
+                            })
+            except Exception as exc:
+                custom_items.append({"name": "读取自定义菜单失败", "call": "", "doc": str(exc)})
+        if custom_items:
+            groups.insert(0, {"label": "自定义片段（console_menu.json）", "items": custom_items})
+
+        return {"groups": groups, "customPath": "studio/console_menu.json"}
+
+    def _console_exec(self, body: dict) -> dict:
+        """本地调试控制台：在助手进程内执行 Python 代码，方便随时测试新代码。
+
+        仅监听 127.0.0.1，注入 app/backend/tasker 等运行时对象；捕获 stdout/stderr
+        与最后一条表达式的值，任何异常都回传而不影响服务继续运行。
+        """
+        code = body.get("code", "")
+        if not isinstance(code, str) or not code.strip():
+            return {"ok": True, "out": ""}
+        ns = {
+            "__name__": "__console__",
+            "app": self.app,
+            "backend": self.app.backend,
+            "tasker": getattr(self.app.backend, "tasker", None),
+            "ROOT": ROOT,
+            "STUDIO": STUDIO,
+            "os": os, "sys": sys, "json": json, "re": re,
+            "time": time, "threading": threading,
+        }
+        buf = io.StringIO()
+        ok = True
+        try:
+            tree = ast.parse(code, "<console>")
+            last = tree.body[-1] if tree.body else None
+            head = tree.body[:-1] if isinstance(last, ast.Expr) else tree.body
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                if head:
+                    exec(compile(ast.Module(body=head, type_ignores=[]), "<console>", "exec"), ns)
+                if isinstance(last, ast.Expr):
+                    val = eval(compile(ast.Expression(last.value), "<console>", "eval"), ns)
+                    if val is not None:
+                        print(repr(val))
+        except Exception:
+            ok = False
+            buf.write(traceback.format_exc())
+        return {"ok": ok, "out": buf.getvalue()}
 
     def _shutdown(self, requested_at: float = 0.0):
         # v3.0.12：这个接口现在只由「退出」按钮和 main.py 的关窗监听调用，都是真退出。
