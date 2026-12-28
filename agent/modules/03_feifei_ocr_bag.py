@@ -300,53 +300,34 @@ def _feifei_yield_log(message):
 
 @AgentServer.custom_recognition("feifei_node")
 class FeifeiNode(CustomRecognition):
-    """地图上的朏朏节点：按 node_feifei 权重参与特殊地点统一池竞争（先拿 N 次时临时提到 100）。"""
+    """地图上的朏朏节点：走通用特殊地点池 _pick_special_location 评分，池选中 feifei 时返回其图标框点开。
+
+    2026-12-28 提速：原实现先做 2 次全屏/大区 OCR（战斗+弹窗防呆、找「朏」文字标签定框），
+    单次 ~950ms。通用池 _pick_special_location 本就以 _match("朏朏.png") 模板把朏朏作为独立候选，
+    且返回的 dec 已含图标框 box；37x28 小图标模板天然免疫「偶遇朏朏」弹窗大字标题误认
+    （该坑是 OCR 认「朏」字独有的），故直接消费通用池结果即可，0 次 OCR、与通用池同口径。
+    """
 
     def analyze(self, context, argv):
         img = _canvas(getattr(argv, "image", None))
         if img is None:
             return None
-        text = " ".join(t for t, _ in _ocr_image(context, img, (0, 0, 1280, 720), None))
-        if any(w in text for w in ("展开手牌", "结束回合", "出牌阶段")):
+        dec = _pick_special_location(context, img, _load_weights())
+        if not dec:
             return None
-        # 弹窗标题「偶遇朏朏」与地图节点标签「朏朏」都含「朏」且落在标签 ROI 内，
-        # 弹窗已开着时不能把标题当标签去点上方图标（会乱点弹窗并循环）
-        if any(k in text for k in ("偶遇朏朏", "再想一想", "选择事件", "选择武将")):
-            return None
-        box = None
-        source = ""
-        # 1) 地图节点文字标签「朏朏」（排除弹窗标题「偶遇朏朏」）
-        for t, b in _ocr_image(context, img, (150, 120, 1020, 500), None):
-            if "朏" in t and len(t) <= 4 and "偶遇" not in t:
-                cx = b[0] + b[2] // 2
-                # 文字一般在图标正下方，点它上方约 38px 的图标中心
-                ty = max(110, b[1] - 38)
-                box = (cx - 30, ty - 20, 60, 40)
-                source = f"[Feifei] 地图 OCR 认到「{t}」标签 @{b}，点上方图标 ({cx},{ty})"
-                break
-        if box is None:
-            # 2) 模板兜底（放宽到整个地图区域）
-            hit = _match(img, "朏朏.png", _FEIFEI_NODE_ROI, _FEIFEI_NODE_THRESHOLD)
-            if hit:
-                raw_box, score = hit
-                box = tuple(raw_box)
-                source = f"[Feifei] 地图模板认到朏朏图标 得分{score:.3f} @{raw_box}"
-        if box is None:
-            return None
-
         done = _feifei_rewards_done()
         boosted, fei_sc = _feifei_current_weight()
-        dec = _pick_special_location(context, img, _load_weights())
         tag = ("已拿完·权重 0" if done else
                (f"提权·伙伴已拿 {_feifei_partner_taken()}/{min(_feifei_boost_n(), _FEIFEI_PARTNER_MAX)}" if boosted
                 else f"常规·伙伴已拿 {_feifei_partner_taken()}"))
-        if dec and dec.get("kind") == "feifei":
+        if dec.get("kind") == "feifei":
+            box = tuple(dec["box"])
             _feifei_yield_log(
-                f"{source} → 特殊地点池选中朏朏（{tag}，权重 {dec['score']} 分）")
+                f"[Feifei] 通用池选中朏朏（{tag}，权重 {dec['score']} 分）@{box}")
             return box
         _feifei_yield_log(
             f"[Feifei] 朏朏（{tag}）权重 {fei_sc} "
-            f"本轮未进特殊地点池首选（让位 {dec.get('label') if dec else '无'}）")
+            f"本轮未进特殊地点池首选（让位 {dec.get('label')}）")
         return None
 
 
