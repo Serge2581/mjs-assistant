@@ -1013,12 +1013,25 @@ _map_sig = [None]        # 上一张地图的缩略指纹
 _me_clear_at = [0.0]     # 上次清零记录的时间（防抖：地图动画别反复清）
 
 
-def _me_sync_map(img):
+def _me_sync_map(img, context=None, page=None):
     """换了一张地图就把节点尝试记录清空。
 
     节点坐标是固定候选位，跨层残留会把新地图上的真节点误判成「已试满 3 次」而跳过，
     表现就是「明明地图上有头像却一直不点」。用整块地图的 24x12 缩略指纹来判换图。
+
+    2026-12-28 复盘（BUG-1）：奖励弹窗/结束挑战页盖住地图时，地图区指纹会突变，
+    旧版据此误判「换了一张地图」并清零尝试记录 → 点满 3 次的失败计数永远攒不起来，
+    每 3 秒原地空点一次直到 300s 看门狗重启。模态遮挡/非地图页一律不更新基准。
     """
+    if context is not None:
+        try:
+            if page is None:
+                page = _all_ocr(context, image=img)
+            text = " ".join(t for t, _ in page)
+            if _acquire_popup_box(context, page=page) is not None or "结束挑战" in text:
+                return
+        except Exception:  # noqa: BLE001
+            pass
     x0, y0, w, h = MAP_AREA
     sub = img[y0:y0 + h, x0:x0 + w]
     if sub.size == 0:
@@ -1164,9 +1177,13 @@ def _map_event_circles(img):
     return sorted(out, key=lambda c: c[1])
 
 
-def _me_click(context, x, y):
+def _me_click(context, x, y, wait_s=1.4, guard=True):
+    """点击前默认先关「点击空白处关闭」这类纯提示弹窗（BUG-2 统一模态守卫），
+    防止奖励弹窗盖住地图时按底层坐标空点。需要高频连点时传 guard=False。"""
+    if guard:
+        _dismiss_acquire(context)
     context.tasker.controller.post_click(*_jitter_pt((x, y))).wait()
-    time.sleep(_jitter(1.4))
+    time.sleep(_jitter(wait_s))
 
 
 def _me_snap(context):
@@ -1495,10 +1512,13 @@ class ClickDefaultBattle(CustomAction):
     """
 
     def run(self, context, argv):
+        # 统一模态守卫：任何纯提示弹窗盖在地图上先关掉，再决定是否点地图节点
+        if _dismiss_acquire(context):
+            _map_sig[0] = None
         snap = _me_snap(context)
         hit = _match(snap, "战斗.png", (398, 203, 390, 349), .80) if snap is not None else None
         if not hit:
-            return True
+            return False
         x, y, w, h = hit[0]
         cx, cy = x + w // 2, y + h // 2 - 20
         if _node_banned(cx, cy):
@@ -1521,8 +1541,11 @@ class ClickDefaultBattle(CustomAction):
                 if not _stopping():
                     _me_click(context, cx, cy)
                 return True
+            # 识别到 0 个节点 = 当前根本不是地图页（纯提示弹窗/结束挑战页/未知遮挡）。
+            # 按统一契约关一次纯提示弹窗，仍不是地图页就返回失败交自愈链路，绝不原地空点。
+            _dismiss_acquire(context)
             print(f"[BattleBlock] 战斗节点 ({cx},{cy}) 点满 {MAP_EVENT_MAX_TRY} 次仍未离开"
-                  f"（识别到 {len(circles)} 个节点）→ 返回失败交回流程重启，不再原地空点")
+                  f"（识别到 {len(circles)} 个节点）→ 返回失败交回流程/自愈，不再原地空点")
             return False
         # 2026-12-25 14:05 复盘：战斗.png 只有 14x11，会误命中普通人像脸的纹理。
         # 若点到不可点/不是战斗的节点，画面不变，下一帧又命中同一位置 → 每2~3秒
@@ -1560,7 +1583,11 @@ def _battle_gate_apply(context, block_str, start_box=None):
 
     def _go_battle():
         if not _stopping():
-            _me_click(context, sx, sy)
+            # 进入对局需要时间，第一次点击可能被过场吞掉；固定复点一次，
+            # 不额外截图判断，也不改 0.45s 等待，复点不会造成损失（BUG-7）。
+            _me_click(context, sx, sy, wait_s=0.45)
+            if not _stopping():
+                _me_click(context, sx, sy, wait_s=0.45)
         return False
 
     block_str = (block_str or "").strip()
@@ -1609,18 +1636,22 @@ def _battle_gate_apply(context, block_str, start_box=None):
     rx, ry = ((rethink[0] + rethink[2] // 2, rethink[1] + rethink[3] // 2)
               if rethink else EVENT_SKIP_BTN)
 
-    # 2026-12-25 01:05 再复盘：回到地图的过渡帧里人像节点是**逐个淡入**的，
-    # 旧逻辑只要圆检测非空就 break → 只捕到 1 个圆（正好是被避让的那个）→
-    # 其余节点还没画出来 → 又误判「本层节点全命中」→ 原地强制开打。
-    # 改成：只有「连续两次读到 ≥2 个节点且位置一致」才认为地图稳定；
-    # 只要「再想一想」按钮还在就重点它（最多 3 次），绝不在已回到地图时乱点坐标
-    # （防止点到地图上的「结束挑战」或别的节点）。
+    # 2026-12-27 地图稳定条件放宽（BUG-7，单节点不再白等 20 秒）：
+    #   - len(cur) >= 2：连续 2 轮数量一致且坐标差 <=20px 即判稳定（保留防淡入漏看）；
+    #   - len(cur) == 1：连续 2 轮一致 且 该集合已保持 >=2.0s
+    #     （防多节点淡入时第 1 个圆先出来、第 2 个圆稍后才画出来被误判全命中）；
+    #   - 兜底：首次离开预览页（无「再想一想」按钮）起最多观察 3.0s，到点有非空圆
+    #     就用当前集合收工，一直空集也按时退出交回流程。
+    # 「再想一想」按钮还在就重点它（最多 3 次），绝不在已回到地图时乱点坐标。
     circles = []
     back = None
     cur = []
     clicks = 0
     prev = None
-    for _i in range(26):                    # 约 12~15 秒
+    same_streak = 0
+    stable_since = 0.0
+    map_seen_at = None
+    for _i in range(26):                    # 硬上限，正常 2~4 轮、兜底 3s 内退出
         if _stopping():
             return True
         back = _me_snap(context)
@@ -1633,31 +1664,51 @@ def _battle_gate_apply(context, block_str, start_box=None):
             rx, ry = rb[0] + rb[2] // 2, rb[1] + rb[3] // 2
             prev = None
             cur = []
+            same_streak = 0
+            map_seen_at = None
             if clicks < 3:
                 _me_click(context, rx, ry)          # 内含 ~1.4s 等待
                 clicks += 1
             else:
                 time.sleep(0.6)
             continue
+        now = time.monotonic()
+        if map_seen_at is None:
+            map_seen_at = now
         cur = _map_event_circles(back)
         if cur:
             pts = [(c[0], c[1]) for c in cur]
-            if (prev is not None and len(cur) >= 2 and len(cur) == len(prev)
-                    and all(abs(a[0] - b[0]) <= 20 and abs(a[1] - b[1]) <= 20
-                            for a, b in zip(cur, prev))):
+            same = (
+                prev is not None and len(cur) == len(prev)
+                and all(abs(a[0] - b[0]) <= 20 and abs(a[1] - b[1]) <= 20
+                        for a, b in zip(pts, prev))
+            )
+            if same:
+                same_streak += 1
+            else:
+                same_streak = 1
+                stable_since = now
+            if same_streak >= 2 and (len(cur) >= 2 or now - stable_since >= 2.0):
                 circles = cur
                 break
             prev = pts
         else:
             prev = None
+            same_streak = 0
             # 模板失配兜底：OCR 认出「再想一想」也算还在预览页 → 点它
-            if clicks < 3:
+            # （兜底观察超时后不再跑 OCR，直接收工）
+            if clicks < 3 and now - map_seen_at < 3.0:
                 for t, box in _all_ocr(context, PREVIEW_RETHINK_ROI):
                     if "再想" in t or "想一想" in t:
                         rx, ry = box[0] + box[2] // 2, box[1] + box[3] // 2
                         _me_click(context, rx, ry)
                         clicks += 1
+                        map_seen_at = None
                         break
+        if map_seen_at is not None and now - map_seen_at >= 3.0:
+            if cur:
+                circles = cur
+            break
         time.sleep(0.55)
     if circles:
         print(f"[BattleBlock] 回到地图稳定识别：{[ (c[0], c[1]) for c in circles ]}")
@@ -1746,6 +1797,10 @@ class MapEventNode(CustomRecognition):
                 "下一步" in text and "千里单骑" not in text):
             print("[MapEvent] 这是结算/胜利页，不是地图，让给 pipeline")
             return None
+        # BUG-8：赠礼三选一页有圆形武将立绘，圆检测会把它当地图节点瞎点；让给 pipeline
+        if "接受谁的" in text or "选择一项赠礼" in text:
+            print("[MapEvent] 这是赠礼选择页，不是地图，让给 pipeline")
+            return None
         # 2026-11-13 09:37 实机：把「武将事件」提到启动链最前后，它在**战斗界面**
         # 也被匹配（战斗里的圆形武将头像被 _map_event_circles 当成人像节点），
         # 抢走「战斗内接续」→ 战斗一步不动，99 秒后整条任务失败。
@@ -1793,7 +1848,8 @@ class MapEventNode(CustomRecognition):
             f = _read_floor(context, image=img)
             if f is not None:
                 _record_floor_state(f)
-        circles = _map_event_circles(img)
+        # BUG-4：战斗层/事件层分离——只取事件圆候选（剔除带双剑角标的战斗敌将圆）
+        circles = _event_circle_candidates(img)
         # 2026-12-25 用户口径：「小狗挡道」不参与，且该事件不固定在同一点位 →
         # 不能靠拉黑点位，按图片识别（模板 + 橙色特征）直接把该节点从候选里剔掉。
         # （合并 v3.2.3 时 MapEventNode 换成了对方版，漏了这次调用，_filter_kaka_circles 成了死代码）
@@ -1823,7 +1879,7 @@ class MapEventNode(CustomRecognition):
                            if not (abs(c[0] - fx) <= 55 and abs(c[1] - fy) <= 55)]
         except Exception:  # noqa: BLE001
             pass
-        _me_sync_map(img)
+        _me_sync_map(img, context, page=items)
         if os.environ.get("MJS_SHOT") and time.time() - _me_log_at[0] > 3:
             _me_log_at[0] = time.time()
             print("[MapEvent] 圆候选: " + (", ".join(
@@ -1835,6 +1891,9 @@ class MapEventNode(CustomRecognition):
             # 统一池里图标与人像同池比分，图标分更高则本轮人像让位（图标节点在 next 里自会处理）
             return None
         if not live:
+            # BUG-4：纯战斗层——所有圆都带交叉双剑，不是事件节点 → 不让历史人像兜底去点战斗节点
+            if _has_battle_circle(img):
+                return None
             # 本层圆全被跳过拉黑：从已记录的历史候选里按权重从高到低兜底强开，防卡死
             with _map_event_lock:
                 seen = sorted(_map_event_seen.values(), key=lambda x: -x[0])
@@ -2234,7 +2293,7 @@ class HandleMapEvent(CustomAction):
             print("[MapEvent] 弹窗已经开着，不再点地图")
         else:
             img = _me_snap(context)
-            live = [c for c in _map_event_circles(img) if not _node_banned(c[0], c[1])]
+            live = [c for c in _event_circle_candidates(img) if not _node_banned(c[0], c[1])]
             if not live:
                 # 本层候选节点全被拉黑 = 全负分避让 → 按权重从高到低兜底选一个
                 with _map_event_lock:

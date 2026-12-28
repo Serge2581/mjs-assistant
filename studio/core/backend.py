@@ -436,25 +436,37 @@ class MaaBackend:
             else:
                 self.log(f"重试仍失败（job={job2.job_id} status={job2.status}）", "error")
         if not ok and profile.screencap:
-            # 只配了单一截图方式（如 64=MuMuPlayerExtras）且失效时，回退全方式自动测速兜底，
-            # 避免模拟器重启后主进程内高速通道缓存失效导致永远连不上
+            # 只配了单一截图方式（如 64=MuMuPlayerExtras）且失效时，回退默认全方式自动测速兜底。
+            # A3-1：screencap_methods=0 在 Maa 里是「不启用任何截图方式」，连接虽过但 screencap_ 为 null，
+            # 所以这里用默认掩码 -57，且必须真实 post_screencap 成功才算兜底成功（防假连接黑屏）。
             self.log("高速截图通道未就绪，尝试用默认截图方式兜底连接…", "warn")
-            try:
-                fallback = AdbController(
-                    adb_path=profile.adb_path,
-                    address=profile.serial,
-                    screencap_methods=0,
-                    input_methods=profile.input_methods or 0,
-                    config=profile.config or {},
-                )
-                job = fallback.post_connection()
-                job.wait()
-                if job.succeeded:
-                    self.controller = fallback
-                    ok = True
-                    self.log("已用默认截图方式连接成功（建议稍后重启助手恢复 MuMu 高速通道）", "warn")
-            except Exception as exc:  # noqa: BLE001
-                self.log(f"兜底连接异常：{exc}", "warn")
+            for label, fb_sc, fb_cfg in (
+                ("默认自动测速", -57, profile.config or {}),
+                ("纯 ADB 截图", -57, {"extras": {"mumu": {"enable": False}}}),
+            ):
+                try:
+                    fallback = AdbController(
+                        adb_path=profile.adb_path,
+                        address=profile.serial,
+                        screencap_methods=fb_sc,
+                        input_methods=profile.input_methods or -9,
+                        config=fb_cfg,
+                    )
+                    job = fallback.post_connection()
+                    job.wait()
+                    cap_ok = False
+                    if job.succeeded:
+                        sj = fallback.post_screencap()
+                        sj.wait()
+                        cap_ok = bool(sj.succeeded)
+                    if job.succeeded and cap_ok:
+                        self.controller = fallback
+                        ok = True
+                        self.log(f"已用{label}方式连接并截图成功（建议稍后重启助手恢复 MuMu 高速通道）", "warn")
+                        break
+                    self.log(f"{label}兜底连接或截图未通过（conn={job.succeeded}, screencap={cap_ok}）", "warn")
+                except Exception as exc:  # noqa: BLE001
+                    self.log(f"{label}兜底连接异常：{exc}", "warn")
         if not ok:
             self.log("设备连接失败：请确认模拟器已启动、ADB 端口正确", "error")
             self.set_state(STATE_IDLE, "未连接")
@@ -520,6 +532,9 @@ class MaaBackend:
                 cwd=self.root,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
+                # 服务由 pythonw 拉起时没有控制台，不给 stdin 显式 DEVNULL 时
+                # 子进程偶尔起不来（A3-2）
+                stdin=subprocess.DEVNULL,
                 text=True,
                 encoding="utf-8",
                 errors="replace",

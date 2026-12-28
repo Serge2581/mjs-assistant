@@ -1779,7 +1779,12 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self._json({"ok": False, "error": f"导入 Excel 异常：{e}"}, 500)
         if path == "/api/selfheal_rules":
-            return self._json(_selfheal_rules_save(body))
+            try:
+                return self._json(_selfheal_rules_save(body))
+            except ValueError as e:
+                return self._json({"ok": False, "error": str(e)}, 400)
+            except Exception as e:
+                return self._json({"ok": False, "error": f"保存自愈规则失败：{e}"}, 500)
         if path == "/api/console":
             return self._json(self._console_exec(body))
         return self._send(404, b"not found", "text/plain")

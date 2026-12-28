@@ -390,6 +390,16 @@ class FeifeiPick(CustomAction):
             found, rows = _scan_feifei_layout(context, img) if img is not None else ({}, [])
             is_panel = (len(found) >= 2 and len({r["effect"] for r in rows
                                                 if r["effect"] in _FEIFEI_EFFECT_PRIORITY}) >= 2)
+            if not is_panel and attempt < 3:
+                # BUG-12：防 OCR 抖动把仍开着的面板误判成「已关闭」而虚记次数：
+                # 还见得到伙伴描述或标题则继续等下一帧清晰图
+                still_open = any(r.get("effect") for r in rows)
+                if not still_open and img is not None:
+                    still_open = any("朏" in t for t, _ in _ocr_image(context, img, (320, 30, 640, 120), None))
+                if still_open:
+                    print(f"[Feifei] 第 {attempt}/3 次面板疑似仍开着但未完整识出选项，继续等待清晰帧")
+                    time.sleep(0.4)
+                    continue
             if not is_panel:
                 # 面板已关闭：本轮点中过选项 → 本局已拿朏朏次数 +1（先拿 N 次提权用）
                 last = _feifei_chosen[0]
@@ -406,6 +416,7 @@ class FeifeiPick(CustomAction):
             chosen, box, tag = _feifei_pick_choice(found, rows)
             if chosen is None:
                 print(f"[Feifei] 第 {attempt}/3 次暂不点击：{tag}")
+                time.sleep(0.5)
                 continue
             cx, cy = int(box[0] + box[2] // 2), int(box[1] + box[3] // 2)
             _feifei_chosen[0] = chosen
@@ -1320,6 +1331,48 @@ def _shop_targets(items, names):
     return out
 
 
+def _shop_icon_supplement(img, items, names):
+    """商店货架：标题 OCR 没认出是已知信物的卡，试着用「图标对照」认一下，补上 (信物名, 标题框) 候选。
+
+    BUG-13：只补当前信物名单（names）需要的信物，且后续 _buy_shop_card 仍会开详情弹窗做文字确认，
+    不会盲买。复用 19 模块的 XINWU_ICON / _match_xinwu_icon_roi / _load_xinwu_owner_external。
+    """
+    _load_xinwu_owner_external()
+    if not XINWU_ICON or img is None:
+        return items
+    seen_boxes = []
+    extra = []
+    for t, box in items:
+        if not box or len(box) < 4:
+            continue
+        if not (SHOP_CARD_Y[0] <= box[1] <= SHOP_CARD_Y[1]):
+            continue
+        if box[2] > 115 or box[3] > 40:
+            continue
+        raw_t = (t or "").replace(" ", "").strip()
+        if any(w in raw_t for w in ("专区", "行囊", "刷新", "售罄", "购买")):
+            continue
+        if _shop_xinwu_owner(raw_t):
+            continue                      # 文字已经认出是已知信物，无需图标兜底
+        # 同一标题框附近已有候选则跳过
+        if any(abs(box[0] - bx) < 30 and abs(box[1] - by) < 20 for bx, by in seen_boxes):
+            continue
+        seen_boxes.append((box[0], box[1]))
+        cx = box[0] + box[2] // 2
+        # 商店卡片布局：标题在上方（y≈166~170），图标画在标题下方约 4~112px 区域（点卡中心约 +80px）
+        roi = (cx - 52, box[1] + box[3] + 4, 104, 108)
+        key, sc, sec = _match_xinwu_icon_roi(img, roi)
+        if not key:
+            continue
+        owner = XINWU_OWNER.get(key, "")
+        if owner and (owner in names or key in names):
+            extra.append((key, box))
+            print(f"[ShopIcon] 图标认出信物「{key}」（{owner}的信物，相似度 {sc:.2f}，原标题 OCR「{raw_t or '空'}」）", flush=True)
+    if extra:
+        return list(items) + extra
+    return items
+
+
 # 货架上这些文字不是商品卡，别拿去当"疑似信物"点开
 SHOP_NON_HERO = ("行囊", "将印", "箭盾", "马鞍", "板面", "专区", "售罄", "购买",
                  "折扣", "元宝", "刷新", "小铺", "商品", "限购", "信物", "武将",
@@ -1352,7 +1405,7 @@ def _shop_lookalikes(items, names, want_items):
     out = []
     for text, box in items:
         s = (text or "").replace(" ", "")
-        if not re.fullmatch(r"[\u4e00-\u9fa5《》]{2,5}", s):
+        if not re.fullmatch(r"[\u4e00-\u9fa5《》]{2,6}", s):
             continue
         if not (SHOP_CARD_Y[0] <= box[1] <= SHOP_CARD_Y[1]):
             continue
@@ -1546,6 +1599,8 @@ class HandleShopPriority(CustomAction):
         items = _shop_clear_update_popup(context, items)
         if _has_popup(items):
             return True
+        # BUG-13：标题 OCR 漏读的卡，用图标对照补候选（不盲买，仍走详情文字确认）
+        items = _shop_icon_supplement(_grab(context), items, names)
 
         # 名单武将对应的信物名（洛神泪→甄姬、太平要术→张角）
         want = []
@@ -1561,7 +1616,7 @@ class HandleShopPriority(CustomAction):
         titles = [
             (t, b)
             for t, b in items
-            if re.fullmatch(r"[\u4e00-\u9fa5《》]{2,5}", (t or "").replace(" ", ""))
+            if re.fullmatch(r"[\u4e00-\u9fa5《》]{2,6}", (t or "").replace(" ", ""))
             and SHOP_CARD_Y[0] <= b[1] <= SHOP_CARD_Y[1]
         ]
         print(f"[ShopBuy] 货架候选: "
@@ -1624,13 +1679,14 @@ class HandleShopPriority(CustomAction):
             if not items and rnd < 1:
                 items = _wait_shop(context)
             items = _shop_clear_update_popup(context, items)
+            items = _shop_icon_supplement(_grab(context), items, names)
             if items and not any(m in " ".join(t for t, _ in items) for m in SHOP_MARKS):
                 print("[ShopBuy] 不在商店了，收手")
                 break
             titles = [
                 (t, b)
                 for t, b in items
-                if re.fullmatch(r"[\u4e00-\u9fa5《》]{2,5}", (t or "").replace(" ", ""))
+                if re.fullmatch(r"[\u4e00-\u9fa5《》]{2,6}", (t or "").replace(" ", ""))
                 and SHOP_CARD_Y[0] <= b[1] <= SHOP_CARD_Y[1]
             ]
             print(f"[ShopBuy] 货架补货了，再看一轮（已买 {'、'.join(bought) or '无'}）")
