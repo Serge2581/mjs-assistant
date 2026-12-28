@@ -1270,6 +1270,70 @@ def _import_xinwu_xlsx(raw_bytes: bytes) -> dict:
     updated = len(staged) - new_cnt
     return {"ok": True, "total": len(merged), "added": new_cnt, "updated": updated, "icons": icon_cnt}
 
+PET_SKILL_JSON = os.path.join(ROOT, "resource", "pet_skill.json")
+PET_ICON_DIR = os.path.join(ROOT, "resource", "pet")
+PET_LEARNED_DIR = os.path.join(ROOT, "agent", "learned_pets")
+
+def _builtin_pet_skills():
+    """从 agent/modules/20_pet_learn.py 静态解析权威内置 SwitchPet.PET_SKILL（只读 AST，避免副作用）。"""
+    try:
+        with open(os.path.join(ROOT, "agent", "modules", "20_pet_learn.py"), encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name == "SwitchPet":
+                for st in node.body:
+                    if isinstance(st, ast.Assign) and any(getattr(t, "id", "") == "PET_SKILL" for t in st.targets):
+                        d = ast.literal_eval(st.value)
+                        if isinstance(d, dict):
+                            return {str(k): str(v) for k, v in d.items()}
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
+
+
+def _pet_icon_path(name):
+    """按宠物标准名找头像：主图 resource/pet/<名>.png，其次自学习样本。"""
+    safe = os.path.basename(str(name or "").strip())
+    if not safe or safe in (".", ".."):
+        return ""
+    main = os.path.join(PET_ICON_DIR, safe + ".png")
+    if os.path.isfile(main):
+        return os.path.relpath(main, ROOT).replace("\\", "/")
+    try:
+        with open(os.path.join(PET_LEARNED_DIR, "manifest.json"), encoding="utf-8") as f:
+            samples = (json.load(f) or {}).get("samples") or []
+        for it in samples:
+            if it.get("key") == safe and os.path.basename(str(it.get("file") or "")) == it.get("file"):
+                p = os.path.join(PET_LEARNED_DIR, it["file"])
+                if os.path.isfile(p):
+                    return os.path.relpath(p, ROOT).replace("\\", "/")
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _pet_skill_state():
+    """宠物对照表状态：rows=[{name, skill, icon}]，builtin=内置表。"""
+    builtin = _builtin_pet_skills()
+    try:
+        with open(PET_SKILL_JSON, encoding="utf-8") as f:
+            data = json.load(f) or {}
+    except Exception:  # noqa: BLE001
+        data = {}
+    skills = data.get("skills") if isinstance(data, dict) else None
+    if not isinstance(skills, dict):
+        skills = dict(builtin)
+    rows = [{"name": str(k), "skill": str(v), "icon": _pet_icon_path(k)}
+            for k, v in skills.items() if isinstance(v, str) and v.strip()]
+    return {"ok": True, "path": "resource/pet_skill.json", "rows": rows, "builtin": builtin}
+
+
+def _write_pet_skill_payload(payload):
+    tmp = PET_SKILL_JSON + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, PET_SKILL_JSON)
+
 APP: "App | None" = None
 
 
@@ -1375,6 +1439,23 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, jpeg, "image/jpeg", {"X-Frame-Seq": str(self.app.frame_seq)})
         if path == "/api/events":
             return self._sse()
+        if path == "/api/pet_skill":
+            try:
+                if not os.path.isfile(PET_SKILL_JSON):
+                    _write_pet_skill_payload({"version": 1, "skills": _builtin_pet_skills(), "pending": {}})
+                return self._json(_pet_skill_state())
+            except Exception as e:
+                return self._json({"ok": False, "error": f"读取宠物对照表失败：{e}"}, 500)
+        if path == "/api/pet_skill/icon":
+            try:
+                name = (parse_qs(urlparse(self.path).query).get("name") or [""])[0].strip()
+                rel = _pet_icon_path(name)
+                full = os.path.abspath(os.path.join(ROOT, rel)) if rel else ""
+                if not full.startswith(os.path.abspath(ROOT) + os.sep) or not os.path.isfile(full):
+                    return self._send(404, b"", "image/png")
+                return self._send(200, open(full, "rb").read(), "image/png")
+            except Exception:
+                return self._send(404, b"", "image/png")
         if path == "/api/xinwu_owner":
             try:
                 return self._json(_xinwu_owner_state())
@@ -1511,6 +1592,63 @@ class Handler(BaseHTTPRequestHandler):
             # 现在等 2.5 秒：期间页面若重新拉过 bootstrap 就认为是刷新，取消退出。
             threading.Thread(target=self._shutdown, args=(time.time(),), daemon=True).start()
             return self._json({"ok": True})
+        if path == "/api/pet_skill":
+            try:
+                if body.get("action") == "reset":
+                    builtin = _builtin_pet_skills()
+                    _write_pet_skill_payload({"version": 1, "skills": builtin, "pending": {}})
+                    return self._json({"ok": True, "count": len(builtin), "reset": True})
+                raw_rows = body.get("rows")
+                if not isinstance(raw_rows, list):
+                    return self._json({"ok": False, "error": "参数 rows 格式不正确"}, 400)
+                clean = {}
+                for r in raw_rows:
+                    if not isinstance(r, dict):
+                        continue
+                    name = str(r.get("name") or "").strip()
+                    skill = str(r.get("skill") or "").strip()
+                    if not name and not skill:
+                        continue
+                    if not name:
+                        return self._json({"ok": False, "error": "存在只填了技能名、没填宠物名字的行"}, 400)
+                    if not skill:
+                        return self._json({"ok": False, "error": f"宠物「{name}」还没填技能名"}, 400)
+                    if not re.fullmatch(r"[\u4e00-\u9fff]{1,5}", skill):
+                        return self._json({"ok": False, "error": f"「{name}」技能名「{skill}」需为 1~5 个汉字"}, 400)
+                    if name in clean:
+                        return self._json({"ok": False, "error": f"宠物「{name}」重复了，请合并或删掉重复行"}, 400)
+                    clean[name] = skill
+                seen_skill = {}
+                for name, skill in clean.items():
+                    if skill in seen_skill:
+                        return self._json({"ok": False, "error": f"技能「{skill}」同时填给了「{seen_skill[skill]}」和「{name}」，会导致技能反查认错人"}, 400)
+                    seen_skill[skill] = name
+                for up in (body.get("icon_uploads") or []):
+                    if not isinstance(up, dict):
+                        continue
+                    nm = str(up.get("name") or "").strip()
+                    if nm not in clean or not up.get("data_b64"):
+                        continue
+                    raw = base64.b64decode(str(up["data_b64"]).split(",", 1)[-1])
+                    im = _pil_from_bytes(raw)
+                    from PIL import Image as _PILImage
+                    im = im.resize((56, 56), _PILImage.LANCZOS)
+                    os.makedirs(PET_ICON_DIR, exist_ok=True)
+                    im.save(os.path.join(PET_ICON_DIR, nm + ".png"))
+                try:
+                    with open(PET_SKILL_JSON, encoding="utf-8") as f:
+                        old = json.load(f) or {}
+                    pending = old.get("pending") if isinstance(old, dict) else {}
+                except Exception:  # noqa: BLE001
+                    pending = {}
+                # 被删掉的内置宠物写 null 墓碑，否则热加载又会被内置表补回来
+                for bk in _builtin_pet_skills():
+                    if bk not in clean:
+                        clean[bk] = None
+                _write_pet_skill_payload({"version": 1, "skills": clean, "pending": pending})
+                return self._json({"ok": True, "count": len([v for v in clean.values() if v])})
+            except Exception as e:
+                return self._json({"ok": False, "error": f"保存宠物对照表失败：{e}"}, 500)
         if path == "/api/xinwu_owner":
             try:
                 tables = _builtin_xinwu_tables()

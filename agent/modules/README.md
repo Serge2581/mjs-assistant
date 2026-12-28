@@ -23,6 +23,7 @@
 | 15_score_bridge.py | 评分表接线层（v3.4.1 / v3.4.3 更新）：把 14 的引擎接到 `_option_score`、赠礼 `_reward_prio`、地图 `_load_weights` 的 node_*、朏朏 `_feifei_pick_choice`、福袋 `FUBAI_EVENTS[*].pick` 五个入口；`MJS_SCORE_ENGINE=legacy` 可一键回退旧逻辑。朏朏节点权重统一 `node_feifei`（10），面板拿取顺序先战斗后商店（N=0 即 战斗→商店；N≥1 伙伴×N→战斗→商店；`MJS_FEIFEI_SEQ` 仅测试用），先拿 N 次提权读 profile `node_feifei_boost`（评分页「朏朏选取设置」可改）；伙伴 3 次 + 战斗降低 1 次 + 商店 9 折 1 次全部拿完后权重降为 0（`_feifei_rewards_done()`） |
 | 16_pick_log.py | 每局拿取记录（v3.4.3）：包装 `_reset_gift_state` / `_gift_mark` / `_mark_xinwu_stash` / `_chiyuan_remember` / `FeifeiPick.run`，每局开始生成 run，拿到赠礼奖励 / 信物 / 驰援 / 朏朏都追加到 `studio/logs/拿取记录.jsonl`（一行一条 JSON）；`_pick_log_add("战令", ...)` 可继续接战令/事件；`_pick_log_snapshot()` / `_pick_log_has(kind, item)` 给局内逻辑查询。`MJS_PICK_LOG` 可覆盖落盘路径 |
 | 19_xinwu_icon_learn.py | 信物图标自学习 + 仓库拖动落位图标复核：56×56 灰度样本 + 多尺度掩角标 ZNCC，长按读名后从干净帧学样本并存 `agent/learned_icons/manifest.json`，之后毫秒级直认替代长按；配套图标级落位复核（目标格图标确认为同一信物才算挪走，含自动补位/弱图标长按详情兜底），覆盖 `_stash_read_name` / `_stash_drag` / `_stash_drag_visible` 做最小接线。只做身份与落位确认，不引入独立优先级/权重表，符合统一评分口径 |
+| 20_pet_learn.py | 宠物头像 / 技能自学习：伙伴界面头像实机采样 56×56 灰度样本（`agent/learned_pets`），多尺度掩角标 ZNCC 匹配主图+全部样本取最高分，兼容换皮/出战金框/角标；技能名实机读到的自动回写 `PET_SKILL` 并存 `resource/pet_skill.json`，头像高分定身份→技能名反查规范名。重新注册 `switch_pet` 覆盖 `SwitchPet`（唯一接线），只认身份不涉评分 |
 
 ## 协作 / 发版约定
 - **只提交增量文件**：改哪块就只交哪个 `NN_xxx.py`，不要整包覆盖；新功能加新文件（序号往后排）。

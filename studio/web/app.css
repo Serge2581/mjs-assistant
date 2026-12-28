@@ -698,6 +698,8 @@ body {
   font-size: 12px; line-height: 1.7; color: var(--muted);
 }
 .weights-intro b { color: var(--gold); font-weight: 600; }
+.pet-intro-warn { color: #ff9a92; }
+.pet-intro-warn b { color: #ff6b60; font-weight: 700; }
 .presets-bar { margin-bottom: 18px; }
 .presets-title { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 8px; }
 .presets-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
@@ -1014,3 +1016,35 @@ body {
 }
 .xw-import-msg.err { color: #ff9a92; background: rgba(217,72,63,.12); border-color: rgba(217,72,63,.38); }
 .xw-import-msg.ok { color: #9be2a8; background: rgba(72,180,90,.12); border-color: rgba(72,180,90,.35); }
+
+/* ------------------------------------------------------------ 宠物对照表：入口按钮 + 三列二级编辑页 */
+.pet-input-wrap { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+.pet-input-wrap > input { flex: 1; min-width: 0; }
+.pet-table-head, .pet-row {
+  display: grid; grid-template-columns: 150px minmax(160px, 1fr) minmax(200px, 1fr);
+  gap: 14px; align-items: center; padding: 0 14px;
+}
+.pet-table-head {
+  height: 36px; font-size: 12px; color: var(--muted);
+  background: var(--panel); border: 1px solid var(--line-soft); border-radius: 9px 9px 0 0;
+}
+.pet-table-body {
+  border: 1px solid var(--line-soft); border-top: none; border-radius: 0 0 9px 9px;
+  background: var(--panel); overflow: hidden;
+}
+.pet-row { min-height: 62px; padding-top: 8px; padding-bottom: 8px; border-top: 1px solid rgba(255,255,255,.035); }
+.pet-row:hover { background: rgba(255, 255, 255, .025); }
+.pet-row input[type="text"] { width: 100%; height: 34px; padding: 0 10px; font-size: 12.5px; }
+.pet-avatar-cell { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.pet-avatar-prev {
+  flex: none; width: 48px; height: 48px; border: 1px solid var(--line); border-radius: 8px;
+  background: #10141b; display: grid; place-items: center; overflow: hidden;
+  color: var(--dim); font-size: 10px;
+}
+.pet-avatar-prev img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.pet-avatar-cell .btn { flex: none; height: 26px; padding: 0 7px; font-size: 11px; }
+.pet-name-cell { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.pet-name-cell input[type="text"] { flex: 1; min-width: 0; }
+.pet-name-cell .xw-badge { flex: none; }
+.pet-name-cell .pet-del { flex: none; color: #ff9a92; border-color: rgba(217,72,63,.32); background: rgba(217,72,63,.08); }
+.pet-name-cell .pet-del:hover { background: rgba(217,72,63,.2); }

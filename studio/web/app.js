@@ -1400,6 +1400,7 @@ $("#btnClear").onclick = () => { S.logs = []; $("#log").innerHTML = ""; };
 $("#onlyKey").onchange = (e) => { S.onlyKey = e.target.checked; rerenderLog(); };
 $("#btnWeights").onclick = openWeightsPage;
 $("#btnXinwuTable").onclick = openXinwuPage;
+$("#btnPetTable").onclick = openPetPage;
 $("#btnExportTask").onclick = exportTaskConfig;
 $("#btnImportTask").onclick = () => $("#importTaskFile").click();
 $("#importTaskFile").onchange = (e) => {
@@ -1983,5 +1984,210 @@ $("#xwExcelFile").addEventListener("change", async (e) => {
     toast("导入异常：" + err.message, "err");
   }
 });
+
+/* ---------------------------------------------------------------- 二级页面：宠物对照表编辑（头像 / 技能 / 名字） */
+const petEditor = { items: [], builtin: {}, loading: false, saving: false };
+
+function openPetPage() {
+  $("#petSkillPage").classList.remove("hidden");
+  loadPetEditor();
+}
+function closePetPage() { $("#petSkillPage").classList.add("hidden"); }
+
+async function loadPetEditor() {
+  if (petEditor.loading) return;
+  petEditor.loading = true;
+  try {
+    const d = await fetch("/api/pet_skill").then((r) => r.json());
+    if (!d.ok) {
+      toast(d.error || "读取宠物对照表失败", "err");
+      $("#petSummary").textContent = d.error || "读取失败";
+      $("#petRowsBox").innerHTML = `<div class="xw-empty">${escapeHtml(d.error || "读取失败")}</div>`;
+      return;
+    }
+    petEditor.items = (d.rows || []).map((r) => ({ name: r.name, skill: r.skill, iconData: "" }));
+    petEditor.builtin = d.builtin || {};
+    $("#petSearch").value = "";
+    renderPetRows();
+  } catch (e) {
+    toast("读取宠物对照表异常：" + e.message, "err");
+  } finally {
+    petEditor.loading = false;
+  }
+}
+
+function petBadgeInfo(r) {
+  const n = (r.name || "").trim();
+  if (!Object.prototype.hasOwnProperty.call(petEditor.builtin, n)) return { text: "新增", cls: "b-new" };
+  if (petEditor.builtin[n] !== (r.skill || "").trim()) return { text: "已改", cls: "b-mod" };
+  return { text: "内置", cls: "b-builtin" };
+}
+
+function updatePetSummary() {
+  const cur = petEditor.items.map((r) => (r.name || "").trim()).filter(Boolean);
+  const curSet = new Set(cur);
+  let addN = 0, modN = 0;
+  for (const r of petEditor.items) {
+    const n = (r.name || "").trim();
+    if (!n) continue;
+    if (!Object.prototype.hasOwnProperty.call(petEditor.builtin, n)) addN++;
+    else if (petEditor.builtin[n] !== (r.skill || "").trim()) modN++;
+  }
+  let delN = 0;
+  Object.keys(petEditor.builtin).forEach((k) => { if (!curSet.has(k)) delN++; });
+  $("#petSummary").innerHTML =
+    `当前共 <b>${petEditor.items.length}</b> 条（相对内置表：新增 <b>${addN}</b> · 改内置 <b>${modN}</b> · 删内置 <b>${delN}</b>）`;
+}
+
+function renderPetRows() {
+  const kw = ($("#petSearch").value || "").trim().toLowerCase();
+  const box = $("#petRowsBox");
+  box.innerHTML = "";
+  const view = [];
+  petEditor.items.forEach((r, i) => {
+    const text = ((r.name || "") + " " + (r.skill || "")).toLowerCase();
+    if (!kw || text.includes(kw)) view.push({ r, i });
+  });
+  if (!view.length) {
+    box.innerHTML = `<div class="xw-empty">${kw ? "没有匹配的宠物或技能" : "对照表为空（点上方「+ 新增宠物」添加）"}</div>`;
+    updatePetSummary();
+    return;
+  }
+  view.forEach(({ r, i }) => {
+    const row = document.createElement("div");
+    row.className = "pet-row";
+
+    const avatarCell = document.createElement("div");
+    avatarCell.className = "pet-avatar-cell";
+    const prev = document.createElement("div");
+    prev.className = "pet-avatar-prev";
+    const paintPrev = () => {
+      const src = r.iconData || ((r.name || "").trim()
+        ? `/api/pet_skill/icon?name=${encodeURIComponent(r.name.trim())}&t=${Date.now()}` : "");
+      if (!src) { prev.innerHTML = `<span>无头像</span>`; return; }
+      const im = document.createElement("img");
+      im.alt = "";
+      im.src = src;
+      im.onerror = () => { prev.innerHTML = `<span>无头像</span>`; };
+      prev.innerHTML = "";
+      prev.appendChild(im);
+    };
+    paintPrev();
+    const fileIn = document.createElement("input");
+    fileIn.type = "file";
+    fileIn.accept = "image/*";
+    fileIn.style.display = "none";
+    fileIn.onchange = () => {
+      const f = fileIn.files && fileIn.files[0];
+      if (!f) return;
+      const reader = new FileReader();
+      reader.onload = () => { r.iconData = reader.result; paintPrev(); };
+      reader.readAsDataURL(f);
+      fileIn.value = "";
+    };
+    const pickBtn = document.createElement("button");
+    pickBtn.type = "button";
+    pickBtn.className = "btn mini";
+    pickBtn.textContent = "选图";
+    pickBtn.title = "上传头像（存到 resource/pet/<名字>.png；不传就由头像自学习自动补齐）";
+    pickBtn.onclick = () => {
+      if (!(r.name || "").trim()) { toast("请先填宠物名字再选图", "err"); return; }
+      fileIn.click();
+    };
+    avatarCell.append(prev, pickBtn, fileIn);
+
+    const inSkill = document.createElement("input");
+    inSkill.type = "text";
+    inSkill.value = r.skill || "";
+    inSkill.placeholder = "官方技能名（1~5 汉字）";
+    inSkill.spellcheck = false;
+
+    const nameCell = document.createElement("div");
+    nameCell.className = "pet-name-cell";
+    const inName = document.createElement("input");
+    inName.type = "text";
+    inName.value = r.name || "";
+    inName.placeholder = "游戏内实际名字";
+    inName.spellcheck = false;
+    const badge = document.createElement("div");
+    const paintBadge = () => {
+      const b = petBadgeInfo(r);
+      badge.innerHTML = `<span class="xw-badge ${b.cls}">${b.text}</span>`;
+      updatePetSummary();
+    };
+    inName.oninput = () => { r.name = inName.value; r.iconData = ""; paintPrev(); paintBadge(); };
+    inSkill.oninput = () => { r.skill = inSkill.value; paintBadge(); };
+    paintBadge();
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "btn mini pet-del";
+    del.textContent = "删除";
+    del.onclick = () => { petEditor.items.splice(i, 1); renderPetRows(); };
+    nameCell.append(inName, badge, del);
+
+    row.append(avatarCell, inSkill, nameCell);
+    box.appendChild(row);
+  });
+  updatePetSummary();
+}
+
+async function savePetEditor() {
+  if (petEditor.saving) return;
+  const rows = petEditor.items
+    .map((r) => ({ name: (r.name || "").trim(), skill: (r.skill || "").trim() }))
+    .filter((r) => r.name || r.skill);
+  const iconUploads = petEditor.items
+    .filter((r) => r.iconData && (r.name || "").trim())
+    .map((r) => ({ name: r.name.trim(), data_b64: r.iconData }));
+  petEditor.saving = true;
+  $("#btnPetSave").disabled = true;
+  try {
+    const res = await fetch("/api/pet_skill", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rows, icon_uploads: iconUploads }),
+    }).then((r) => r.json());
+    if (!res.ok) { toast(res.error || "保存宠物对照表失败", "err"); return; }
+    toast(`已保存 ${res.count} 条宠物对照，助手 2~3 秒内自动生效（无需重启）`, "ok");
+    await loadPetEditor();
+  } catch (e) {
+    toast("保存异常：" + e.message, "err");
+  } finally {
+    petEditor.saving = false;
+    $("#btnPetSave").disabled = false;
+  }
+}
+
+$("#btnPetBack").onclick = closePetPage;
+$("#btnPetSave").onclick = savePetEditor;
+$("#btnPetAdd").onclick = () => {
+  petEditor.items.unshift({ name: "", skill: "", iconData: "" });
+  $("#petSearch").value = "";
+  renderPetRows();
+  const first = $("#petRowsBox .pet-row input");
+  if (first) first.focus();
+};
+$("#btnPetReset").onclick = async () => {
+  if (!window.confirm("确定恢复为代码内置的宠物对照表吗？你在对照表里新增、修改、删除的宠物映射都会被还原。")) return;
+  const res = await fetch("/api/pet_skill", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "reset" }),
+  }).then((r) => r.json());
+  if (res.ok) {
+    toast("已恢复内置默认宠物对照表，助手 2~3 秒内自动加载", "ok");
+    await loadPetEditor();
+  } else toast(res.error || "恢复失败", "err");
+};
+$("#btnPetOpenJson").onclick = async () => {
+  const res = await fetch("/api/open", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path: "resource/pet_skill.json" }),
+  }).then((r) => r.json());
+  if (!res.ok) toast(res.error || "打开文件失败", "err");
+};
+$("#petSearch").addEventListener("input", renderPetRows);
+
 
 init();
