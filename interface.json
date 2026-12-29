@@ -1,14 +1,14 @@
 {
   "interface_version": 2,
   "name": "名将杀助手",
-  "title": "名将杀助手 v3.4.2",
+  "title": "名将杀助手 v3.4.3",
   "label": "名将杀助手",
   "description": "名将杀自动化助手：千里走单骑全流程，自动选将、赠礼、买行囊、战斗托管与领奖。",
   "contact": "",
   "license": "MIT",
   "welcome": "",
   "github": "https://github.com/Serge2581/mjs-assistant",
-  "version": "v3.4.2",
+  "version": "v3.4.3",
   "controller": [
     {
       "name": "安卓端",
