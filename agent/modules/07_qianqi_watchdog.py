@@ -874,9 +874,11 @@ class BattleStall(CustomRecognition):
                 return None
             diff = float(np.abs(small - prev).mean())
             _stall["px"] = small
-            frozen = now - _stall["t"] >= self.FREEZE_SEC
             if diff > 2.0:                  # 画面在动 → 冻结计时重来
                 _stall["t"] = now
+                _stall["marked"] = False    # 有进展后允许再次标记
+            # 先按最新画面重算 frozen，否则换屏那一帧会拿旧计时直接判「冻结」误写 client_frozen
+            frozen = now - _stall["t"] >= self.FREEZE_SEC
             # 画面在动也可能是「战斗不推进」（托管开着原地转），用轮数文字兜一层
             if now - _stall["otxt_t"] >= self.OCR_GAP:
                 _stall["otxt_t"] = now
@@ -899,7 +901,7 @@ class BattleStall(CustomRecognition):
                 except Exception:
                     pass
                 # 连推 4 轮（≥12 分钟）画面还冻着 = 客户端真卡死 → 留标记给外部看门狗重启客户端
-                if not _stall.get("marked"):
+                if _stall["round"] >= self.MAX_ROUND and not _stall.get("marked"):
                     _stall["marked"] = True
                     try:
                         mark = os.path.join(self.SHOT_DIR, "client_frozen.txt")

@@ -917,6 +917,19 @@ def _recover_blocking(context, items=None):
         print("[Recover] 登录页 → 点「点击登录」")
         time.sleep(2.5)
         return True
+    # 2026-12-29 08:04 实机：提示框「提示 / 不在房间内 / 确定」（底部也写「点击空白处关闭」）
+    # 被下面的「点击空白」分支当成奖励弹窗，连点空白 20 多次都关不掉 → 卡在启动识别。
+    # 带「确定」按钮的提示框必须点确定本身。
+    if "不在房间内" in text or ("提示" in text and "确定" in text):
+        box = next((b for t, b in items
+                    if "确定" in (t or "")
+                    and 440 <= b[0] + b[2] // 2 <= 840
+                    and 360 <= b[1] + b[3] // 2 <= 600), None)
+        if box is not None:
+            _click_box(context, box)
+            print("[Recover] 提示框（不在房间内/提示）→ 点确定")
+            time.sleep(1.2)
+            return True
     if "点击空白" in text or "恭喜获得" in text:
         box = next((b for t, b in items
                     if ("点击空白" in (t or "")) or ("恭喜获得" in (t or ""))), None)
