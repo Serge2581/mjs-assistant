@@ -1,4 +1,4 @@
-# agent/modules — 功能模块（v3.4.0 起，当前 v3.4.2）
+# agent/modules — 功能模块（v3.4.0 起，当前 v3.4.3）
 
 `agent/main.py` 只保留**核心调度**：导入、路径、版本号、`_load_agent_modules()`。
 其余代码按功能拆在这里，加载器按文件名顺序把 `NN_xxx.py` 执行进 main 的命名空间
