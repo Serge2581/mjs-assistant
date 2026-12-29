@@ -54,7 +54,7 @@
       "node_ten": 20,
       "node_baqing": 11,
       "node_lvbuwei": 12,
-      "node_fire": 15,
+      "node_fire": 10,
       "node_bag": 7,
       "node_zuoci": -4,
       "node_zhanxing": -3,
@@ -62,7 +62,7 @@
       "node_xiannv": 0,
       "node_gouka": -100
     },
-    "saved_at": "12-27 18:22"
+    "saved_at": "12-29 14:39"
   },
   "2": {
     "name": "预设 2 火堆优先",
