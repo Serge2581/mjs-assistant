@@ -1490,21 +1490,60 @@ class MaaBackend:
         self._frame_thread = threading.Thread(target=self._frame_loop, daemon=True)
         self._frame_thread.start()
 
+    def _adb_grab_frame(self):
+        """任务运行中给预览用的截图：直接起 adb 进程取图，绕开 Maa AdbController。
+
+        2026-12-30：pythonw 三次原生崩溃（0xc0000409 / ucrtbase，12-27 10:18、12-29 17:23、12-30 14:09）
+        全都发生在「进入战斗」后十几秒，正是 tasker 高频截图 + 预览线程每 0.45s 对同一个
+        AdbController 并发 post_screencap、并读取 cached_image 的时刻（cached_image 是原生内存，
+        被下一次截图重新分配后 cv2.imencode 读到脏内存 → 堆损坏直接 fastfail）。
+        所以：任务运行/停止期间不再碰 controller，预览改走独立 adb 进程，两边彻底隔离。
+        """
+        p = self.profile
+        if not p or not p.adb_path or not p.serial:
+            return None
+        now = time.time()
+        if now - getattr(self, "_adb_frame_t", 0.0) < 0.9:
+            return None
+        self._adb_frame_t = now
+        try:
+            raw = subprocess.run(
+                [p.adb_path, "-s", p.serial, "exec-out", "screencap", "-p"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).stdout
+            if not raw:
+                return None
+            import cv2  # noqa: PLC0415
+            import numpy as np  # noqa: PLC0415
+            buf = np.frombuffer(raw, dtype=np.uint8)
+            if not buf.size:
+                return None
+            return cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        except Exception:
+            return None
+
     def _frame_loop(self):
         while not self._frame_stop.is_set():
             if self.controller and self.device_ok:
                 try:
-                    job = self.controller.post_screencap()
-                    job.wait()
-                    if job.succeeded:
-                        img = self.controller.cached_image
-                        if img is not None:
-                            h, w = img.shape[0], img.shape[1]
-                            if (w, h) != self.resolution:
-                                self.resolution = (w, h)
-                                self._device_cb(True, f"{self.controller.uuid or ''} · {w}x{h}")
-                            self._frame_cb(img)
-                            self._check_frozen(img)
+                    img = None
+                    if self.running or self.stopping:
+                        img = self._adb_grab_frame()
+                    else:
+                        job = self.controller.post_screencap()
+                        job.wait()
+                        if job.succeeded:
+                            img = self.controller.cached_image
+                            if img is not None:
+                                img = img.copy()      # 立刻拷走，别留原生内存视图
+                    if img is not None:
+                        h, w = img.shape[0], img.shape[1]
+                        if (w, h) != self.resolution:
+                            self.resolution = (w, h)
+                            self._device_cb(True, f"{self.controller.uuid or ''} · {w}x{h}")
+                        self._frame_cb(img)
+                        self._check_frozen(img)
                 except Exception:
                     pass
             self._frame_stop.wait(0.45)
@@ -1512,10 +1551,13 @@ class MaaBackend:
     def snapshot(self):
         if not self.controller or not self.device_ok:
             return None
+        if self.running or self.stopping:
+            return self._adb_grab_frame()
         try:
             job = self.controller.post_screencap()
             job.wait()
-            return self.controller.cached_image
+            img = self.controller.cached_image
+            return img.copy() if img is not None else None
         except Exception:
             return None
 
