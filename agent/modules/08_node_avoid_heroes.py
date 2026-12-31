@@ -32,7 +32,9 @@ EVENT_JOIN_KEYS = ("墨家巨子", "墨子", "狗卡", "卡卡转盘",
 # 2026-12-24 用户口径：普通战斗（默认战斗→开始对局）弹出的三将确认面板（开始有「开始对局 / 再想一想」），
 # 若当前层数 <= 15 且三张候选卡名条里出现「曹操」，不进入战斗，点「再想一想」退回地图避开。
 # 层数来源：主页循环/所有 _read_floor 步骤共同维护的 _map_floor_cache（面板打开时左卡被遮挡，靠缓存读）。
-CAOCAO_AVOID_MAX_FLOOR = 15
+# 2026-12-31 用户口径：曹操不做黑名单、不避开（11层三个点位 周勃+曹操+曹操 全被跳过死循环）
+# → CAOCAO_AVOID_MAX_FLOOR 置 0 关闭「前15层避开曹操」；战斗黑名单只认 block_battle_heroes 名单。
+CAOCAO_AVOID_MAX_FLOOR = 0
 # 名条带加宽到 x40~1240, y120~290：3 卡面板第 3 张卡名条可能在 x>910 处，旧 ROI(x≤910) 会漏曹操而只读到中间的虞姬；
 # 框中心 y 常在 209~217（框高 126~147），势力标签「曹魏」不含「曹操/虞姬」字样，加宽安全。
 CAOCAO_NAME_ROI = (40, 120, 1200, 170)
@@ -51,6 +53,27 @@ CAOCAO_BAN_RADIUS = 45                          # 距已拉黑点位中心 45px 
 _caocao_banned_points = {}                      # {floor 或 -1(未知层): [(click_cx, click_cy), ...]}
 _recent_battle_point_picks = []                 # 最近点过的战斗点位 [{cx, cy, floor, ts}, ...]（最多留 10 条）
 _pick_battle_log_at = {"t": 0.0}
+# 2026-12-31 实机第 11 层死循环：3 个可见战斗点位全被拉黑后 PickBattle 永远返回 None，
+# 与「人像点不开」交替空转（每 9 秒一圈，地面无进度，约 19s 后报「流程未走通」重启）；
+# 若只剩战斗点位（无其它节点可交回），永远出不来。改为连续两轮全黑（约 8s）就清本层拉黑强制放行一次，
+# 被再次拉黑就再等一轮；上游 _caocao_skip_hist 90s/4 次后也会放行进战斗。
+_pick_all_banned = {"floor": None, "hits": 0}
+_point_ban_why = {}     # {(floor, cx, cy): 原因} 只给 PickBattle 日志说人话，不参与判定
+
+
+def _ban_why_label(floor, cx, cy):
+    """某个战斗点位为什么被跳过：说清是哪一个（曹操/虞姬/战斗黑名单「某某」）。"""
+    try:
+        for (f, bx, by), lab in _point_ban_why.items():
+            if (f == floor or f == -1) and math.hypot(cx - bx, cy - by) <= 28:
+                return lab
+        with _map_event_lock:
+            for _r, sx, sy, _b, nm in _battle_block_seen.values():
+                if abs(sx - cx) <= 45 and abs(sy - cy) <= 45:
+                    return f"战斗黑名单「{nm}」"
+    except Exception:
+        pass
+    return "已拉黑"
 
 
 def _caocao_in_name_roi(page):
@@ -127,6 +150,7 @@ def _ban_recent_battle_point(floor):
     added = not any(math.hypot(pt["cx"] - x, pt["cy"] - y) <= 25.0 for x, y in lst)
     if added:
         lst.append((pt["cx"], pt["cy"]))
+        _point_ban_why[(fkey, pt["cx"], pt["cy"])] = "曹操"
     # 防字典无限增长：非当前层桶太多时清理旧层
     for k in list(_caocao_banned_points.keys()):
         if k not in (fkey, -1) and len(_caocao_banned_points) > 20:
@@ -163,6 +187,7 @@ def _caocao_mark_skip_and_ban(info, prefix=""):
             lst = _caocao_banned_points.setdefault(key, [])
             if not any(math.hypot(pt["cx"] - x, pt["cy"] - y) <= 25.0 for x, y in lst):
                 lst.append((pt["cx"], pt["cy"]))
+                _point_ban_why[(key, pt["cx"], pt["cy"])] = "曹操"
             ban_txt = (f"，已拉黑该地图战斗点位 @({pt['cx']},{pt['cy']})"
                        f"（该层累计拉黑 {len(lst)} 个，退回地图不再选它）")
         else:
@@ -245,10 +270,64 @@ class PickMapBattlePoint(CustomRecognition):
 
             if not good:
                 now = time.time()
-                if cands and now - _pick_battle_log_at["t"] > 8.0:
-                    _pick_battle_log_at["t"] = now
-                    print(f"[PickBattle] 第{cur_floor}层当前可见的 {len(cands)} 个战斗图标点位均已因曹操/虞姬/高速/战斗黑名单拉黑，"
-                          f"不再重复点同一战斗点位，交回其它节点")
+                key = cur_floor if cur_floor is not None else -1
+                st = _pick_all_banned
+                if cands:
+                    if st["floor"] != key:
+                        st["floor"], st["hits"] = key, 0
+                    # 全黑兜底：第一次全黑先交回其它节点（人像/事件）一轮；下一轮（约 8s 后）还全黑
+                    # 说明这张图只剩被拉黑的战斗点位 → 清本层拉黑强制放行，避免空转/流程未走通重启。
+                    if now - _pick_battle_log_at["t"] > 8.0:
+                        _pick_battle_log_at["t"] = now
+                        st["hits"] += 1
+                        if st["hits"] >= 2:
+                            st["hits"] = 0
+                            bx, by, tw, th, score = cands[0]
+                            cx, cy = int(bx + tw / 2), int(by + th / 2 + MAP_BATTLE_CLICK_DY)
+                            _caocao_banned_points.pop(key, None)
+                            _caocao_banned_points.pop(-1, None)
+                            for _k in [k for k in _point_ban_why if k[0] in (key, -1)]:
+                                _point_ban_why.pop(_k, None)
+                            # 战斗黑名单（周勃这类）：解黑该点位并置强制开打，否则面板还会点「再想一想」→ 又全黑环路
+                            try:
+                                kp = _me_key(cx, cy)
+                                rec = _battle_block_seen.pop(kp, None)
+                                with _map_event_lock:
+                                    _map_event_tries.pop(kp, None)
+                                if rec is not None:
+                                    _battle_block_force[0], _battle_block_force[1] = True, rec[3]
+                            except Exception:
+                                pass
+                            # 同时把曹操/虞姬防死循环计数推满 → 下一个面板直接放行「开始对局」，
+                            # 不再「跳过→全黑→再等 90s」拖时间（2026-12-31 用户：别为了曹操卡住）
+                            try:
+                                _caocao_skip_hist["floor"] = cur_floor
+                                _caocao_skip_hist["times"] = [now] * CAOCAO_SKIP_MAX_IN_WINDOW
+                                _yuji_skip_hist["floor"] = cur_floor
+                                _yuji_skip_hist["times"] = [now] * YUYI_SKIP_MAX_IN_WINDOW
+                            except Exception:
+                                pass
+                            _recent_battle_point_picks.append({"cx": cx, "cy": cy, "floor": cur_floor, "ts": now})
+                            del _recent_battle_point_picks[:-10]
+                            try:
+                                _battle_block_last[0], _battle_block_last[1] = cx, cy
+                                _map_event_last[0], _map_event_last[1] = cx, cy
+                            except Exception:
+                                pass
+                            print(f"[PickBattle] 第{cur_floor}层战斗点位连续两轮全被跳过 → 清空本层拉黑强制放行 "
+                                  f"({cx},{cy}) [模板分 {score}]")
+                            return (int(bx), int(by), int(tw), int(th))
+                        try:
+                            _why = {}
+                            for _c in cands:
+                                _lab = _ban_why_label(key, int(_c[0] + _c[2] / 2),
+                                                      int(_c[1] + _c[3] / 2 + MAP_BATTLE_CLICK_DY))
+                                _why[_lab] = _why.get(_lab, 0) + 1
+                            _detail = "、".join(f"{k}×{v}" for k, v in _why.items())
+                        except Exception:
+                            _detail = "已拉黑"
+                        print(f"[PickBattle] 第{cur_floor}层 {len(cands)} 个战斗点位全被跳过（{_detail}）"
+                              f"→ 交回其它节点（再一轮仍全无就强制放行）")
                 return None
 
             bx, by, tw, th, score = good[0]
@@ -262,7 +341,7 @@ class PickMapBattlePoint(CustomRecognition):
             except Exception:
                 pass
             print(f"[PickBattle] 选择战斗点位 ({cx},{cy}) [模板分 {score}]"
-                  f"（本层已拉黑 {len(_caocao_banned_points.get(cur_floor if cur_floor is not None else -1) or [])} 个曹操/虞姬/高速点位）")
+                  f"（本层已跳过 {len(_caocao_banned_points.get(cur_floor if cur_floor is not None else -1) or [])} 个点位）")
             return (int(bx), int(by), int(tw), int(th))
         except Exception as e:
             print(f"[PickBattle] 选点异常：{e}")
@@ -390,6 +469,7 @@ class AvoidYuJi(CustomRecognition):
                     lst = _caocao_banned_points.setdefault(fkey, [])
                     if not any(math.hypot(pt["cx"] - x, pt["cy"] - y) <= 25.0 for x, y in lst):
                         lst.append((pt["cx"], pt["cy"]))
+                        _point_ban_why[(fkey, pt["cx"], pt["cy"])] = "虞姬"
                     ban_txt = f"，已拉黑该地图战斗点位 @({pt['cx']},{pt['cy']})（累计拉黑 {len(lst)} 个）"
                 else:
                     ban_txt = "（未查到对应地图点位点击记录，未拉黑具体点位）"
