@@ -170,7 +170,7 @@ def adb_dial() -> None:
         adb = (prof.get("device") or {}).get("adb_path") or ""
         ser = (prof.get("device") or {}).get("serial", "127.0.0.1:16384")
         if adb and os.path.exists(adb):
-            subprocess.run([adb, "connect", ser], capture_output=True, timeout=20)
+            subprocess.run([adb, "connect", ser], capture_output=True, timeout=20, creationflags=_NO_WIN)
     except Exception:
         pass
 
@@ -225,7 +225,7 @@ def _adb_run(cmd: str, timeout: float = 45.0) -> bool:
         return False
     try:
         subprocess.run([adb, "-s", device_serial(), "shell", cmd],
-                       capture_output=True, timeout=timeout)
+                       capture_output=True, timeout=timeout, creationflags=_NO_WIN)
         return True
     except Exception as exc:
         log("adb 命令失败（%s）：%s" % (cmd[:40], exc))
@@ -279,7 +279,7 @@ def _adb_out(cmd: str, timeout: float = 12.0):
         return False, "no adb"
     try:
         p = subprocess.run([adb, "-s", device_serial(), "shell", cmd],
-                           capture_output=True, timeout=timeout)
+                           capture_output=True, timeout=timeout, creationflags=_NO_WIN)
         out = (p.stdout or b"").decode("utf-8", "replace") + (p.stderr or b"").decode("utf-8", "replace")
         return p.returncode == 0, out
     except Exception as exc:
@@ -308,7 +308,7 @@ def emu_info() -> dict:
     if not mm:
         return {}
     try:
-        p = subprocess.run([mm, "info", "-v", "0"], capture_output=True, timeout=20)
+        p = subprocess.run([mm, "info", "-v", "0"], capture_output=True, timeout=20, creationflags=_NO_WIN)
         return json.loads((p.stdout or b"").decode("utf-8", "replace"))
     except Exception:
         return {}
@@ -341,7 +341,7 @@ def sync_device_port() -> None:
     adb = _adb_bin()
     if adb:
         try:
-            subprocess.run([adb, "connect", ser], capture_output=True, timeout=12)
+            subprocess.run([adb, "connect", ser], capture_output=True, timeout=12, creationflags=_NO_WIN)
         except Exception:
             pass
 
@@ -383,9 +383,9 @@ def wait_emulator_boot(max_wait: float = 180.0) -> bool:
             continue
         ser = "127.0.0.1:%d" % port
         try:
-            subprocess.run([adb, "connect", ser], capture_output=True, timeout=10)
+            subprocess.run([adb, "connect", ser], capture_output=True, timeout=10, creationflags=_NO_WIN)
             p = subprocess.run([adb, "-s", ser, "shell", "getprop", "sys.boot_completed"],
-                               capture_output=True, timeout=10)
+                               capture_output=True, timeout=10, creationflags=_NO_WIN)
             booted = p.returncode == 0 and b"1" in (p.stdout or b"")
         except Exception:
             booted = False
@@ -408,7 +408,7 @@ def launch_emulator() -> bool:
         return False
     log("模拟器实例不在运行 → MuMuManager control -v 0 launch")
     try:
-        subprocess.run([mm, "control", "-v", "0", "launch"], capture_output=True, timeout=60)
+        subprocess.run([mm, "control", "-v", "0", "launch"], capture_output=True, timeout=60, creationflags=_NO_WIN)
     except Exception as exc:
         log("  launch 异常：%s" % exc)
     if wait_emulator_boot(180):
@@ -417,7 +417,7 @@ def launch_emulator() -> bool:
     log("  首次拉起 180s 内没起来（state=%s err=%s）→ 再 launch 一次"
         % (info.get("player_state"), info.get("launch_err_msg") or "-"))
     try:
-        subprocess.run([mm, "control", "-v", "0", "launch"], capture_output=True, timeout=60)
+        subprocess.run([mm, "control", "-v", "0", "launch"], capture_output=True, timeout=60, creationflags=_NO_WIN)
     except Exception as exc:
         log("  launch 异常：%s" % exc)
     return wait_emulator_boot(150)
@@ -431,7 +431,7 @@ def restart_emulator() -> bool:
         return False
     log("重启模拟器实例（MuMuManager control -v 0 shutdown → launch）")
     try:
-        subprocess.run([mm, "control", "-v", "0", "shutdown"], capture_output=True, timeout=45)
+        subprocess.run([mm, "control", "-v", "0", "shutdown"], capture_output=True, timeout=45, creationflags=_NO_WIN)
     except Exception as exc:
         log("  shutdown 异常：%s" % exc)
     # 等实例真的停掉再 launch（12-20 夜里没等停稳就 launch，失败后整晚没起来）
@@ -445,7 +445,7 @@ def restart_emulator() -> bool:
         log("  shutdown 后 60s 实例仍在运行，仍尝试 launch")
     time.sleep(2)
     try:
-        subprocess.run([mm, "control", "-v", "0", "launch"], capture_output=True, timeout=60)
+        subprocess.run([mm, "control", "-v", "0", "launch"], capture_output=True, timeout=60, creationflags=_NO_WIN)
     except Exception as exc:
         log("  launch 异常：%s" % exc)
     if wait_emulator_boot(180):
@@ -453,7 +453,7 @@ def restart_emulator() -> bool:
         return True
     log("  重启后 180s 内没连上 adb → 再 launch 一次")
     try:
-        subprocess.run([mm, "control", "-v", "0", "launch"], capture_output=True, timeout=60)
+        subprocess.run([mm, "control", "-v", "0", "launch"], capture_output=True, timeout=60, creationflags=_NO_WIN)
     except Exception as exc:
         log("  launch 异常：%s" % exc)
     if wait_emulator_boot(150):

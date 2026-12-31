@@ -73,6 +73,7 @@
   },
   "临时战斗": {
     "next": [
+      "挑选信物",
       "取消换手牌",
       "登录页点击",
       "千里前往最新",
@@ -588,5 +589,34 @@
     "timeout": 60000,
     "next": [],
     "focus": "◇ 通用面板自愈"
+  },
+  "挑选信物": {
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [
+          460,
+          175,
+          240,
+          55
+        ],
+        "expected": [
+          "挑选信物"
+        ]
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "pick_xinwu"
+      }
+    },
+    "post_delay": 500,
+    "rate_limit": 1500,
+    "next": [
+      "临时战斗",
+      "挑选信物"
+    ],
+    "focus": "◆ 挑选信物"
   }
 }
