@@ -326,7 +326,16 @@ def _set_cell_xml(xml: str, ref: str, raw) -> str:
         row_no = int(re.search(r"\d+", ref).group())
         rp = re.search(r'<row\b[^>]*\br="%d"[^>]*?(?:/>|>)' % row_no, xml, re.S)
         if not rp:
-            return xml
+            # 行不存在：在 sheetData 末尾追加新行（调用方按行号升序写，顺序正确）
+            k = xml.rfind("</sheetData>")
+            if k == -1:
+                return xml
+            s = _norm(raw)
+            if s == "":
+                newtag = f'<c r="{ref}"/>'
+            else:
+                newtag = f'<c r="{ref}" t="inlineStr"><is><t xml:space="preserve">{_xml_escape(s)}</t></is></c>'
+            return xml[:k] + f'<row r="{row_no}">{newtag}</row>' + xml[k:]
         tag = rp.group(0)
         if tag.endswith("/>"):
             new_open = tag[:-2] + ">"
@@ -345,7 +354,10 @@ def _set_cell_xml(xml: str, ref: str, raw) -> str:
                 newtag = f'<c r="{ref}"{style}/>'
             else:
                 newtag = f'<c r="{ref}"{style} t="inlineStr"><is><t xml:space="preserve">{_xml_escape(s)}</t></is></c>'
-        return xml[:rp.end()] + newtag + xml[rp.end():]
+        close = xml.find("</row>", rp.end())
+        if close == -1:
+            return xml
+        return xml[:close] + newtag + xml[close:]
 
     start_tag = m.group(0)
     if start_tag.endswith("/>"):
@@ -1062,6 +1074,149 @@ def read_pick_records(limit: int = 200, run: str | None = None):
     else:
         run, started = run or "", ""
     return {"run": run or "", "started": started or "", "items": entries, "path": PICK_LOG_PATH}
+
+
+# ============================================================
+# 通用 sheet 读写（宠物表 / 信物补充 / 事件选项偏好 等扩展 sheet）
+# 统一由《赠礼节点选择评分表.xlsx》承载，别的模块只当读写工具用。
+# ============================================================
+def table_sig():
+    try:
+        st = os.stat(TABLE_PATH)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def sheet_exists(name):
+    try:
+        return name in (_read_table().get("targets") or {})
+    except ScoreTableError:
+        return False
+
+
+def _col_index(c):
+    n = 0
+    for ch in str(c):
+        n = n * 26 + (ord(ch.upper()) - 64)
+    return n
+
+
+def _col_letters(idx):
+    s = ""
+    while idx > 0:
+        idx, rem = divmod(idx - 1, 26)
+        s = chr(65 + rem) + s
+    return s
+
+
+def read_sheet_grid(name, skip_header=True):
+    """读整张 sheet → [(row_no, {col: text})]，只返回非空行；默认跳过第 1 行表头。"""
+    sh = (_read_table().get("sheets") or {}).get(name) or {}
+    out = []
+    for r in sorted(sh):
+        if skip_header and r <= 1:
+            continue
+        row = {c: _norm(v) for c, v in sh[r].items()}
+        if any(v != "" for v in row.values()):
+            out.append((r, row))
+    return out
+
+
+def read_sheet_table(name, ncols=6):
+    """读成 list[list[str]]（跳过表头和空行，每行补齐到 ncols 列）。"""
+    out = []
+    for _, row in read_sheet_grid(name):
+        out.append([row.get(_col_letters(i), "") for i in range(1, ncols + 1)])
+    return out
+
+
+def _add_empty_sheet(name):
+    """在评分表里新建一个空 sheet（纯标准库：改 zip 内 workbook.xml / rels / Content_Types）。"""
+    with zipfile.ZipFile(TABLE_PATH) as zf:
+        infos = zf.infolist()
+        parts = {i.filename: zf.read(i.filename) for i in infos}
+    wbt = parts["xl/workbook.xml"].decode("utf-8")
+    rels = parts["xl/_rels/workbook.xml.rels"].decode("utf-8")
+    ct = parts["[Content_Types].xml"].decode("utf-8")
+    maxsid = max([int(x) for x in re.findall(r'sheetId="(\d+)"', wbt)] + [0])
+    maxrid = max([int(x) for x in re.findall(r'Id="rId(\d+)"', rels)] + [0])
+    maxfile = max([int(x) for x in re.findall(r'worksheets/sheet(\d+)\.xml', ct)] + [0])
+    newrid = maxrid + 1
+    newfile = maxfile + 1
+    rid = f"rId{newrid}"
+    wbt = wbt.replace("</sheets>", f'<sheet name="{name}" sheetId="{maxsid + 1}" r:id="{rid}"/></sheets>')
+    parts["xl/workbook.xml"] = wbt.encode("utf-8")
+    rels = rels.replace(
+        "</Relationships>",
+        f'<Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{newfile}.xml"/></Relationships>')
+    parts["xl/_rels/workbook.xml.rels"] = rels.encode("utf-8")
+    ct = ct.replace(
+        "</Types>",
+        f'<Override PartName="/xl/worksheets/sheet{newfile}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>')
+    parts["[Content_Types].xml"] = ct.encode("utf-8")
+    sheet_path = f"xl/worksheets/sheet{newfile}.xml"
+    slim = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<dimension ref="A1"/><sheetViews><sheetView tabSelected="0" workbookViewId="0"/></sheetViews>'
+            '<sheetFormatPr defaultRowHeight="16"/><sheetData/></worksheet>')
+    tmp = TABLE_PATH + ".tmp"
+    with zipfile.ZipFile(tmp, "w") as zo:
+        for info in infos:
+            zi = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+            zi.compress_type = info.compress_type
+            zo.writestr(zi, parts[info.filename])
+        zo.writestr(sheet_path, slim.encode("utf-8"))
+    _replace_table(tmp)
+
+
+def _replace_table(tmp):
+    last = None
+    for attempt in range(4):
+        try:
+            os.replace(tmp, TABLE_PATH)
+            last = None
+            break
+        except PermissionError as exc:
+            last = exc
+            time.sleep(0.12 * (attempt + 1))
+        except OSError as exc:
+            last = exc
+            break
+    if last is not None:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        if isinstance(last, PermissionError):
+            raise ScoreTableError("评分表正被 Excel / WPS 占用，请先关闭表格再保存") from last
+        raise ScoreTableError(f"评分表保存失败：{last}") from last
+    _CACHE["sig"] = None
+    _CACHE["data"] = None
+
+
+def write_sheet_grid(name, rows, ncols=None):
+    """整表重写某 sheet：rows[0] 是表头，其后是数据行；多余的旧行/旧列清空。
+    工作表不存在时自动新建。"""
+    rows = [[("" if v is None else str(v)) for v in r] for r in (rows or [])]
+    ncols = int(ncols or max([len(r) for r in rows] + [1]))
+    if not sheet_exists(name):
+        _add_empty_sheet(name)
+    cur = (_read_table().get("sheets") or {}).get(name) or {}
+    max_row = max([0] + list(cur.keys()))
+    max_col = 0
+    for _, row in cur.items():
+        for c in row:
+            max_col = max(max_col, _col_index(c))
+    total = len(rows)
+    updates = {}
+    for ri in range(1, max(total, max_row) + 1):
+        vals = rows[ri - 1] if ri <= total else []
+        for ci in range(1, max(ncols, max_col) + 1):
+            val = vals[ci - 1] if ci - 1 < len(vals) else ""
+            updates[f"{_col_letters(ci)}{ri}"] = val
+    _write_cells({name: updates})
 
 
 def score_payload(values: dict | None = None):

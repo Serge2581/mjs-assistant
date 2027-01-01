@@ -1676,7 +1676,7 @@ async function loadXinwuEditor() {
       return;
     }
     const iconMap = d.icons || {};
-    xwEditor.items = (d.items || []).map((r) => ({ item: r.item, hero: r.hero, icon: iconMap[r.item] || "", iconData: "" }));
+    xwEditor.items = (d.items || []).map((r) => ({ item: r.item, hero: r.hero, source: r.source || "补充", icon: iconMap[r.item] || "", iconData: "" }));
     xwEditor.aliases = Object.entries(d.aliases || {}).map(([key, val]) => ({ key, val }));
     xwEditor.builtin = d.builtin || {};
     $("#xwSearch").value = "";
@@ -1690,27 +1690,15 @@ async function loadXinwuEditor() {
 }
 
 function xwBadgeInfo(r) {
-  const k = (r.item || "").replace(/\s+/g, "");
-  const h = (r.hero || "").trim();
-  const inB = Object.prototype.hasOwnProperty.call(xwEditor.builtin, k);
-  if (!inB) return { text: "新增", cls: "b-new" };
-  if (xwEditor.builtin[k] !== h) return { text: "已改", cls: "b-mod" };
-  return { text: "内置", cls: "b-builtin" };
+  if (r.source === "评分表") return { text: "评分表", cls: "b-builtin" };
+  return { text: "补充", cls: "b-new" };
 }
 
 function updateXwSummary() {
-  const cur = new Set(xwEditor.items.map((r) => (r.item || "").replace(/\s+/g, "")).filter(Boolean));
-  let addN = 0, modN = 0;
-  cur.forEach((k) => {
-    const row = xwEditor.items.find((r) => (r.item || "").replace(/\s+/g, "") === k);
-    if (!row) return;
-    if (!Object.prototype.hasOwnProperty.call(xwEditor.builtin, k)) addN++;
-    else if (xwEditor.builtin[k] !== (row.hero || "").trim()) modN++;
-  });
-  let delN = 0;
-  Object.keys(xwEditor.builtin).forEach((k) => { if (!cur.has(k)) delN++; });
+  const mainN = xwEditor.items.filter((r) => r.source === "评分表").length;
+  const suppN = xwEditor.items.length - mainN;
   $("#xwSummary").innerHTML =
-    `当前显示全部对照共 <b>${xwEditor.items.length}</b> 条（相对内置表：新增 <b>${addN}</b> · 改内置 <b>${modN}</b> · 删内置 <b>${delN}</b>）`;
+    `共 <b>${xwEditor.items.length}</b> 条：评分表「武将赠礼」<b>${mainN}</b> 条（只读） + 「信物补充」<b>${suppN}</b> 条（可改，保存写回评分表）`;
 }
 
 function renderXinwuRows() {
@@ -1740,6 +1728,11 @@ function renderXinwuRows() {
     inHero.value = r.hero;
     inHero.placeholder = "武将标准名，如 韩信";
     inHero.spellcheck = false;
+    if (r.source === "评分表") {
+      inItem.readOnly = true; inHero.readOnly = true;
+      inItem.title = "来自评分表「武将赠礼」sheet，要改请直接改那张表";
+      inHero.title = "来自评分表「武将赠礼」sheet，要改请直接改那张表";
+    }
     const badge = document.createElement("div");
     badge.className = "c";
     const paintBadge = () => {
@@ -1756,11 +1749,17 @@ function renderXinwuRows() {
     const del = document.createElement("button");
     del.type = "button";
     del.className = "btn mini xw-del";
-    del.textContent = "删除";
-    del.onclick = () => {
-      xwEditor.items.splice(i, 1);
-      renderXinwuRows();
-    };
+    if (r.source === "评分表") {
+      del.textContent = "只读";
+      del.disabled = true;
+      del.title = "来自评分表「武将赠礼」sheet，要删请直接改那张表";
+    } else {
+      del.textContent = "删除";
+      del.onclick = () => {
+        xwEditor.items.splice(i, 1);
+        renderXinwuRows();
+      };
+    }
     delWrap.appendChild(del);
 
     const iconCell = document.createElement("div");
@@ -1845,6 +1844,7 @@ async function saveXinwuEditor() {
   const items = xwEditor.items.map((r) => ({
     item: (r.item || "").replace(/\s+/g, ""),
     hero: (r.hero || "").trim(),
+    source: r.source || "补充",
   })).filter((r) => r.item || r.hero);
 
   const seen = new Set();
@@ -1899,7 +1899,7 @@ async function saveXinwuEditor() {
 $("#btnXwBack").onclick = closeXinwuPage;
 $("#btnXwSave").onclick = saveXinwuEditor;
 $("#btnXwAdd").onclick = () => {
-  xwEditor.items.unshift({ item: "", hero: "", icon: "", iconData: "" });
+  xwEditor.items.unshift({ item: "", hero: "", source: "补充", icon: "", iconData: "" });
   $("#xwSearch").value = "";
   renderXinwuRows();
   const first = $("#xwRowsBox .xw-row input");
@@ -1923,7 +1923,7 @@ $("#btnXwOpenJson").onclick = async () => {
   const res = await fetch("/api/open", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ path: "resource/xinwu_owner.json" }),
+    body: JSON.stringify({ path: "resource/赠礼节点选择评分表.xlsx" }),
   }).then((r) => r.json());
   if (!res.ok) toast(res.error || "打开文件失败", "err");
 };
@@ -2040,7 +2040,7 @@ function updatePetSummary() {
   let delN = 0;
   Object.keys(petEditor.builtin).forEach((k) => { if (!curSet.has(k)) delN++; });
   $("#petSummary").innerHTML =
-    `当前共 <b>${petEditor.items.length}</b> 条（相对内置表：新增 <b>${addN}</b> · 改内置 <b>${modN}</b> · 删内置 <b>${delN}</b>）`;
+    `当前共 <b>${petEditor.items.length}</b> 条（来自评分表「宠物表」sheet；相对内置表：新增 <b>${addN}</b> · 改内置 <b>${modN}</b> · 删内置 <b>${delN}</b>）`;
 }
 
 function renderPetRows() {
@@ -2187,7 +2187,7 @@ $("#btnPetOpenJson").onclick = async () => {
   const res = await fetch("/api/open", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ path: "resource/pet_skill.json" }),
+    body: JSON.stringify({ path: "resource/赠礼节点选择评分表.xlsx" }),
   }).then((r) => r.json());
   if (!res.ok) toast(res.error || "打开文件失败", "err");
 };

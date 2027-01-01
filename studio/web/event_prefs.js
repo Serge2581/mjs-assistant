@@ -8,8 +8,23 @@ const EP = {
   presets: [],
   pref_score: 100,
   other_score: 0,
+  score_events: {},
   saveTimer: null,
 };
+
+/* 从评分表「福袋事件」sheet 读到的该事件选项与当前分值（后端 /api/event_option_prefs 返回） */
+function epScoreReading(evKey) {
+  const e = (EP.score_events || {})[evKey];
+  if (!e || !e.levels) return "";
+  const names = { r1: "第1轮", r2: "第2轮", r3: "第3轮" };
+  const parts = [];
+  ["r1", "r2", "r3"].forEach((k) => {
+    const arr = e.levels[k] || [];
+    if (!arr.length) return;
+    parts.push(names[k] + "：" + arr.map((o) => `${o.title} ${o.score === "" ? "?" : o.score}分`).join("、"));
+  });
+  return parts.length ? "评分表读数（福袋事件）：" + parts.join(" ｜ ") : "";
+}
 
 function epNormObj(o) {
   const out = {};
@@ -187,6 +202,7 @@ function renderEventPrefTree() {
         <div class="evc-round-main"><div class="evc-opts">${html}</div></div>
       </div>`;
 
+    const rdTree = epScoreReading(ev.label);
     card.innerHTML = `
       <div class="evc-head">
         <span class="evc-title">${escapeHtml(ev.label)}${ev.tag ? `（${escapeHtml(ev.tag)}）` : ""}</span>
@@ -195,6 +211,7 @@ function renderEventPrefTree() {
           <button class="evc-clear-one t-clear" type="button" title="清空这个树状事件的全部偏好">清空</button>
         </div>
       </div>
+      ${rdTree ? `<div class="evc-score-line">${escapeHtml(rdTree)}</div>` : ""}
       <div class="evc-tree-rounds">
         ${roundRow("r1", "第1轮", r1Html, !!cfg.r1)}
         ${roundRow("r2", "第2轮", r2Html, !!cfg.r2)}
@@ -253,6 +270,7 @@ function renderEventPrefsPage() {
         <span class="evc-opt-name">${escapeHtml(nm)}</span>
         <span class="evc-opt-desc">${escapeHtml((row.descs || [])[row.opts.indexOf(nm)] || "")}</span>
       </label>`).join("");
+    const rdSingle = epScoreReading(row.event);
     card.innerHTML = `
       <div class="evc-head">
         <span class="evc-title">${escapeHtml(row.label)}</span>
@@ -261,6 +279,7 @@ function renderEventPrefsPage() {
           <button class="evc-clear-one" type="button" title="取消这个事件的偏好，恢复按评分表打分">取消</button>
         </div>
       </div>
+      ${rdSingle ? `<div class="evc-score-line">${escapeHtml(rdSingle)}</div>` : ""}
       <div class="evc-opts">${optsHtml}</div>`;
     const refreshCard = () => {
       const has = !!EP.single[row.event];
@@ -321,6 +340,7 @@ async function epLoad() {
     EP.presets = d.presets || [];
     EP.pref_score = d.pref_score ?? 100;
     EP.other_score = d.other_score ?? 0;
+    EP.score_events = d.score_events || {};
   } catch (e) {
     toast("事件选项偏好加载失败：" + e.message, "err");
   }

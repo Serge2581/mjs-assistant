@@ -899,27 +899,66 @@ def _builtin_xinwu_tables():
     return out
 
 
+# ============================================================
+# 评分表扩展 sheet（《赠礼节点选择评分表.xlsx》= 唯一数据源）
+#   信物：武将赠礼（A 武将 / B 信物）+ 信物补充
+#   宠物：宠物表          事件选项偏好：事件选项偏好
+# json 只是给 agent 的镜像缓存：改表/前台保存后自动重写
+# ============================================================
+XW_MAIN_SHEET = "武将赠礼"
+XW_SUPP_SHEET = "信物补充"
+XW_SUPP_HEAD = ["信物名", "归属武将", "图标路径", "说明"]
+PET_SHEET = "宠物表"
+PET_SHEET_HEAD = ["宠物名", "技能名（官方）", "头像文件", "备注"]
+EP_PREF_SHEET = "事件选项偏好"
+EP_PREF_HEAD = ["事件", "类型", "第1轮选项", "第2轮选项", "第3轮选项", "备注"]
+
+
+def _xw_table_main():
+    """「武将赠礼」sheet：A 列武将 / B 列信物 → {信物(去空格): 武将}（保序）"""
+    out = {}
+    try:
+        grid = SB.read_sheet_grid(XW_MAIN_SHEET)
+    except Exception:
+        return out
+    for _, row in grid:
+        hero = str(row.get("A") or "").strip()
+        xw = str(row.get("B") or "").replace(" ", "").strip()
+        if xw and hero and xw not in out:
+            out[xw] = hero
+    return out
+
+
+def _xw_table_supp():
+    """「信物补充」sheet → [(信物, 武将, 图标, 说明)]"""
+    try:
+        rows = SB.read_sheet_table(XW_SUPP_SHEET, 4)
+    except Exception:
+        return []
+    out = []
+    for r in rows:
+        r = list(r) + [""] * (4 - len(r))
+        item = str(r[0]).replace(" ", "").strip()
+        hero = str(r[1]).strip()
+        if item and hero:
+            out.append((item, hero, str(r[2]).strip(), str(r[3]).strip()))
+    return out
+
+
 def _xinwu_owner_state():
-    """返回当前生效对照表、内置表与自定义别名（规则与 agent 热加载保持一致）。"""
+    """信物对照表状态：以评分表为准 ——「武将赠礼」sheet（信物↔武将）+「信物补充」sheet。
+    json 只留 _别名 / _图标（自学习、界面配置）以及给 agent 的镜像。"""
     tables = _builtin_xinwu_tables()
-    builtin = tables["xinwu"]
     base_alias = tables["alias"]
     raw = {}
     if os.path.isfile(XINWU_OWNER_JSON):
-        with open(XINWU_OWNER_JSON, encoding="utf-8-sig") as f:
-            raw = json.load(f)
+        try:
+            with open(XINWU_OWNER_JSON, encoding="utf-8-sig") as f:
+                raw = json.load(f) or {}
+        except Exception:
+            raw = {}
         if not isinstance(raw, dict):
-            raise ValueError("xinwu_owner.json 顶层必须是 JSON 对象")
-    merged = dict(builtin)
-    for k, v in raw.items():
-        if not isinstance(k, str) or k.startswith("_") or not k.strip():
-            continue
-        ik = k.replace(" ", "").strip()
-        if v is None or (isinstance(v, str) and not v.strip()):
-            merged.pop(ik, None)
-        elif isinstance(v, str):
-            hv = v.strip()
-            merged[ik] = base_alias.get(hv, hv)
+            raw = {}
     custom_alias = {}
     raw_alias = raw.get("_别名")
     if isinstance(raw_alias, dict):
@@ -931,18 +970,51 @@ def _xinwu_owner_state():
     if isinstance(raw_icons, dict):
         for ik, iv in raw_icons.items():
             if isinstance(ik, str) and isinstance(iv, str) and ik.strip() and not ik.startswith("_"):
-                key_c = ik.replace(" ", "").strip()
-                if key_c in merged and iv.strip():
-                    icons[key_c] = iv.strip()
-    items = [{"item": k, "hero": v} for k, v in merged.items()]
+                icons[ik.replace(" ", "").strip()] = iv.strip()
+
+    main = _xw_table_main()
+    items = []
+    seen = {}
+    for k, v in main.items():
+        items.append({"item": k, "hero": base_alias.get(v, v), "source": "评分表"})
+        seen[k] = len(items) - 1
+    for k, v, icon, _note in _xw_table_supp():
+        hero = base_alias.get(v, v)
+        if k in seen:
+            items[seen[k]]["hero"] = hero
+            items[seen[k]]["source"] = "补充"
+        else:
+            items.append({"item": k, "hero": hero, "source": "补充"})
+            seen[k] = len(items) - 1
+        if icon:
+            icons[k] = icon
     return {
         "ok": True,
         "items": items,
-        "builtin": builtin,
+        "builtin": {k: base_alias.get(v, v) for k, v in main.items()},
         "aliases": custom_alias,
-        "icons": icons,
-        "path": "resource/xinwu_owner.json",
+        "icons": {k: v for k, v in icons.items() if k in seen},
+        "path": "resource/赠礼节点选择评分表.xlsx（武将赠礼 + 信物补充）",
+        "main_count": len(main),
+        "supp_count": max(0, len(items) - len(main)),
     }
+
+
+def _sync_xinwu_json_from_table(force=False):
+    """把评分表的信物映射写成 resource/xinwu_owner.json（agent 19 模块读的镜像）。"""
+    st = _xinwu_owner_state()
+    payload = {"_说明": _XW_DOC, "_别名": st["aliases"], "_图标": st["icons"]}
+    for it in st["items"]:
+        payload[it["item"]] = it["hero"]
+    if not force:
+        try:
+            with open(XINWU_OWNER_JSON, encoding="utf-8-sig") as f:
+                if json.load(f) == payload:
+                    return st
+        except Exception:
+            pass
+    _write_xinwu_owner_payload(payload)
+    return st
 
 
 def _write_xinwu_owner_payload(payload: dict):
@@ -1262,12 +1334,13 @@ def _import_xinwu_xlsx(raw_bytes: bytes) -> dict:
     for ak, av in alias_rows:
         aliases[ak] = av
 
-    payload = {"_说明": _XW_DOC, "_别名": aliases, "_图标": icons}
-    payload.update(merged)
-    for bk in builtin:
-        if bk not in merged and bk not in payload:
-            payload[bk] = None
-    _write_xinwu_owner_payload(payload)
+    # 评分表「武将赠礼」里的信物只读（归属以表为准）；其余信物写回「信物补充」sheet
+    main_tbl = _xw_table_main()
+    supp_rows = [[it, h, icons.get(it, ""), "评分表「武将赠礼」里没有的信物（补充）"]
+                 for it, h in merged.items() if it not in main_tbl]
+    SB.write_sheet_grid(XW_SUPP_SHEET, [XW_SUPP_HEAD] + supp_rows, 4)
+    _write_xinwu_owner_payload({"_说明": _XW_DOC, "_别名": aliases, "_图标": icons})
+    _sync_xinwu_json_from_table(force=True)
     updated = len(staged) - new_cnt
     return {"ok": True, "total": len(merged), "added": new_cnt, "updated": updated, "icons": icon_cnt}
 
@@ -1313,20 +1386,70 @@ def _pet_icon_path(name):
     return ""
 
 
+def _pet_table_rows():
+    """「宠物表」sheet → [(宠物名, 技能名, 头像文件)]；没有这个 sheet 返回 None。"""
+    try:
+        if not SB.sheet_exists(PET_SHEET):
+            return None
+        rows = SB.read_sheet_table(PET_SHEET, 4)
+    except Exception:
+        return None
+    out = []
+    for r in rows:
+        r = list(r) + [""] * (4 - len(r))
+        name = str(r[0]).strip()
+        skill = str(r[1]).strip()
+        if name and skill:
+            out.append((name, skill, str(r[2]).strip()))
+    return out
+
+
 def _pet_skill_state():
-    """宠物对照表状态：rows=[{name, skill, icon}]，builtin=内置表。"""
+    """宠物对照表状态：以评分表「宠物表」sheet 为准；rows=[{name, skill, icon}]。"""
     builtin = _builtin_pet_skills()
+    rows = _pet_table_rows()
+    if rows is None:
+        # 表里没有「宠物表」sheet（旧文件/被删）：退回 json 镜像
+        try:
+            with open(PET_SKILL_JSON, encoding="utf-8") as f:
+                data = json.load(f) or {}
+        except Exception:  # noqa: BLE001
+            data = {}
+        skills = data.get("skills") if isinstance(data, dict) else None
+        if not isinstance(skills, dict):
+            skills = dict(builtin)
+        rows = [(str(k), str(v), "") for k, v in skills.items() if isinstance(v, str) and v.strip()]
+    out = [{"name": n, "skill": s, "icon": _pet_icon_path(n)} for n, s, _ic in rows]
+    return {"ok": True, "path": "resource/赠礼节点选择评分表.xlsx（宠物表）", "rows": out, "builtin": builtin}
+
+
+def _sync_pet_json_from_table(force=False):
+    """把「宠物表」sheet 写成 resource/pet_skill.json（agent 20 模块读的镜像）。"""
+    rows = _pet_table_rows()
+    if rows is None:
+        return
     try:
         with open(PET_SKILL_JSON, encoding="utf-8") as f:
-            data = json.load(f) or {}
+            old = json.load(f) or {}
     except Exception:  # noqa: BLE001
-        data = {}
-    skills = data.get("skills") if isinstance(data, dict) else None
-    if not isinstance(skills, dict):
-        skills = dict(builtin)
-    rows = [{"name": str(k), "skill": str(v), "icon": _pet_icon_path(k)}
-            for k, v in skills.items() if isinstance(v, str) and v.strip()]
-    return {"ok": True, "path": "resource/pet_skill.json", "rows": rows, "builtin": builtin}
+        old = {}
+    pending = old.get("pending") if isinstance(old, dict) else {}
+    skills = {}
+    for name, skill, _ic in rows:
+        skills[name] = skill
+    # 被删掉的内置宠物写 null 墓碑（agent 热加载会把内置表补回来）
+    for bk in _builtin_pet_skills():
+        if bk not in skills:
+            skills[bk] = None
+    payload = {"version": 1, "skills": skills, "pending": pending}
+    if not force:
+        try:
+            with open(PET_SKILL_JSON, encoding="utf-8") as f:
+                if json.load(f) == payload:
+                    return
+        except Exception:
+            pass
+    _write_pet_skill_payload(payload)
 
 
 def _write_pet_skill_payload(payload):
@@ -1334,6 +1457,119 @@ def _write_pet_skill_payload(payload):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=1)
     os.replace(tmp, PET_SKILL_JSON)
+
+# ============================================================
+# 事件选项偏好 ↔ 评分表（「福袋事件」读数 + 「事件选项偏好」sheet）
+# ============================================================
+def _fubai_score_events():
+    """解析「福袋事件」sheet → {事件短名: {"full": 全名, "levels": {"r1": [{title, desc, score}], ...}}}"""
+    out = {}
+    try:
+        grid = SB.read_sheet_grid("福袋事件")
+    except Exception:
+        return out
+    cur = None
+    for _, row in grid:
+        a = str(row.get("A") or "").strip()
+        if a:
+            lines = [ln.strip() for ln in a.split("\n") if ln.strip()]
+            short = lines[-1] if lines else a
+            cur = {"full": " ".join(lines), "name": short,
+                   "levels": {"r1": [], "r2": [], "r3": []}}
+            out[short] = cur
+        if cur is None:
+            continue
+        for lvl, tc, sc in (("r1", "B", "C"), ("r2", "E", "F"), ("r3", "H", "I")):
+            raw = str(row.get(tc) or "").strip()
+            if not raw:
+                continue
+            score = str(row.get(sc) or "").strip()
+            m = re.match(r"^【(.+?)】\s*[：:]?\s*(.*)$", raw)
+            title = (m.group(1).strip() if m else raw)
+            desc = (m.group(2).strip() if m else "")
+            cur["levels"][lvl].append({"title": title, "desc": desc, "score": score})
+    return out
+
+
+def _ep_prefs_from_sheet():
+    """「事件选项偏好」sheet → (single, tree)"""
+    single, tree = {}, {}
+    try:
+        rows = SB.read_sheet_table(EP_PREF_SHEET, 6)
+    except Exception:
+        return single, tree
+    for r in rows:
+        r = list(r) + [""] * (6 - len(r))
+        ev = str(r[0]).strip()
+        typ = str(r[1]).strip()
+        if not ev:
+            continue
+        if "树" in typ:
+            cfg = {}
+            for i, k in enumerate(("r1", "r2", "r3")):
+                v = str(r[2 + i]).strip()
+                if v:
+                    cfg[k] = v
+            if cfg:
+                tree[ev] = cfg
+        else:
+            pick = str(r[2]).strip()
+            if pick:
+                single[ev] = pick
+    return single, tree
+
+
+def _ep_write_sheet(single, tree):
+    """把当前偏好写回「事件选项偏好」sheet（一行一个事件）。"""
+    rows = []
+    for ev, pick in (single or {}).items():
+        rows.append([ev, "单次", pick, "", "", ""])
+    for ev, cfg in (tree or {}).items():
+        if isinstance(cfg, dict):
+            rows.append([ev, "树状", cfg.get("r1", ""), cfg.get("r2", ""), cfg.get("r3", ""), ""])
+    SB.write_sheet_grid(EP_PREF_SHEET, [EP_PREF_HEAD] + rows, 6)
+
+
+def _sync_ep_json_from_sheet(force=False):
+    """「事件选项偏好」sheet → studio/event_option_prefs.json（agent 22 模块读的镜像；presets 留在 json）。"""
+    single, tree = _ep_prefs_from_sheet()
+    try:
+        with open(EP.PREFS_PATH, encoding="utf-8-sig") as f:
+            old = json.load(f) or {}
+    except Exception:
+        old = {}
+    presets = old.get("presets") if isinstance(old, dict) and isinstance(old.get("presets"), dict) else {}
+    data = {"single": single, "tree": tree, "presets": presets}
+    if not force and isinstance(old, dict) and old.get("single") == single and old.get("tree") == tree:
+        return
+    tmp = EP.PREFS_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, EP.PREFS_PATH)
+
+
+def _sync_all_from_table():
+    """评分表变化后，把三份镜像 json 重新写一遍（agent 侧热加载）。"""
+    for fn in (_sync_xinwu_json_from_table, _sync_pet_json_from_table, _sync_ep_json_from_sheet):
+        try:
+            fn()
+        except Exception:
+            pass
+
+
+def _table_watch_loop():
+    """后台盯评分表 mtime：用户直接用 Excel 改表也能 2~3 秒内同步给 agent。"""
+    last = None
+    while True:
+        try:
+            sig = SB.table_sig()
+            if sig is not None and sig != last:
+                _sync_all_from_table()
+                last = sig
+        except Exception:
+            pass
+        time.sleep(2.5)
+
 
 APP: "App | None" = None
 
@@ -1413,8 +1649,17 @@ class Handler(BaseHTTPRequestHandler):
                     p.get("action", "save"), p.get("slot"), p.get("name"),
                     p.get("single"), p.get("tree"),
                 )
+                try:
+                    cur0 = res.get("prefs") or EP.load_prefs()
+                    _ep_write_sheet(cur0.get("single"), cur0.get("tree"))
+                except Exception:
+                    pass
                 return self._json({"ok": True, **res})
             cur = EP.save_prefs(body.get("single"), body.get("tree"), body.get("presets"))
+            try:
+                _ep_write_sheet(cur.get("single"), cur.get("tree"))
+            except Exception:
+                pass
             return self._json({"ok": True, "prefs": cur, "presets": EP.preset_list()})
         except ValueError as e:
             return self._json({"ok": False, "error": str(e)}, 400)
@@ -1432,7 +1677,12 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/api/weights", "/api/score"):
             return self._score_get()
         if path == "/api/event_option_prefs":
-            return self._json(EP.payload())
+            d = EP.payload()
+            try:
+                d["score_events"] = _fubai_score_events()
+            except Exception:
+                d["score_events"] = {}
+            return self._json(d)
         if path == "/api/score/feifei":
             try:
                 vals = self.app.score_values()
@@ -1460,9 +1710,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._sse()
         if path == "/api/pet_skill":
             try:
-                if not os.path.isfile(PET_SKILL_JSON):
-                    _write_pet_skill_payload({"version": 1, "skills": _builtin_pet_skills(), "pending": {}})
-                return self._json(_pet_skill_state())
+                st = _pet_skill_state()
+                try:
+                    _sync_pet_json_from_table()
+                except Exception:
+                    pass
+                return self._json(st)
             except Exception as e:
                 return self._json({"ok": False, "error": f"读取宠物对照表失败：{e}"}, 500)
         if path == "/api/pet_skill/icon":
@@ -1617,7 +1870,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if body.get("action") == "reset":
                     builtin = _builtin_pet_skills()
-                    _write_pet_skill_payload({"version": 1, "skills": builtin, "pending": {}})
+                    rows = [[n, s, _pet_icon_path(n), ""] for n, s in builtin.items()]
+                    SB.write_sheet_grid(PET_SHEET, [PET_SHEET_HEAD] + rows, 4)
+                    _sync_pet_json_from_table(force=True)
                     return self._json({"ok": True, "count": len(builtin), "reset": True})
                 raw_rows = body.get("rows")
                 if not isinstance(raw_rows, list):
@@ -1656,38 +1911,31 @@ class Handler(BaseHTTPRequestHandler):
                     im = im.resize((56, 56), _PILImage.LANCZOS)
                     os.makedirs(PET_ICON_DIR, exist_ok=True)
                     im.save(os.path.join(PET_ICON_DIR, nm + ".png"))
-                try:
-                    with open(PET_SKILL_JSON, encoding="utf-8") as f:
-                        old = json.load(f) or {}
-                    pending = old.get("pending") if isinstance(old, dict) else {}
-                except Exception:  # noqa: BLE001
-                    pending = {}
-                # 被删掉的内置宠物写 null 墓碑，否则热加载又会被内置表补回来
-                for bk in _builtin_pet_skills():
-                    if bk not in clean:
-                        clean[bk] = None
-                _write_pet_skill_payload({"version": 1, "skills": clean, "pending": pending})
-                return self._json({"ok": True, "count": len([v for v in clean.values() if v])})
+                rows = [[name, skill, _pet_icon_path(name), ""] for name, skill in clean.items()]
+                SB.write_sheet_grid(PET_SHEET, [PET_SHEET_HEAD] + rows, 4)
+                _sync_pet_json_from_table(force=True)
+                return self._json({"ok": True, "count": len(clean)})
             except Exception as e:
                 return self._json({"ok": False, "error": f"保存宠物对照表失败：{e}"}, 500)
         if path == "/api/xinwu_owner":
             try:
-                tables = _builtin_xinwu_tables()
                 if body.get("action") == "reset":
-                    payload = {"_说明": _XW_DOC, "_别名": {}, "_图标": {}}
-                    payload.update(tables["xinwu"])
-                    _write_xinwu_owner_payload(payload)
-                    return self._json({"ok": True, "count": len(tables["xinwu"]), "reset": True})
+                    # 信物映射以评分表为准（不动表）；只清掉 json 里的别名/图标配置
+                    _write_xinwu_owner_payload({"_说明": _XW_DOC, "_别名": {}, "_图标": {}})
+                    st = _sync_xinwu_json_from_table(force=True)
+                    return self._json({"ok": True, "count": len(st["items"]), "reset": True})
 
                 raw_items = body.get("items")
                 if not isinstance(raw_items, list):
                     return self._json({"ok": False, "error": "参数 items 格式不正确"}, 400)
+                main = _xw_table_main()
                 clean_items = {}
                 for row in raw_items:
                     if not isinstance(row, dict):
                         return self._json({"ok": False, "error": "存在格式不正确的行"}, 400)
                     item = str(row.get("item") or "").replace(" ", "").strip()
                     hero = str(row.get("hero") or "").strip()
+                    src = str(row.get("source") or "").strip()
                     if not item and not hero:
                         continue
                     if not item:
@@ -1698,6 +1946,9 @@ class Handler(BaseHTTPRequestHandler):
                         return self._json({"ok": False, "error": f"信物「{item}」还没填归属武将名"}, 400)
                     if item in clean_items:
                         return self._json({"ok": False, "error": f"信物「{item}」重复了，请合并或删掉重复行"}, 400)
+                    if item in main or src == "评分表":
+                        # 评分表「武将赠礼」里的信物只读（要改请直接改那张表）；这里不改它
+                        continue
                     clean_items[item] = hero
 
                 clean_alias = {}
@@ -1708,6 +1959,7 @@ class Handler(BaseHTTPRequestHandler):
                         if ak_s and av_s and not ak_s.startswith("_"):
                             clean_alias[ak_s] = av_s
 
+                all_items = set(main) | set(clean_items)
                 # 图标：先用上传的新图片（data_b64）落盘到 resource/xinwu_tpl/，再合并路径配置
                 staged_uploads = []
                 for up in (body.get("icon_uploads") or []):
@@ -1715,7 +1967,7 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                     uitem = str(up.get("item") or "").replace(" ", "").strip()
                     b64 = str(up.get("data_b64") or "")
-                    if not uitem or uitem not in clean_items or not b64:
+                    if not uitem or uitem not in all_items or not b64:
                         continue
                     if b64.startswith("data:") and "," in b64:
                         b64 = b64.split(",", 1)[1]
@@ -1739,27 +1991,20 @@ class Handler(BaseHTTPRequestHandler):
                     for ik, iv in body["icons"].items():
                         k_s = str(ik or "").replace(" ", "").strip()
                         v_s = str(iv or "").strip()
-                        if k_s in clean_items and v_s:
+                        if k_s in all_items and v_s:
                             clean_icons[k_s] = v_s
                 for uitem, pil_im in staged_uploads:
                     clean_icons[uitem] = _write_icon_pil_to_tpl(pil_im, uitem)
-                clean_icons = {k: v for k, v in clean_icons.items() if k in clean_items}
+                clean_icons = {k: v for k, v in clean_icons.items() if k in all_items}
 
-                payload = {"_说明": _XW_DOC, "_别名": clean_alias, "_图标": clean_icons}
-                payload.update(clean_items)
-                cur_items = set(clean_items)
-                # 被删掉的原有键写成 null（删除墓碑），避免下次热加载又被内置表补回来
-                for d in (body.get("deleted") or []):
-                    dk = str(d or "").replace(" ", "").strip()
-                    if dk and dk not in cur_items:
-                        payload[dk] = None
-                # 兜底：用户新增后删掉、但原本就在内置表里的键也要置 null
-                for bk in tables["xinwu"]:
-                    if bk not in cur_items and bk not in payload:
-                        payload[bk] = None
+                # 补充信物写回评分表「信物补充」sheet
+                rows = [[item, hero, clean_icons.get(item, ""), "评分表「武将赠礼」里没有的信物（补充）"]
+                        for item, hero in clean_items.items()]
+                SB.write_sheet_grid(XW_SUPP_SHEET, [XW_SUPP_HEAD] + rows, 4)
 
-                _write_xinwu_owner_payload(payload)
-                return self._json({"ok": True, "count": len(clean_items)})
+                _write_xinwu_owner_payload({"_说明": _XW_DOC, "_别名": clean_alias, "_图标": clean_icons})
+                _sync_xinwu_json_from_table(force=True)
+                return self._json({"ok": True, "count": len(all_items)})
             except Exception as e:
                 return self._json({"ok": False, "error": f"保存对照表失败：{e}"}, 500)
         if path == "/api/xinwu_owner/import":
@@ -2013,6 +2258,7 @@ def serve(port: int = 8765) -> ThreadingHTTPServer:
     boot_log("App 构造完成，用时 %.2fs" % (time.time() - t0))
     APP = app
     Handler.app = app
+    threading.Thread(target=_table_watch_loop, daemon=True).start()
     httpd = None
     for candidate in range(port, port + 12):
         try:

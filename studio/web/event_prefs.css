@@ -87,3 +87,9 @@
 @media (max-width: 1180px) {
   .evc-grid { grid-template-columns: minmax(0, 1fr); }
 }
+
+.evc-score-line {
+  font-size: 10.5px; line-height: 1.45; color: var(--dim);
+  background: rgba(16, 20, 27, .55); border: 1px dashed var(--line);
+  border-radius: 6px; padding: 4px 7px;
+}

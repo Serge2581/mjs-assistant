@@ -269,9 +269,11 @@
   </div>
   <div class="subpage-body">
     <div class="weights-intro">
-      下面是目前福袋的 <b>25 个单次三选一事件</b>。点选项即可预设偏好，<b>每个事件三选一互斥</b>；点卡片右上角「取消」可让该事件回到按评分表打分。
-      已预设的选项记 <b>100 分</b>、同事件其余选项记 <b>0 分</b>，走评分系统按分高优先自动选中，<b>不改评分表原分值</b>；未预设的事件完全按评分表打分。
-      改动自动保存，<b>不用停任务、不用重启助手</b>；下方<b>偏好预设</b>可整套保存/切换，与千里选点偏好互不影响。
+      下面是目前福袋的 <b>25 个单次三选一事件 + 3 个树状事件</b>。每张卡片的灰字<b>「评分表读数」</b>就是刚从
+      《赠礼节点选择评分表.xlsx》<b>「福袋事件」sheet</b> 读出来的选项与当前分值（改表后刷新本页即跟着变）。<br>
+      点选项即可预设偏好，<b>每个事件三选一互斥</b>；点卡片右上角「取消」可让该事件回到按评分表打分。
+      已预设的选项记 <b>100 分</b>、同事件其余选项记 <b>0 分</b>，走评分系统按分高优先自动选中，<b>不改评分表原分值</b>；未预设的事件完全按评分表打分。<br>
+      偏好保存时<b>同步写入评分表「事件选项偏好」sheet</b>（一行一个事件），改动自动保存，<b>不用停任务、不用重启助手</b>；下方<b>偏好预设</b>可整套保存/切换，与千里选点偏好互不影响。
     </div>
     <div class="presets-bar" id="epPresetsBar"></div>
     <div class="evc-grid" id="epChoicesGrid"></div>
@@ -291,22 +293,23 @@
 <div class="subpage hidden" id="xinwuOwnerPage">
   <div class="subpage-bar">
     <button class="btn ghost" id="btnXwBack">← 返回</button>
-    <div class="subpage-title">信物对照表（信物名 ↔ 归属武将）</div>
+    <div class="subpage-title">信物对照表（评分表 · 武将赠礼 + 信物补充）</div>
     <div class="subpage-actions">
       <input type="text" id="xwSearch" class="xw-search" placeholder="搜索信物名 / 武将名…" spellcheck="false" />
       <button class="btn mini" id="btnXwExport" type="button" title="下载 Excel（含信物、武将、图标路径、图标缩略图和别名 sheet）">导出 Excel</button>
       <button class="btn mini" id="btnXwImport" type="button" title="导入改好的 .xlsx（支持单元格内嵌图标图片，合并覆盖同名项）">导入 Excel</button>
       <input type="file" id="xwExcelFile" accept=".xlsx" style="display:none" />
       <button class="btn mini" id="btnXwAlias" type="button" title="编辑武将别名（把 OCR 错名或攻略叫法映射到标准武将名）">武将别名</button>
-      <button class="btn mini" id="btnXwOpenJson" type="button" title="用记事本等默认程序打开 resource/xinwu_owner.json">打开 JSON 文件</button>
+      <button class="btn mini" id="btnXwOpenJson" type="button" title="打开《赠礼节点选择评分表.xlsx》">打开评分表</button>
       <button class="btn mini" id="btnXwReset" type="button" title="清空你的改动，恢复代码内置对照表">恢复内置默认</button>
-      <button class="btn mini primary" id="btnXwSave" type="button" title="立即写入 resource/xinwu_owner.json，助手 2~3 秒内自动加载">保存并生效</button>
+      <button class="btn mini primary" id="btnXwSave" type="button" title="立即写回《赠礼节点选择评分表.xlsx》，助手 2~3 秒内自动加载">保存并生效</button>
     </div>
   </div>
   <div class="subpage-body">
     <div class="weights-intro">
-      这里改的是<b>信物名 → 归属武将</b>的对应关系（商店卡面只写信物名，靠这张表认出是谁的）。点<b>保存并生效</b>后写入
-      <code>resource/xinwu_owner.json</code>，运行中的助手约 <b>2~3 秒自动加载，不用停任务、不用重启</b>。<br>
+      <b>信物表已并入《赠礼节点选择评分表.xlsx》</b>：「武将赠礼」sheet 的 B 列信物 / A 列武将就是主表（<b>只读</b>，要改请直接改那张表）；
+      评分表里没有的信物（新信物/表外信物）放在工作簿的<b>「信物补充」sheet</b>，可在本页增删改，点<b>保存并生效</b>直接写回该 sheet。<br>
+      保存后给助手用的映射约 <b>2~3 秒自动加载，不用停任务、不用重启</b>。<br>
       <b>图标对照</b>（可选）：给信物配上图标图片后，商店标题小字 OCR 认错/认不出时会改在卡片图标区做模板匹配兜底。图标图片统一存到
       <code>resource/xinwu_tpl/</code>；Excel 导出带图标缩略图；导入时直接贴新图最优先、改 C 列路径次之、清空路径即取消图标。<br>
       注意：① 信物名请按游戏内显示填写，<b>最多 6 个字</b>；武将填<b>标准名</b>（如「甄宓」，写「甄姬」也会自动归一）。② 想让某武将的信物优先拿、优先留背包，还要在上面任务设置的<b>「信物武将」名单</b>里加上他的武将名。
@@ -335,19 +338,19 @@
 <div class="subpage hidden" id="petSkillPage">
   <div class="subpage-bar">
     <button class="btn ghost" id="btnPetBack">← 返回</button>
-    <div class="subpage-title">宠物对照表（头像 · 技能 · 名字）</div>
+    <div class="subpage-title">宠物对照表（评分表 · 宠物表 sheet）</div>
     <div class="subpage-actions">
       <input type="text" id="petSearch" class="xw-search" placeholder="搜索宠物名 / 技能名…" spellcheck="false" />
-      <button class="btn mini" id="btnPetOpenJson" type="button" title="用记事本等默认程序打开 resource/pet_skill.json">打开 JSON 文件</button>
+      <button class="btn mini" id="btnPetOpenJson" type="button" title="打开《赠礼节点选择评分表.xlsx》">打开评分表</button>
       <button class="btn mini" id="btnPetReset" type="button" title="清空你的改动，恢复代码内置对照表">恢复内置默认</button>
-      <button class="btn mini primary" id="btnPetSave" type="button" title="立即写入 resource/pet_skill.json，助手 2~3 秒内自动加载">保存并生效</button>
+      <button class="btn mini primary" id="btnPetSave" type="button" title="立即写回《赠礼节点选择评分表.xlsx》「宠物表」sheet，助手 2~3 秒内自动加载">保存并生效</button>
     </div>
   </div>
   <div class="subpage-body">
     <div class="weights-intro">
-      这里维护<b>宠物名字 → 官方技能名</b>的对照关系（技能名玩家改不了，是认出宠物的身份依据）。
+      <b>宠物表已并入《赠礼节点选择评分表.xlsx》的「宠物表」sheet</b>：这里维护<b>宠物名字 → 官方技能名</b>的对照关系（技能名玩家改不了，是认出宠物的身份依据）。
       遇到新宠物时点<b>+ 新增宠物</b>，填上<b>名字</b>和<b>技能</b>即可；头像可点「选图」上传，不传则由头像自学习自动补齐。<br>
-      点<b>保存并生效</b>后写入 <code>resource/pet_skill.json</code>，运行中的助手约 <b>2~3 秒自动加载，不用停任务、不用重启</b>。技能名填 1~5 个汉字，且不能与别的宠物重复。<br>
+      点<b>保存并生效</b>后直接写回评分表「宠物表」sheet，运行中的助手约 <b>2~3 秒自动加载，不用停任务、不用重启</b>。技能名填 1~5 个汉字，且不能与别的宠物重复。<br>
       <span class="pet-intro-warn">新增宠物时，<b>名字一定要填游戏内实际显示的名字</b>（如果被改过名，就填改过后的名字），否则助手无法识别该宠物。</span>
     </div>
     <div class="xw-toolbar">
@@ -418,7 +421,7 @@
 </div>
 
 <div class="toast-wrap" id="toasts"></div>
-<script src="/static/app.js?v=20261228pr6pet"></script>
-<script src="/static/event_prefs.js?v=20261228pr9"></script>
+<script src="/static/app.js?v=20270101score"></script>
+<script src="/static/event_prefs.js?v=20270101score"></script>
 </body>
 </html>
