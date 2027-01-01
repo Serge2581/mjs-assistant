@@ -28,13 +28,14 @@ EVENT_JOIN_KEYS = ("墨家巨子", "墨子", "狗卡", "卡卡转盘",
                    "何以家为", "奇画策算", "神秘修仙女")
 
 
-# ==================== 前 15 层避开曹操（普通战斗战前确认面板） ====================
-# 2026-12-24 用户口径：普通战斗（默认战斗→开始对局）弹出的三将确认面板（开始有「开始对局 / 再想一想」），
-# 若当前层数 <= 15 且三张候选卡名条里出现「曹操」，不进入战斗，点「再想一想」退回地图避开。
+# ==================== 前 15 层避开曹操的赠礼（战前三选一赠礼面板） ====================
+# 2026-12-24 用户口径：点战斗点位后的战前三选一面板（下方有「开始对局 / 再想一想」、三张卡名条各是
+# 一位赠礼武将），若当前层数 <= 15 且三张候选卡名条里出现「曹操」→ 不选曹操这份赠礼，
+# 点「再想一想」退回地图，换其它战斗点位（该点位拉黑不再点）。
 # 层数来源：主页循环/所有 _read_floor 步骤共同维护的 _map_floor_cache（面板打开时左卡被遮挡，靠缓存读）。
-# 2026-12-31 用户口径：曹操不做黑名单、不避开（11层三个点位 周勃+曹操+曹操 全被跳过死循环）
-# → CAOCAO_AVOID_MAX_FLOOR 置 0 关闭「前15层避开曹操」；战斗黑名单只认 block_battle_heroes 名单。
-CAOCAO_AVOID_MAX_FLOOR = 0
+# 2027-01-01 用户口径纠偏：这是「避开曹操的赠礼」，不是避开曹操的战斗——曹操不是战斗黑名单、
+# 不禁打曹操，只是前 15 层不拿曹操这份赠礼（12-31 误把本规则当成战斗避战关了，现已恢复 15）。
+CAOCAO_AVOID_MAX_FLOOR = 15
 # 名条带加宽到 x40~1240, y120~290：3 卡面板第 3 张卡名条可能在 x>910 处，旧 ROI(x≤910) 会漏曹操而只读到中间的虞姬；
 # 框中心 y 常在 209~217（框高 126~147），势力标签「曹魏」不含「曹操/虞姬」字样，加宽安全。
 CAOCAO_NAME_ROI = (40, 120, 1200, 170)
@@ -62,7 +63,7 @@ _point_ban_why = {}     # {(floor, cx, cy): 原因} 只给 PickBattle 日志说�
 
 
 def _ban_why_label(floor, cx, cy):
-    """某个战斗点位为什么被跳过：说清是哪一个（曹操/虞姬/战斗黑名单「某某」）。"""
+    """某个点位为什么被跳过：说清原因（曹操赠礼 / 虞姬赠礼 / 速度避战 / 战斗黑名单「某某」）。"""
     try:
         for (f, bx, by), lab in _point_ban_why.items():
             if (f == floor or f == -1) and math.hypot(cx - bx, cy - by) <= 28:
@@ -91,7 +92,7 @@ def _caocao_in_name_roi(page):
 
 
 def _caocao_evaluate(context, page):
-    """判定当前帧是否属于「前15层应避开的曹操对局面板」。
+    """判定当前帧是否属于「前15层不选曹操赠礼」的战前三选一面板。
 
     返回 (是否应避开, 信息字典)。只负责判断与防死循环计数，不负责点击。
     """
@@ -109,7 +110,7 @@ def _caocao_evaluate(context, page):
     start_box = next((b for t, b in page if "开始对局" in str(t)), None)
     skip_box = next((b for t, b in page if "再想一想" in str(t)), None)
     if not start_box or not skip_box:
-        info["why"] = "不是「开始对局 / 再想一想」战前确认面板"
+        info["why"] = "不是「开始对局 / 再想一想」战前赠礼面板"
         return False, info
     info["start_box"] = start_box
     info["skip_box"] = skip_box
@@ -133,7 +134,7 @@ def _caocao_evaluate(context, page):
 
 
 def _ban_recent_battle_point(floor):
-    """把当前战前面板对应的最近一次地图战斗点位拉进共享黑名单（曹操/虞姬/高速通用，25px 去重）。
+    """把当前战前面板对应的最近一次地图点位拉进共享跳过表（曹操赠礼/虞姬赠礼/速度避战通用，25px 去重）。
     返回 (本次新增拉黑的点位或None, 日志说明文字)。幂等，已拉黑过不重复追加。"""
     now = time.time()
     fkey = floor if floor is not None else -1
@@ -150,7 +151,7 @@ def _ban_recent_battle_point(floor):
     added = not any(math.hypot(pt["cx"] - x, pt["cy"] - y) <= 25.0 for x, y in lst)
     if added:
         lst.append((pt["cx"], pt["cy"]))
-        _point_ban_why[(fkey, pt["cx"], pt["cy"])] = "曹操"
+        _point_ban_why[(fkey, pt["cx"], pt["cy"])] = "速度避战"
     # 防字典无限增长：非当前层桶太多时清理旧层
     for k in list(_caocao_banned_points.keys()):
         if k not in (fkey, -1) and len(_caocao_banned_points) > 20:
@@ -187,13 +188,13 @@ def _caocao_mark_skip_and_ban(info, prefix=""):
             lst = _caocao_banned_points.setdefault(key, [])
             if not any(math.hypot(pt["cx"] - x, pt["cy"] - y) <= 25.0 for x, y in lst):
                 lst.append((pt["cx"], pt["cy"]))
-                _point_ban_why[(key, pt["cx"], pt["cy"])] = "曹操"
+                _point_ban_why[(key, pt["cx"], pt["cy"])] = "曹操赠礼"
             ban_txt = (f"，已拉黑该地图战斗点位 @({pt['cx']},{pt['cy']})"
                        f"（该层累计拉黑 {len(lst)} 个，退回地图不再选它）")
         else:
             ban_txt = "（未查到对应地图点位点击记录，未拉黑具体点位）"
-        print(f"{prefix}[AvoidCC] 第{floor}层名条认到「曹操」{list(b)} → 避开对局点「再想一想」"
-              f"{ban_txt}（本窗口第 {len(_caocao_skip_hist['times'])} 次跳过）")
+        print(f"{prefix}[AvoidCC] 第{floor}层赠礼面板名条认到「曹操」{list(b)} → 前15层不选曹操的赠礼，"
+              f"点「再想一想」换点位{ban_txt}（本窗口第 {len(_caocao_skip_hist['times'])} 次跳过）")
         # 清理非当前层很旧的桶，防字典无限增长
         for k in list(_caocao_banned_points.keys()):
             if k not in (floor, -1) and len(_caocao_banned_points) > 20:
@@ -237,8 +238,8 @@ def _caocao_point_is_banned(floor, cx, cy):
 
 @AgentServer.custom_recognition("pick_map_battle_point")
 class PickMapBattlePoint(CustomRecognition):
-    """默认战斗的选点识别：找地图上「战斗.png」图标，排除本层已出曹操被拉黑的点位；
-    选中后记录点击位置，供「避开曹操」把该点位拉黑（不再重复选同一个战斗点位）。"""
+    """默认战斗的选点识别：找地图上「战斗.png」图标，排除本层已跳过的点位（曹操赠礼 / 虞姬赠礼 /
+    速度避战 / 战斗黑名单）；选中后记录点击位置，供避让逻辑把该点位拉黑（不再重复选同一个点位）。"""
 
     def analyze(self, context, argv):
         try:
@@ -314,8 +315,8 @@ class PickMapBattlePoint(CustomRecognition):
                                 _map_event_last[0], _map_event_last[1] = cx, cy
                             except Exception:
                                 pass
-                            print(f"[PickBattle] 第{cur_floor}层战斗点位连续两轮全被跳过 → 清空本层拉黑强制放行 "
-                                  f"({cx},{cy}) [模板分 {score}]")
+                            print(f"[PickBattle] 第{cur_floor}层点位连续两轮全被跳过 → 清空本层跳过记录强制选点 "
+                                  f"({cx},{cy}) [模板分 {score}]（只剩被避开的赠礼/黑名单点位时只能接受）")
                             return (int(bx), int(by), int(tw), int(th))
                         try:
                             _why = {}
@@ -350,7 +351,7 @@ class PickMapBattlePoint(CustomRecognition):
 
 @AgentServer.custom_recognition("avoid_caocao")
 class AvoidCaoCao(CustomRecognition):
-    """前15层普通战斗面板名条有曹操 → 拉黑对应地图点位并返回「再想一想」按钮框。"""
+    """前15层战前赠礼面板名条有曹操 → 不选曹操赠礼：拉黑对应点位并返回「再想一想」按钮框。"""
 
     def analyze(self, context, argv):
         try:
@@ -371,8 +372,8 @@ class AvoidCaoCao(CustomRecognition):
             return None
 
 
-# ==================== 所有层数避开虞姬 ====================
-# 实机案例 2026-12-24：「垓下之战」普通战斗确认面板（项羽/虞姬/韩信），虞姬在第2张卡名条。
+# ==================== 所有层数避开虞姬的赠礼 ====================
+# 实机案例 2026-12-24：战前赠礼三选一面板（项羽/虞姬/韩信），虞姬在第2张卡名条。
 # 注意：名条下方紧跟黄色序号「壹/贰/叁」，OCR 常把整列读成一个词（实测读出「虞姬贰」，框 [460,137,37,144]），
 # 因此按子串「虞姬」匹配，中心点落在名条 ROI 内即命中。与曹操不同：虞姬不限制层数，也不需要层数缓存。
 YUYI_NAME_KEYS = ("虞姬",)
@@ -396,7 +397,7 @@ def _yuji_in_name_roi(page):
 
 
 def _yuji_evaluate(context, page):
-    """判定当前帧是否属于「应避开的虞姬对局确认面板」（所有层数生效，不依赖层数缓存）。"""
+    """判定当前帧是否属于「应避开的虞姬赠礼面板」（所有层数生效，不依赖层数缓存）。"""
     now = time.time()
     floor, _age = _cached_map_floor() if "_cached_map_floor" in globals() else (None, 0.0)
     info = {"floor": floor}
@@ -404,7 +405,7 @@ def _yuji_evaluate(context, page):
     start_box = next((b for t, b in page if "开始对局" in str(t)), None)
     skip_box = next((b for t, b in page if "再想一想" in str(t)), None)
     if not start_box or not skip_box:
-        info["why"] = "不是「开始对局 / 再想一想」战前确认面板"
+        info["why"] = "不是「开始对局 / 再想一想」战前赠礼面板"
         return False, info
     info["start_box"] = start_box
     info["skip_box"] = skip_box
@@ -430,7 +431,7 @@ def _yuji_evaluate(context, page):
 
 @AgentServer.custom_recognition("avoid_yuji")
 class AvoidYuJi(CustomRecognition):
-    """所有层数：普通战斗确认面板名条有「虞姬」→ 拉黑对应地图点位并返回「再想一想」按钮框。
+    """所有层数：战前赠礼面板名条有「虞姬」→ 不选虞姬赠礼：拉黑对应点位并返回「再想一想」按钮框。
     同一面板若也符合「前15层避开曹操」，优先按曹操处理（不让虞姬抢先）。"""
 
     def analyze(self, context, argv):
@@ -469,12 +470,12 @@ class AvoidYuJi(CustomRecognition):
                     lst = _caocao_banned_points.setdefault(fkey, [])
                     if not any(math.hypot(pt["cx"] - x, pt["cy"] - y) <= 25.0 for x, y in lst):
                         lst.append((pt["cx"], pt["cy"]))
-                        _point_ban_why[(fkey, pt["cx"], pt["cy"])] = "虞姬"
+                        _point_ban_why[(fkey, pt["cx"], pt["cy"])] = "虞姬赠礼"
                     ban_txt = f"，已拉黑该地图战斗点位 @({pt['cx']},{pt['cy']})（累计拉黑 {len(lst)} 个）"
                 else:
                     ban_txt = "（未查到对应地图点位点击记录，未拉黑具体点位）"
-                print(f"[AvoidYJ] 名条认到「虞姬」{list(info['yj_box'])}"
-                      f"（层数缓存={info.get('floor')}）→ 避开并点「再想一想」{ban_txt}"
+                print(f"[AvoidYJ] 赠礼面板名条认到「虞姬」{list(info['yj_box'])}"
+                      f"（层数缓存={info.get('floor')}）→ 不选虞姬的赠礼，点「再想一想」{ban_txt}"
                       f"（本窗口第 {len(_yuji_skip_hist['times'])} 次跳过）")
             b = info["skip_box"]
             return (int(b[0]), int(b[1]), int(b[2]), int(b[3]))
