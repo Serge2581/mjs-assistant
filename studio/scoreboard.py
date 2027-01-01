@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import threading
 import time
@@ -1131,8 +1132,189 @@ def read_sheet_table(name, ncols=6):
     return out
 
 
+def _split_rels(rels: str):
+    """把 rels 拆成 (头部, [<Relationship .../> 条目])"""
+    entries = re.findall(r"<Relationship\b[^>]*/>", rels)
+    head = rels[:rels.index(entries[0])] if entries else rels
+    return head, entries
+
+
+def repair_workbook_rels():
+    """修复 xl/_rels/workbook.xml.rels 里重复的 Id（返回 True 表示改过）。
+
+    早期用 zip/XML 新建 sheet 时，新编号撞上了 theme(rId5) / styles(rId6) / sharedStrings(rId7)，
+    同一个 Id 在 rels 里出现两次；Excel / WPS 打开会把这几张新 sheet 当损坏内容丢掉
+    （表现：表里只剩原来 4 张 sheet，看不到「宠物表 / 信物补充 / 事件选项偏好」）。
+    规则：worksheet 关系保留 workbook.xml 里被 r:id 引用的编号；与它冲突的其它关系改新编号。
+    """
+    try:
+        with zipfile.ZipFile(TABLE_PATH) as zf:
+            try:
+                wbt = zf.read("xl/workbook.xml").decode("utf-8", "replace")
+                rels = zf.read("xl/_rels/workbook.xml.rels").decode("utf-8", "replace")
+            except KeyError:
+                return False
+    except (OSError, zipfile.BadZipFile):
+        return False
+    sheet_rids = set(re.findall(r'<sheet\b[^>]*\br:id="([^"]+)"', wbt))
+    head, entries = _split_rels(rels)
+    if not entries:
+        return False
+    used = set()
+    next_n = max([int(x) for x in re.findall(r'Id="rId(\d+)"', rels)] + [0]) + 1
+    fixed = []
+    changed = False
+    for ent in entries:
+        m = re.search(r'Id="([^"]+)"', ent)
+        rid = m.group(1) if m else ""
+        is_ws = "relationships/worksheet" in ent
+        if is_ws and rid in sheet_rids and rid not in used:
+            used.add(rid)
+            fixed.append(ent)
+            continue
+        if rid in used or (rid in sheet_rids and not is_ws):
+            new = f"rId{next_n}"
+            next_n += 1
+            ent = ent.replace(f'Id="{rid}"', f'Id="{new}"', 1)
+            rid = new
+            changed = True
+        used.add(rid)
+        fixed.append(ent)
+    if not changed:
+        return False
+    with zipfile.ZipFile(TABLE_PATH) as zf:
+        infos = zf.infolist()
+        parts = {i.filename: zf.read(i.filename) for i in infos}
+    parts["xl/_rels/workbook.xml.rels"] = (head + "".join(fixed) + "</Relationships>").encode("utf-8")
+    tmp = TABLE_PATH + ".tmp"
+    with zipfile.ZipFile(tmp, "w") as zo:
+        for info in infos:
+            zi = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+            zi.compress_type = info.compress_type
+            zo.writestr(zi, parts[info.filename])
+    _replace_table(tmp)
+    return True
+
+
+# ------------------------------------------------------------
+# 表内嵌图片（「武将赠礼」每个信物都贴了一张图，锚在 C 列对应行上）
+# ------------------------------------------------------------
+_XDR = "{http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing}"
+_DML = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+_ODR = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+_IMG_CACHE = {"sig": None, "sheets": {}, "bytes": {}}
+
+
+def _rel_target(base_dir: str, target: str) -> str:
+    if target.startswith("/"):
+        return target.lstrip("/")
+    return posixpath.normpath(posixpath.join(base_dir, target))
+
+
+def _sheet_images_raw(name):
+    """读 xlsx：{行号(1-based): {"descr":..., "part": "xl/media/imageN.png", "col": 列号}}"""
+    import xml.etree.ElementTree as ET
+    try:
+        zf = zipfile.ZipFile(TABLE_PATH)
+    except Exception:
+        return {}
+    try:
+        names = set(zf.namelist())
+        targets = _sheet_targets(zf)
+        sheet_part = targets.get(name)
+        if not sheet_part or sheet_part not in names:
+            return {}
+        sbase = sheet_part.rsplit("/", 1)[-1]
+        srels = f"xl/worksheets/_rels/{sbase}.rels"
+        if srels not in names:
+            return {}
+        draw_part = None
+        for r in ET.fromstring(zf.read(srels)):
+            if (r.get("Type") or "").endswith("/drawing"):
+                draw_part = _rel_target("xl/worksheets", r.get("Target") or "")
+                break
+        if not draw_part or draw_part not in names:
+            return {}
+        dbase = draw_part.rsplit("/", 1)[-1]
+        ddir = posixpath.dirname(draw_part)
+        drels_path = posixpath.join(ddir, "_rels", dbase + ".rels")
+        rmap = {}
+        if drels_path in names:
+            for r in ET.fromstring(zf.read(drels_path)):
+                rmap[r.get("Id")] = _rel_target(ddir, r.get("Target") or "")
+        out = {}
+        root = ET.fromstring(zf.read(draw_part))
+        for anc in root:
+            tag = anc.tag.split("}")[-1]
+            if tag not in ("oneCellAnchor", "twoCellAnchor"):
+                continue
+            frm = anc.find(_XDR + "from")
+            if frm is None:
+                continue
+            row_el = frm.find(_XDR + "row")
+            col_el = frm.find(_XDR + "col")
+            blip = anc.find(".//" + _DML + "blip")
+            if row_el is None or blip is None:
+                continue
+            part = rmap.get(blip.get(_ODR + "embed") or "")
+            if not part or part not in names:
+                continue
+            cnv = anc.find(".//" + _XDR + "cNvPr")
+            try:
+                row = int(row_el.text) + 1
+                col = int(col_el.text) + 1 if col_el is not None else 0
+            except (TypeError, ValueError):
+                continue
+            out[row] = {"descr": (cnv.get("descr") if cnv is not None else "") or "", "part": part, "col": col}
+        return out
+    except Exception:
+        return {}
+    finally:
+        zf.close()
+
+
+def _img_cache_sync():
+    sig = table_sig()
+    if _IMG_CACHE["sig"] != sig:
+        _IMG_CACHE["sig"] = sig
+        _IMG_CACHE["sheets"] = {}
+        _IMG_CACHE["bytes"] = {}
+
+
+def sheet_images(name):
+    """某张 sheet 里嵌入的图片（按锚点所在行）：{行号: {descr, part, col}}，带缓存。"""
+    with _LOCK:
+        _img_cache_sync()
+        if name not in _IMG_CACHE["sheets"]:
+            _IMG_CACHE["sheets"][name] = _sheet_images_raw(name)
+        return _IMG_CACHE["sheets"][name]
+
+
+def read_part_bytes(part: str) -> bytes:
+    """读 xlsx 里某个部件（如 xl/media/image1.png）的原始字节，带缓存。"""
+    if not part:
+        return b""
+    with _LOCK:
+        _img_cache_sync()
+        if part in _IMG_CACHE["bytes"]:
+            return _IMG_CACHE["bytes"][part]
+    try:
+        with zipfile.ZipFile(TABLE_PATH) as zf:
+            data = zf.read(part)
+    except Exception:
+        data = b""
+    with _LOCK:
+        if _IMG_CACHE["sig"] == table_sig():
+            _IMG_CACHE["bytes"][part] = data
+    return data
+
+
 def _add_empty_sheet(name):
     """在评分表里新建一个空 sheet（纯标准库：改 zip 内 workbook.xml / rels / Content_Types）。"""
+    try:
+        repair_workbook_rels()
+    except Exception:
+        pass
     with zipfile.ZipFile(TABLE_PATH) as zf:
         infos = zf.infolist()
         parts = {i.filename: zf.read(i.filename) for i in infos}
@@ -1201,6 +1383,10 @@ def write_sheet_grid(name, rows, ncols=None):
     工作表不存在时自动新建。"""
     rows = [[("" if v is None else str(v)) for v in r] for r in (rows or [])]
     ncols = int(ncols or max([len(r) for r in rows] + [1]))
+    try:
+        repair_workbook_rels()
+    except Exception:
+        pass
     if not sheet_exists(name):
         _add_empty_sheet(name)
     cur = (_read_table().get("sheets") or {}).get(name) or {}

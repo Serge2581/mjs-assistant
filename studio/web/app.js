@@ -1648,9 +1648,10 @@ async function runConsoleCode() {
 
 /* ---------------------------------------------------------------- 二级页面：信物对照表编辑 */
 const xwEditor = {
-  items: [],          // [{item, hero, icon, iconData}]
+  items: [],          // [{item, hero, icon, iconData, tableIcon}]
   aliases: [],        // [{key, val}]
   builtin: {},        // 内置默认表（用来标来源：内置/已改/新增）
+  iconVersion: "",    // 评分表 mtime（表里信物图片变了就换 URL，不吃旧缓存）
   loading: false,
   saving: false,
 };
@@ -1676,9 +1677,10 @@ async function loadXinwuEditor() {
       return;
     }
     const iconMap = d.icons || {};
-    xwEditor.items = (d.items || []).map((r) => ({ item: r.item, hero: r.hero, source: r.source || "补充", icon: iconMap[r.item] || "", iconData: "" }));
+    xwEditor.items = (d.items || []).map((r) => ({ item: r.item, hero: r.hero, source: r.source || "补充", tableIcon: !!r.tableIcon, icon: iconMap[r.item] || "", iconData: "" }));
     xwEditor.aliases = Object.entries(d.aliases || {}).map(([key, val]) => ({ key, val }));
     xwEditor.builtin = d.builtin || {};
+    xwEditor.iconVersion = d.icon_version || "";
     $("#xwSearch").value = "";
     renderXinwuRows();
     renderXwAliases();
@@ -1766,14 +1768,30 @@ function renderXinwuRows() {
     iconCell.className = "xw-icon-cell";
     const prevBox = document.createElement("div");
     prevBox.className = "xw-icon-prev";
+    const xwIconSrc = () => {
+      if (r.iconData) return r.iconData;
+      if (r.icon) return `/api/xinwu_owner/icon_preview?path=${encodeURIComponent(r.icon)}`;
+      if (r.tableIcon) {
+        const it = (r.item || "").replace(/\s+/g, "");
+        const v = xwEditor.iconVersion ? `&v=${encodeURIComponent(xwEditor.iconVersion)}` : "";
+        return `/api/xinwu_owner/table_icon?item=${encodeURIComponent(it)}${v}`;
+      }
+      return "";
+    };
     const paintPrev = () => {
-      const src = r.iconData || (r.icon ? `/api/xinwu_owner/icon_preview?path=${encodeURIComponent(r.icon)}` : "");
-      prevBox.innerHTML = src ? `<img src="${src}" alt="" />` : `<span>无图标</span>`;
+      const src = xwIconSrc();
+      prevBox.innerHTML = "";
+      if (!src) { prevBox.innerHTML = `<span>无图标</span>`; return; }
+      const im = document.createElement("img");
+      im.alt = "";
+      im.src = src;
+      im.onerror = () => { prevBox.innerHTML = `<span>无图标</span>`; };
+      prevBox.appendChild(im);
     };
     paintPrev();
     const inIcon = document.createElement("input");
     inIcon.type = "text";
-    inIcon.value = r.icon || "";
+    inIcon.value = r.source === "评分表" ? "" : (r.icon || "");
     inIcon.placeholder = "图标路径（可选）";
     inIcon.spellcheck = false;
     inIcon.title = "可填助手目录内相对路径（如 resource/xinwu_tpl/象棋.png）或本机图片绝对路径；留空表示不用图标";
@@ -1804,7 +1822,15 @@ function renderXinwuRows() {
     clearBtn.title = "清除这行的图标配置";
     clearBtn.onclick = () => { r.icon = ""; r.iconData = ""; inIcon.value = ""; paintPrev(); };
 
-    iconCell.append(prevBox, inIcon, pickBtn, clearBtn, fileIn);
+    if (r.source === "评分表") {
+      // 评分表「武将赠礼」行的图片只读：直接显示表里嵌入的那张图
+      inIcon.readOnly = true;
+      inIcon.placeholder = r.tableIcon ? "评分表里的信物图片" : "评分表里无图片";
+      inIcon.title = "信物图片从评分表「武将赠礼」sheet 读取（前台只读）；要换图请直接改评分表";
+      iconCell.append(prevBox, inIcon);
+    } else {
+      iconCell.append(prevBox, inIcon, pickBtn, clearBtn, fileIn);
+    }
     row.append(inItem, inHero, iconCell, badge, delWrap);
     box.appendChild(row);
   });

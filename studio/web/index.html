@@ -312,6 +312,7 @@
       保存后给助手用的映射约 <b>2~3 秒自动加载，不用停任务、不用重启</b>。<br>
       <b>图标对照</b>（可选）：给信物配上图标图片后，商店标题小字 OCR 认错/认不出时会改在卡片图标区做模板匹配兜底。图标图片统一存到
       <code>resource/xinwu_tpl/</code>；Excel 导出带图标缩略图；导入时直接贴新图最优先、改 C 列路径次之、清空路径即取消图标。<br>
+      <b>信物图片</b>：「武将赠礼」sheet 每行 C 列嵌入的信物图片会直接显示在本页缩略图（只读，表里换图刷新即变）；「信物补充」行仍可在本页填路径 / 选图。<br>
       注意：① 信物名请按游戏内显示填写，<b>最多 6 个字</b>；武将填<b>标准名</b>（如「甄宓」，写「甄姬」也会自动归一）。② 想让某武将的信物优先拿、优先留背包，还要在上面任务设置的<b>「信物武将」名单</b>里加上他的武将名。
     </div>
     <div class="xw-toolbar">
@@ -327,7 +328,7 @@
     <div class="xw-table-head">
       <div>信物名（商店 / 背包上显示的字）</div>
       <div>归属武将（标准名）</div>
-      <div>图标对照（可选：缩略图 + 路径，点「选图」上传）</div>
+      <div>图标（评分表行直接显示表内信物图片；补充行可选图）</div>
       <div class="c">来源</div>
       <div class="c">操作</div>
     </div>
@@ -421,7 +422,7 @@
 </div>
 
 <div class="toast-wrap" id="toasts"></div>
-<script src="/static/app.js?v=20270101score"></script>
+<script src="/static/app.js?v=20270101icon"></script>
 <script src="/static/event_prefs.js?v=20270101score"></script>
 </body>
 </html>

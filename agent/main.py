@@ -48,7 +48,7 @@ from weights import load_weights as _load_weights  # noqa: E402
 #       新增功能 = 新增一个 NN_xxx.py，不改老文件 → 协作者只提交增量文件，
 #       Release 也只发补丁包（用到哪个文件改哪个）。
 # ============================================================
-AGENT_VERSION = "3.4.7"
+AGENT_VERSION = "3.4.8"
 
 
 def _load_agent_modules():

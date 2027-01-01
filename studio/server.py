@@ -945,6 +945,24 @@ def _xw_table_supp():
     return out
 
 
+def _xw_table_icon_parts():
+    """「武将赠礼」sheet 每行嵌入的信物图片：{信物名(去空格): xlsx 部件路径（xl/media/imageN.png）}"""
+    out = {}
+    try:
+        imgs = SB.sheet_images(XW_MAIN_SHEET) or {}
+        grid = SB.read_sheet_grid(XW_MAIN_SHEET)
+    except Exception:
+        return out
+    for r, row in grid:
+        item = str(row.get("B") or "").replace(" ", "").strip()
+        if not item or item in out:
+            continue
+        im = imgs.get(r)
+        if im and im.get("part"):
+            out[item] = im["part"]
+    return out
+
+
 def _xinwu_owner_state():
     """信物对照表状态：以评分表为准 ——「武将赠礼」sheet（信物↔武将）+「信物补充」sheet。
     json 只留 _别名 / _图标（自学习、界面配置）以及给 agent 的镜像。"""
@@ -973,10 +991,12 @@ def _xinwu_owner_state():
                 icons[ik.replace(" ", "").strip()] = iv.strip()
 
     main = _xw_table_main()
+    main_imgs = _xw_table_icon_parts()
     items = []
     seen = {}
     for k, v in main.items():
-        items.append({"item": k, "hero": base_alias.get(v, v), "source": "评分表"})
+        items.append({"item": k, "hero": base_alias.get(v, v), "source": "评分表",
+                      "tableIcon": bool(main_imgs.get(k))})
         seen[k] = len(items) - 1
     for k, v, icon, _note in _xw_table_supp():
         hero = base_alias.get(v, v)
@@ -984,7 +1004,7 @@ def _xinwu_owner_state():
             items[seen[k]]["hero"] = hero
             items[seen[k]]["source"] = "补充"
         else:
-            items.append({"item": k, "hero": hero, "source": "补充"})
+            items.append({"item": k, "hero": hero, "source": "补充", "tableIcon": False})
             seen[k] = len(items) - 1
         if icon:
             icons[k] = icon
@@ -997,6 +1017,8 @@ def _xinwu_owner_state():
         "path": "resource/赠礼节点选择评分表.xlsx（武将赠礼 + 信物补充）",
         "main_count": len(main),
         "supp_count": max(0, len(items) - len(main)),
+        "table_icon_count": len(main_imgs),
+        "icon_version": str((SB.table_sig() or (0, 0))[0]),
     }
 
 
@@ -1559,6 +1581,11 @@ def _sync_all_from_table():
 
 def _table_watch_loop():
     """后台盯评分表 mtime：用户直接用 Excel 改表也能 2~3 秒内同步给 agent。"""
+    try:
+        # 启动时顺手修一次 workbook.xml.rels 里重复的 rId（否则 Excel/WPS 打开看不到新加的 sheet）
+        SB.repair_workbook_rels()
+    except Exception:
+        pass
     last = None
     while True:
         try:
@@ -1733,6 +1760,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(_xinwu_owner_state())
             except Exception as e:
                 return self._json({"ok": False, "error": f"读取对照表失败：{e}"}, 500)
+        if path == "/api/xinwu_owner/table_icon":
+            # 评分表「武将赠礼」sheet 里每个信物自带的图片（锚在 C 列对应行），按信物名取
+            try:
+                item = (parse_qs(urlparse(self.path).query).get("item") or [""])[0]
+                item = item.replace(" ", "").strip()
+                part = _xw_table_icon_parts().get(item)
+                data = SB.read_part_bytes(part) if part else b""
+                if not data:
+                    return self._send(404, b"", "image/png")
+                return self._send(200, data, "image/png")
+            except Exception:
+                return self._send(404, b"", "image/png")
         if path == "/api/xinwu_owner/export":
             try:
                 data = _build_xinwu_xlsx()
